@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type RAPIER from '@dimforge/rapier3d-compat';
 import { PhysicsWorld } from '../physics/PhysicsWorld';
 import { COLLISION_GROUPS } from '../config/constants';
+import { userSettings } from '../config/userSettings';
 import { TerrainSystem } from '../world/TerrainSystem';
 import { WORLD_SIZE, worldSettings } from '../world/WorldSettings';
 import { riverWorld } from '../world/rivers/RiverWorld';
@@ -169,6 +170,8 @@ export class AppleOrchard {
   private models: AppleModels | null = null;
   /** Near (level 0) / far (level 1) crowns, with the dithered crossfade between them. */
   private lod: LodInstances | null = null;
+  private farDither: THREE.Material[] | null = null;
+  private hardLod = false;
   /** Trees in `lod`, by id. */
   private readonly drawn = new Map<number, AppleTree>();
   private readonly seen = new Set<number>();
@@ -600,8 +603,15 @@ export class AppleOrchard {
     }
 
     for (let i = this.trees.length - 1; i >= 0; i--) this.updateTree(this.trees[i], dt);
+    const hardLod = userSettings.graphicsQuality === 'performance';
+    if (this.hardLod !== hardLod) {
+      this.hardLod = hardLod;
+      this.lod?.setFarMaterials(hardLod ? null : this.farDither);
+      this.lodTimer = 0;
+      this.treesDirty = true;
+    }
     this.updateLod(dt);
-    this.lod?.step(dt, veg.lodFade, this.matrixOf);
+    this.lod?.step(dt, hardLod ? 0 : veg.lodFade, this.matrixOf);
 
     if (this.treesDirty) this.writeTrees();
     if (this.fruitDirty) this.writeFruit();
@@ -754,7 +764,8 @@ export class AppleOrchard {
       const billboard = m.near.hasAttribute('sway') ? getTreeBillboard('apple_tree') : null;
       const farMaterial = billboard ? TREE_BILLBOARD_MATERIAL : TREE_MATERIAL;
       this.lod = new LodInstances(this.group, [m.near, billboard ?? m.far], [TREE_MATERIAL], bounds, 'AppleTrees', [farMaterial]);
-      this.lod.setFarMaterials([acquireDistanceDither(farMaterial, TREE_FADE_RANGE)]);
+      this.farDither = [acquireDistanceDither(farMaterial, TREE_FADE_RANGE)];
+      if (!this.hardLod) this.lod.setFarMaterials(this.farDither);
     }
     for (const mesh of [this.blossomMesh, this.fruitMesh]) {
       if (mesh) {
@@ -783,13 +794,13 @@ export class AppleOrchard {
     this.lodTimer = 0.25;
     const nd = nearDist();
     const r = TREE_FADE_RANGE.value;
-    const viewEnd = r.y + (r.y - r.x) * 0.15 + 1;
+    const viewEnd = this.hardLod ? r.y : r.y + (r.y - r.x) * 0.15 + 1;
     // A tree whose level flipped back mid-crossfade is put right once its fade is done
     if (this.lod?.busy) this.treesDirty = true;
     for (const t of this.trees) {
       t.dist = Math.hypot(t.pos.x - this.camera.x, t.pos.z - this.camera.z);
       const near = t.dist < (t.near ? nd + 4 : nd);
-      const shown = t.dist < viewEnd;
+      const shown = t.dist < viewEnd + (this.hardLod ? (t.inView ? 2 : -2) : 0);
       if (shown !== t.inView) {
         t.inView = shown;
         this.treesDirty = true;
@@ -833,7 +844,7 @@ export class AppleOrchard {
     const seen = this.seen;
     seen.clear();
     for (const t of this.trees) {
-      if (t.cut || t.dist > viewEnd) continue;
+      if (t.cut || (this.hardLod ? !t.inView : t.dist > viewEnd)) continue;
       seen.add(t.id);
       this.treeMatrix(t, m);
       const level = t.near ? 0 : 1;
@@ -841,7 +852,7 @@ export class AppleOrchard {
         this.drawn.set(t.id, t);
         lod.add(t.id, m, level);
       } else if (lod.levelOfId(t.id) !== level) {
-        lod.setLevel(t.id, level, m, veg.lodFade);
+        lod.setLevel(t.id, level, m, this.hardLod ? 0 : veg.lodFade);
       } else {
         lod.setMatrix(t.id, m);
       }

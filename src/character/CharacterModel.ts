@@ -4,6 +4,8 @@ import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.j
 import { CHARACTER_CONFIG } from '../config/constants';
 import { createTool, loadToolModel, type ToolModelId } from './ToolModels';
 import { FarmingMeshGenerator } from '../farming/FarmingMeshGenerator';
+import { BakedLocomotion } from './BakedLocomotion';
+import type { NpcAtlasRegion, NpcRenderPart } from './NpcAppearance';
 
 export interface AnimationState {
   isGrounded: boolean;
@@ -113,12 +115,48 @@ export class CharacterModel {
   // Custom Model & Materials
   private customModelGroup: THREE.Group;
   private materials: THREE.Material[] = [];
+  private readonly npcParts: NpcRenderPart[] = [];
+  private readonly npcAccessories = new Map<string, NpcRenderPart>();
+
+  public get npcRenderParts(): readonly NpcRenderPart[] {
+    return this.npcParts;
+  }
+
+  public setNpcPartAtlas(meshName: string, atlas: NpcAtlasRegion | null): boolean {
+    const part = this.npcParts.find(({ mesh }) => mesh.name === meshName);
+    if (!part) return false;
+    part.atlas = atlas ?? undefined;
+    return true;
+  }
+
+  /** Adds one rigid mesh to a named joint. Pass null to clear the accessory slot. */
+  public setNpcAccessory(slot: string, joint: string, mesh: THREE.Mesh | null, atlas?: NpcAtlasRegion): boolean {
+    const parent = this.rig?.getObjectByName(joint);
+    if (mesh && (!parent || mesh.parent)) return false;
+    const old = this.npcAccessories.get(slot);
+    if (old) {
+      old.mesh.removeFromParent();
+      this.npcParts.splice(this.npcParts.indexOf(old), 1);
+      this.npcAccessories.delete(slot);
+    }
+    if (mesh && parent) {
+      parent.add(mesh);
+      const part = { mesh, atlas };
+      this.npcAccessories.set(slot, part);
+      this.npcParts.push(part);
+    }
+    return true;
+  }
 
   // Three.js Animation Mixer & clip state machine
   private mixer: THREE.AnimationMixer | null = null;
   private actions: Map<string, THREE.AnimationAction> = new Map();
   private currentLocomotion: LocomotionClip | null = null;
   private oneShot: THREE.AnimationAction | null = null;
+  private bakedLocomotion: BakedLocomotion | null = null;
+  private bakedPoseInterval: number | null = null;
+  private bakedPoseRemaining = 0;
+  private mixerPoseUntil = 0;
   /** Clip times (s) where a foot touches down, per gait clip (measured from the clip itself). */
   private readonly footPlants = new Map<LocomotionClip, number[]>();
   private gaitClip: LocomotionClip | null = null;
@@ -353,6 +391,7 @@ export class CharacterModel {
       });
       mesh.material = lambertMat;
       this.materials.push(lambertMat);
+      this.npcParts.push({ mesh });
       this.waterEffectsProjection?.applyProjectedCaustics(lambertMat);
     });
 
@@ -375,6 +414,7 @@ export class CharacterModel {
     }
 
     this.setupAnimations(cloned, data.animations);
+    this.bakedLocomotion = BakedLocomotion.bind(cloned, data.scene);
 
     // Clean previous children in container and add cloned model
     while (this.customModelGroup.children.length > 0) {
@@ -528,6 +568,7 @@ export class CharacterModel {
     const next = this.actions.get(name);
     if (!next) return;
 
+    this.resumeLiveLocomotion();
     const prev = this.currentLocomotion ? this.actions.get(this.currentLocomotion) : undefined;
     this.currentLocomotion = name;
     if (this.oneShot) return; // resumed when the one-shot finishes
@@ -535,6 +576,7 @@ export class CharacterModel {
     // Rolling between the upright and lying-flat swim poses needs a longer blend
     const swimBlend = name.startsWith('SWIM') || !!prev?.getClip().name.startsWith('SWIM');
     const fade = swimBlend ? SWIM_FADE : LOCOMOTION_FADE;
+    this.keepLivePoseFor(fade);
     if (prev && prev !== next) prev.fadeOut(fade);
     next.reset().setEffectiveWeight(1).fadeIn(fade).play();
   }
@@ -559,6 +601,8 @@ export class CharacterModel {
   private playOneShot(name: OneShotClip, duration: number, startAt = 0, fade = ONE_SHOT_FADE): void {
     const action = this.actions.get(name);
     if (!action) return;
+    this.resumeLiveLocomotion();
+    this.keepLivePoseFor(fade);
 
     if (this.oneShot && this.oneShot !== action) this.oneShot.fadeOut(fade);
     const locomotion = this.currentLocomotion ? this.actions.get(this.currentLocomotion) : undefined;
@@ -569,6 +613,55 @@ export class CharacterModel {
     action.timeScale = (action.getClip().duration - startAt) / duration;
     action.setEffectiveWeight(1).fadeIn(fade).play();
     this.oneShot = action;
+  }
+
+  private keepLivePoseFor(duration: number): void {
+    if (this.mixer) this.mixerPoseUntil = Math.max(this.mixerPoseUntil, this.mixer.time + duration);
+  }
+
+  private resumeLiveLocomotion(): void {
+    if (this.bakedPoseInterval === null) return;
+    this.bakedPoseInterval = null;
+    this.bakedLocomotion?.invalidate();
+    const mixer = this.mixer;
+    const action = this.currentLocomotion ? this.actions.get(this.currentLocomotion) : undefined;
+    if (!mixer || !action) return;
+    const time = action.time;
+    const rate = action.timeScale;
+    // Reset the mixer's property bindings before it writes over the baked pose.
+    mixer.stopAllAction();
+    action.setEffectiveWeight(1).setEffectiveTimeScale(rate).play();
+    action.time = time;
+    mixer.update(0);
+  }
+
+  /** Zero suppresses pose writes while the clip clock keeps driving footsteps. */
+  private updateBakedLocomotion(dt: number, interval: number | null): boolean {
+    const name = this.currentLocomotion;
+    const mixer = this.mixer;
+    const baked = this.bakedLocomotion;
+    if (interval === null || !mixer || !baked || this.oneShot || this.isRiding ||
+      mixer.time < this.mixerPoseUntil || (name !== 'IDLE' && name !== 'WALK' && name !== 'RUN')) return false;
+    const action = this.actions.get(name);
+    if (!action) return false;
+    const clip = action.getClip();
+    const pose = baked.getClip(clip);
+    if (!pose) return false;
+
+    action.time = (action.time + dt * action.timeScale) % clip.duration;
+    if (interval > 0) {
+      this.bakedPoseRemaining -= dt;
+      // Refresh on entry, then offset the deadlines so a crowd spreads its writes over frames.
+      if (this.bakedPoseInterval !== interval) {
+        baked.apply(pose, action.time / clip.duration);
+        this.bakedPoseRemaining = interval * (1 + (this.group.id % 16) / 16);
+      } else if (this.bakedPoseRemaining <= 0) {
+        baked.apply(pose, action.time / clip.duration);
+        this.bakedPoseRemaining = interval + this.bakedPoseRemaining % interval;
+      }
+    }
+    this.bakedPoseInterval = interval;
+    return true;
   }
 
   private selectLocomotion(state: AnimationState): LocomotionClip {
@@ -989,7 +1082,8 @@ export class CharacterModel {
     dt: number,
     state: AnimationState,
     targetMoveAngle: number | null,
-    accelerationRatio: number = 0
+    accelerationRatio: number = 0,
+    bakedPoseInterval: number | null = null
   ): void {
     let turnDelta = 0;
 
@@ -1164,8 +1258,9 @@ export class CharacterModel {
     // The mixer only writes a bone when the clip's value changed since its last write, so the
     // riding offset of the previous frame must be undone first, or it is applied twice (arms flip up)
     this.restoreRidingPose();
-    if (this.mixer) {
-      this.mixer.update(dt);
+    if (!this.updateBakedLocomotion(dt, bakedPoseInterval)) {
+      this.resumeLiveLocomotion();
+      this.mixer?.update(dt);
     }
     this.detectFootsteps(state);
     if (this.isRiding) this.applyRidingPose();

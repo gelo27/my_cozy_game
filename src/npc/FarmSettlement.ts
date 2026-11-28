@@ -6,10 +6,12 @@ import type { PropTreeField } from '../gathering/PropTreeField';
 import type { RockField } from '../gathering/RockField';
 import { t } from '../i18n/i18n';
 import { GridNavigator } from '../navigation/GridNavigator';
+import { RoadGraph } from '../navigation/RoadGraph';
 import type { PhysicsWorld } from '../physics/PhysicsWorld';
+import type { BridgeSystem } from '../world/BridgeSystem';
 import type { PropSystem } from '../world/PropSystem';
 import type { TerrainSystem } from '../world/TerrainSystem';
-import { worldSettings } from '../world/WorldSettings';
+import { WORLD_SIZE, worldSettings } from '../world/WorldSettings';
 import { riverWorld } from '../world/rivers/RiverWorld';
 import { CompanionNPC } from './CompanionNPC';
 import { FarmStorage, STORAGE_CHEST } from './FarmStorage';
@@ -21,6 +23,7 @@ interface FarmSettlementDependencies {
   physics: PhysicsWorld;
   scene: THREE.Scene;
   buildingManager: BuildingManager;
+  bridges: BridgeSystem;
   terrain: TerrainSystem;
   props: PropSystem;
   farmingManager: FarmingManager;
@@ -33,13 +36,17 @@ interface FarmSettlementDependencies {
 
 /** Wires the farm's navigation, jobs and shared storage at the scene boundary. */
 export function createFarmSettlement({
-  physics, scene, buildingManager, terrain, props, farmingManager,
+  physics, scene, buildingManager, bridges, terrain, props, farmingManager,
   propTrees, rocks, orchard, giveResources, onWarning,
 }: FarmSettlementDependencies) {
-  // Villager companion: paths come from a physics-sampled grid that resets when anything is built
-  // Props changing one at a time (a felled tree, a placed lamp) only forget the cells around them
+  // Structures and single-prop edits invalidate only the affected navigation area.
+  const roads = new RoadGraph(terrain.tiles, WORLD_SIZE);
+  terrain.onNavigationDirty = (kind, x0, z0, x1, z1) => {
+    if (kind === 'tiles') roads.tilesChanged(x0, z0, x1, z1);
+    else roads.invalidateTiles(x0, z0, x1, z1);
+  };
   const nav = new GridNavigator(physics, () =>
-    `${buildingManager.revision}|${props.solidRevision}|${terrain.revision}|${riverWorld.revision}|${worldSettings.waterLevel}`, {
+    `${props.solidRevision}|${terrain.revision}|${bridges.revision}|${riverWorld.revision}|${worldSettings.waterLevel}`, {
     cell: 0.5,
     radius: 0.28,
     height: 1.5, // the character capsule is 1.5 m tall
@@ -50,8 +57,17 @@ export function createFarmSettlement({
     doors: () => buildingManager.getDoorOpenings(),
     stairs: () => buildingManager.getStairs(),
     edits: () => props.drainNavEdits(),
+    roads: {
+      graph: roads,
+      ground: (x, z) => {
+        const y = terrain.getHeight(x, z);
+        return y >= riverWorld.waterLevelAt(x, z) - 0.05 ? y : NaN;
+      },
+      revision: () => `${props.solidRevision}|${bridges.revision}|${riverWorld.revision}|${worldSettings.waterLevel}`,
+    },
   });
   buildingManager.onDoorToggled = (piece) => nav.doorToggled(piece.position);
+  buildingManager.onNavigationChanged = (bounds) => nav.structureChanged(bounds);
   const npcSpawn = new THREE.Vector3(-4, 0, 7);
   npcSpawn.y = terrain.getHeight(npcSpawn.x, npcSpawn.z);
   const doorControl = {
@@ -103,5 +119,5 @@ export function createFarmSettlement({
   workers.findChest = (from) => storage.nearestChest(from);
   workers.onNotify = onWarning;
   for (let i = 0; i < 3; i++) workers.spawn(new THREE.Vector3(npcSpawn.x + 2 + i * 1.6, 0, npcSpawn.z + 2.5));
-  return { companion, storage, workers };
+  return { companion, storage, workers, roads, nav, doorControl };
 }

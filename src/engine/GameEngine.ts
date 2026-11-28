@@ -22,6 +22,8 @@ import { DebugRenderer } from '../physics/DebugRenderer';
 import { InputManager } from '../input/InputManager';
 import { ParticleManager } from '../particles/ParticleManager';
 import { WaterEffects } from '../scene/WaterEffects';
+import { ScreenSpaceLighting } from '../scene/ScreenSpaceLighting';
+import { waterSettings } from '../world/WaterSettings';
 import { WaterParticleSystem } from '../particles/WaterParticleSystem';
 import { UnderwaterParticles } from '../particles/UnderwaterParticles';
 import { BuildingManager } from '../building/BuildingManager';
@@ -96,8 +98,14 @@ import { PrecipitationOcclusion } from '../world/PrecipitationOcclusion';
 import { IndoorProbe } from '../world/IndoorProbe';
 import { NPCAgent } from '../npc/NPCAgent';
 import { MAX_WORKERS } from '../npc/WorkerManager';
+import { NpcInstancedRenderer } from '../npc/NpcInstancedRenderer';
+import { workerDrawDistanceSq } from '../npc/WorkerDrawDistance';
 import type { WorkerRole } from '../npc/TaskBoard';
 import { createFarmSettlement } from '../npc/FarmSettlement';
+import type { GridNavigator } from '../navigation/GridNavigator';
+import type { RoadGraph } from '../navigation/RoadGraph';
+import { RoadGraphDebug } from '../navigation/RoadGraphDebug';
+import { NpcRouteTester } from '../navigation/NpcRouteTester';
 import { t } from '../i18n/i18n';
 import { PropTreeField } from '../gathering/PropTreeField';
 import { AppleOrchard } from '../gathering/AppleOrchard';
@@ -219,6 +227,10 @@ export interface GameWorld {
   physics: PhysicsWorld;
   character: CharacterController;
   debugRenderer: DebugRenderer;
+  npcNavigation: GridNavigator;
+  npcRoads: RoadGraph;
+  npcRoadDebug: RoadGraphDebug;
+  npcRouteTester: NpcRouteTester | null;
   terrain: TerrainSystem;
   water: WaterSystem;
   rivers: RiverSystem;
@@ -284,6 +296,7 @@ export class GameEngine {
   public mode: EngineMode = 'play';
 
   private readonly scene = new THREE.Scene();
+  private readonly npcRenderer = new NpcInstancedRenderer(this.scene, MAX_WORKERS + 1);
 
   public getEditorScene(): THREE.Scene {
     return this.scene;
@@ -321,6 +334,7 @@ export class GameEngine {
   private pausedRedraw = false;
   private readonly stopWatchingGraphicsQuality: () => void;
   private renderSettings = loadRenderSettings();
+  private screenSpaceLighting: ScreenSpaceLighting | null = null;
   private renderSettingsSaveTimer: number | undefined;
   /** 1 on land, fading to 0 when the player is far out at sea (no crickets there). */
   private landNear = 1;
@@ -397,6 +411,14 @@ export class GameEngine {
   private resolutionProbeRetryAt = 0;
 
   constructor(private readonly container: HTMLElement, private readonly callbacks: GameEngineCallbacks) {
+    this.scene.onBeforeRender = (_renderer, _scene, camera) => {
+      const gameplay = this.world?.gameplay;
+      if (gameplay) this.npcRenderer.prepare(
+        camera, gameplay.companion?.model, gameplay.workers?.workers,
+        workerDrawDistanceSq(userSettings.graphicsQuality === 'performance'),
+      );
+    };
+    this.scene.onAfterRender = () => this.npcRenderer.finish();
     // Dev: the hitch logger notes every push into React (each one is a commit after the frame)
     if (import.meta.env.DEV) {
       const cb = callbacks as unknown as Record<string, unknown>;
@@ -441,6 +463,7 @@ export class GameEngine {
     this.stopWatchingGraphicsQuality = onUserSettingsChange(() => {
       if (graphicsQuality === userSettings.graphicsQuality) return;
       graphicsQuality = userSettings.graphicsQuality;
+      if (graphicsQuality === 'performance') this.releaseScreenSpaceLighting();
       const world = this.world;
       if (graphicsQuality === 'performance') world?.farmingManager.fields.resetCropBending();
       if (world && this.paused && graphicsQuality === 'standard') {
@@ -474,6 +497,9 @@ export class GameEngine {
     this.world?.bulldozer.dispose();
     this.world?.props.disposeGeneratedRocks();
     this.world?.debugRenderer.dispose();
+    this.world?.npcRoadDebug.dispose();
+    this.world?.npcRouteTester?.dispose();
+    this.npcRenderer.dispose();
     this.world?.character.swimAbility?.waterParticles?.dispose();
     this.underwaterParticles?.dispose();
     // Cave network: GPU buffers, colliders, the generator worker if still running, its sounds
@@ -481,6 +507,7 @@ export class GameEngine {
     caveAudio.dispose();
     this.wheatRustle.dispose();
     this.physics.dispose();
+    this.releaseScreenSpaceLighting();
     this.renderer.dispose();
     this.renderer.domElement.parentElement?.removeChild(this.renderer.domElement);
   }
@@ -528,18 +555,27 @@ export class GameEngine {
     return true;
   }
 
-  /** Freezes the whole game (simulation, clock, rendering) and ducks the ambience. */
   public getRenderSettings(): Readonly<RenderSettings> {
     return this.renderSettings;
+  }
+
+  public supportsScreenSpaceLighting(): boolean {
+    return !this.isMobile && this.renderer.extensions.has('EXT_color_buffer_float');
+  }
+
+  private releaseScreenSpaceLighting(): void {
+    this.screenSpaceLighting?.dispose();
+    this.screenSpaceLighting = null;
   }
 
   public setRenderSettings(patch: Partial<RenderSettings>): void {
     const current = this.renderSettings;
     const next = normalizeRenderSettings(patch, current);
     if (current.toneMapping === next.toneMapping && current.exposure === next.exposure &&
-        current.outputColorSpace === next.outputColorSpace) return;
+        current.outputColorSpace === next.outputColorSpace && current.ssgi === next.ssgi) return;
 
     this.renderSettings = next;
+    if (!next.ssgi) this.releaseScreenSpaceLighting();
     this.applyRenderSettings();
     if (this.paused) this.pausedRedraw = true;
 
@@ -592,6 +628,7 @@ export class GameEngine {
       this.world.gameplay.fishing.cancel();
     }
     this.mode = mode;
+    if (mode === 'play') this.world.npcRouteTester?.clear();
     editor.setActive(mode === 'editor');
     this.callbacks.onModeChange(mode);
   }
@@ -794,8 +831,9 @@ export class GameEngine {
       character.farmingAbility.activityProbe = (pos) => gameplay.hasActivityForShovel(pos);
       gameplay.flowers = flowerBeds;
 
+      const bridges = new BridgeSystem(scene, physics, terrain);
       const settlement = createFarmSettlement({
-        physics, scene, buildingManager, terrain, props, farmingManager,
+        physics, scene, buildingManager, bridges, terrain, props, farmingManager,
         propTrees, rocks, orchard, giveResources,
         onWarning: (message) => callbacks.onNotify(message, 'warning'),
       });
@@ -846,7 +884,6 @@ export class GameEngine {
       water.setBoatHull(boat.model.hull);
       boat.dock.copy(pier.end).lerp(pier.start, 0.25);
       const wildlife = new WildlifeSystem(scene, terrain, props, weather);
-      const bridges = new BridgeSystem(scene, physics, terrain);
       const shadows = new StaticShadows(terrain, props, forest, rocks, propTrees, buildingManager, bridges);
       shadows.orchard = orchard;
       const interiors = new InteriorLighting(physics, buildingManager);
@@ -884,11 +921,18 @@ export class GameEngine {
       editor.pests = gameplay.pests;
       editor.onNotify = (text, type) => callbacks.onNotify(text, type);
       const debugRenderer = new DebugRenderer(physics, scene);
+      const npcRouteTester = DEV_TOOLS_ENABLED ? new NpcRouteTester(scene, physics, settlement.nav, settlement.roads,
+        settlement.doorControl, () => `${settlement.nav.worldRevision()}|${buildingManager.revision}|${terrain.tileRevision}|${props.revision}`) : null;
+      editor.npcRouteTest = npcRouteTester;
 
       this.world = {
         physics,
         character,
         debugRenderer,
+        npcNavigation: settlement.nav,
+        npcRoads: settlement.roads,
+        npcRoadDebug: new RoadGraphDebug(scene, settlement.roads, (x, z) => terrain.getHeight(x, z)),
+        npcRouteTester,
         terrain,
         water,
         rivers,
@@ -927,6 +971,7 @@ export class GameEngine {
       // A save loaded during play uploads its world before the next frame (the start-up load is
       // covered by prewarmShaders)
       this.world.saves.onApplied = (restoring) => {
+        npcRouteTester?.clear();
         if (bulldozer.isPlayerInside && !restoring) {
           bulldozer.exit(character, this.camera, character.getPosition());
         }
@@ -1027,7 +1072,7 @@ export class GameEngine {
    * first turns towards it (25-30 ms hitches). Compiling the shaders (compileAsync) does not upload
    * those. The drawn image is the same frame, so nothing shows.
    */
-  private warmUpGpuUploads(camera: THREE.Camera): void {
+  private warmUpGpuUploads(camera: THREE.PerspectiveCamera): void {
     const buildings = this.world?.character.buildAbility?.buildingManager;
     buildings?.revealAllForWarmup();
     const culled: THREE.Object3D[] = [];
@@ -1041,7 +1086,7 @@ export class GameEngine {
       this.renderer.render(this.scene, camera);
     } finally {
       for (const o of culled) o.frustumCulled = true;
-      buildings?.updateDrawDistance(camera.position);
+      buildings?.updateDrawDistance(camera, true, false);
     }
   }
 
@@ -1082,7 +1127,8 @@ export class GameEngine {
         const { camera } = this.camera;
         w.terrain.updateLod(camera.position, this.terrainSeaOcclusionLevel(w, camera));
         w.bridges.updateLod(camera.position);
-        this.renderer.render(this.scene, this.camera.camera);
+        this.updateBuildingLod(w, camera, null);
+        this.drawScene(w, camera);
       }
       return;
     }
@@ -1225,6 +1271,7 @@ export class GameEngine {
     this.updatePickGlowTargets(dt, editing);
     if (editing) {
       editor.update(rawDt);
+      w.npcRouteTester?.update(rawDt);
     } else {
       tpCamera.isHoldingObject = character.telemetry.isHoldingObject;
       tpCamera.isBuilding = character.telemetry.isBuildModeActive || isPaintingMode;
@@ -1419,9 +1466,9 @@ export class GameEngine {
     w.wildlife.update(dt, editing ? tpCamera.camera.position : ride ? ride.getPosition() : character.getPosition(), tpCamera.camera, !!w.exploration.inCave);
     w.shadows.update(editing ? rawDt : dt, editing ? tpCamera.camera.position : ride ? ride.getPosition() : character.getPosition());
     w.windowGlow.update(dt);
-    // Batched glass / furniture visibility by distance, from the camera this frame renders with
-    buildings?.updateDrawDistance(this.camera.camera.position);
-    if (!editing) w.gameplay.update(dt, inputManager, isDriving, this.consumeKeyG());
+    if (!editing) {
+      w.gameplay.update(dt, inputManager, isDriving, this.consumeKeyG(), tpCamera.camera, userSettings.graphicsQuality === 'performance');
+    }
     // One target for E next frame, out of everything offered this frame (doors, fields, trees, stations...)
     // ...and none while any screen (backpack, map, build mode, a panel) is open
     if (editing || isDriving || w.gameplay.sleeping || uiScreens.current !== null) interactionFocus.clear();
@@ -1490,6 +1537,9 @@ export class GameEngine {
     const { camera } = this.camera;
     w.particleManager.update(dt);
     w.debugRenderer.update(character);
+    w.npcRoads.update(camera.position.x, camera.position.z);
+    if (w.npcRoadDebug.enabled) w.npcNavigation.refreshRoadClearance();
+    w.npcRoadDebug.update(camera.position, !!w.exploration.inCave);
 
     const seaLevel = this.terrainSeaOcclusionLevel(w, camera);
     updatePlayerShadow(
@@ -1504,8 +1554,29 @@ export class GameEngine {
     }
     w.terrain.updateLod(camera.position, seaLevel);
     w.bridges.updateLod(camera.position);
-    this.renderer.render(this.scene, camera);
+    this.updateBuildingLod(w, camera);
+    this.drawScene(w, camera);
     hitchLog.mark(8);
+  }
+
+  private drawScene(w: GameWorld, camera: THREE.PerspectiveCamera): void {
+    if (this.renderSettings.ssgi && userSettings.graphicsQuality === 'standard' &&
+        w.weather.underwater < 0.5 && !waterSettings.transparent && this.supportsScreenSpaceLighting()) {
+      this.screenSpaceLighting ??= new ScreenSpaceLighting();
+      this.screenSpaceLighting.render(this.renderer, this.scene, camera);
+      return;
+    }
+    this.renderer.render(this.scene, camera);
+  }
+
+  private updateBuildingLod(w: GameWorld, camera: THREE.PerspectiveCamera, now?: number | null): void {
+    const build = w.character.buildAbility;
+    build?.buildingManager.updateDrawDistance(
+      camera,
+      this.mode !== 'editor' && (build.isBuildModeActive || build.isPaintingModeActive),
+      this.isMobile || userSettings.graphicsQuality === 'performance',
+      now,
+    );
   }
 
   private terrainSeaOcclusionLevel(w: GameWorld, camera: THREE.PerspectiveCamera): number | null {

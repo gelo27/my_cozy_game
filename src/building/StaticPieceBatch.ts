@@ -9,7 +9,7 @@ import {
   isSolidWallPiece,
 } from './types/BuildingTypes';
 import { glassLodOf } from './config/BuildingMaterials';
-import { GLASS_DITHER_FAR, GLASS_DITHER_NEAR } from '../scene/GlassMatcap';
+import { GLASS_DITHER_FAR, GLASS_DITHER_NEAR, glassWithoutDither, useFarGlass } from '../scene/GlassMatcap';
 import { TEX_LAYER_ATTRIBUTE, TextureArraySlot, textureArraySlot } from './TextureArrayMaterials';
 
 /** Chunk edge length, m (same grid as the baked walls, so a house usually sits in few chunks) */
@@ -35,6 +35,7 @@ interface Source {
 interface Bucket {
   material: THREE.Material;
   interior: boolean;
+  parent: THREE.Group;
   /** Draws with a texture-array material: sources carry a layer and a colour per vertex */
   array: boolean;
   sources: Source[];
@@ -42,7 +43,9 @@ interface Bucket {
 
 interface BatchMesh {
   mesh: THREE.Mesh;
+  material: THREE.Material;
   lod: GlassLod;
+  farGlass?: boolean;
   interior: boolean;
 }
 
@@ -57,6 +60,7 @@ const _m = new THREE.Matrix4();
 const _inv = new THREE.Matrix4();
 const _nm = new THREE.Matrix3();
 const _v = new THREE.Vector3();
+const _glassCenter = new THREE.Vector3();
 
 /**
  * Static batching for the per-piece meshes of houses: windows, doors, roofs, stairs, railings,
@@ -81,8 +85,9 @@ export class StaticPieceBatch {
   private readonly pieceChunk = new Map<string, string>();
   /** Live piece id -> seconds left before it rejoins the batch */
   private readonly live = new Map<string, number>();
+  private hardGlass = false;
 
-  constructor(parent: THREE.Object3D) {
+  constructor(parent: THREE.Object3D, private readonly detailOf: (piece: BuiltPiece) => THREE.Group | undefined) {
     this.root.name = 'StaticPieceBatch';
     this.root.matrixAutoUpdate = false;
     parent.add(this.root);
@@ -162,11 +167,19 @@ export class StaticPieceBatch {
   }
 
   /** Per frame: hides the glass half that would only discard and the furniture of far chunks. */
-  public updateView(cameraPos: THREE.Vector3): void {
+  public updateView(cameraPos: THREE.Vector3, hardLod: boolean): void {
+    this.hardGlass = hardLod;
     for (const chunk of this.chunks.values()) {
       for (const b of chunk) {
-        if (!b.lod && !b.interior) continue;
+        if (!b.mesh.parent?.visible || (!b.lod && !b.interior)) continue;
         const box = b.mesh.geometry.boundingBox!;
+        if (b.lod && hardLod) {
+          if (b.farGlass === undefined) b.mesh.material = glassWithoutDither(b.material);
+          b.farGlass = useFarGlass(box.getCenter(_glassCenter).distanceToSquared(cameraPos), b.farGlass);
+          b.mesh.visible = b.farGlass === (b.lod === 'far')
+            && (!b.interior || box.distanceToPoint(cameraPos) <= INTERIOR_DRAW_DISTANCE);
+          continue;
+        }
         const minD = box.distanceToPoint(cameraPos);
         let visible = true;
         if (b.interior && minD > INTERIOR_DRAW_DISTANCE) visible = false;
@@ -177,8 +190,19 @@ export class StaticPieceBatch {
     }
   }
 
+  public restoreGlassDither(): void {
+    if (!this.hardGlass) return;
+    this.hardGlass = false;
+    for (const chunk of this.chunks.values()) for (const b of chunk) {
+      if (b.farGlass === undefined) continue;
+      b.farGlass = undefined;
+      b.mesh.material = b.material;
+    }
+  }
+
   /** Shows every chunk mesh (for a GPU warm-up draw; the next updateView hides what it should). */
   public revealAll(): void {
+    this.restoreGlassDither();
     for (const chunk of this.chunks.values()) for (const b of chunk) b.mesh.visible = true;
   }
 
@@ -200,15 +224,16 @@ export class StaticPieceBatch {
     const buckets = new Map<string, Bucket>();
     for (const piece of pieces) {
       const interior = isFurniturePiece(piece.type);
+      const parent = this.detailOf(piece) ?? this.root;
       piece.meshGroup.updateMatrixWorld(true);
       collectSources(piece.meshGroup, (mesh, material, start, count) => {
         // Plain textured materials share one texture-array material (one draw for all of them)
         const slot = textureArraySlot(material);
         const drawWith = slot ? slot.material : material;
-        const id = `${drawWith.uuid}|${interior ? 'i' : 's'}`;
+        const id = `${drawWith.uuid}|${parent.id}|${interior ? 'i' : 's'}`;
         let b = buckets.get(id);
         if (!b) {
-          b = { material: drawWith, interior, array: !!slot, sources: [] };
+          b = { material: drawWith, interior, parent, array: !!slot, sources: [] };
           buckets.set(id, b);
         }
         b.sources.push({ mesh, start, count, material, slot });
@@ -226,8 +251,8 @@ export class StaticPieceBatch {
       mesh.castShadow = first.castShadow;
       mesh.receiveShadow = first.receiveShadow;
       mesh.renderOrder = first.renderOrder;
-      this.root.add(mesh);
-      out.push({ mesh, lod: glassLodOf(b.material), interior: b.interior });
+      b.parent.add(mesh);
+      out.push({ mesh, material: b.material, lod: glassLodOf(b.material), interior: b.interior });
     }
     if (out.length) this.chunks.set(key, out);
   }
@@ -235,7 +260,7 @@ export class StaticPieceBatch {
   private disposeChunk(chunk: BatchMesh[]): void {
     for (const b of chunk) {
       b.mesh.geometry.dispose();
-      this.root.remove(b.mesh);
+      b.mesh.removeFromParent();
     }
   }
 }

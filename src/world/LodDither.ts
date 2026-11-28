@@ -7,18 +7,23 @@ import { inheritVertexLightingQuality } from './VertexLightingQuality';
  * one fills exactly those pixels in. No blending or sorting, and only meshes mid-switch use these
  * materials, so the `discard` cost (no early-z on mobile GPUs) is paid for a fraction of a second.
  *
- * Every fading mesh gets its own material from a pool (its own fade uniform); all of them share
- * one compiled program per base material.
+ * Meshes with the same fade may share a pooled material. Compatible base shaders share the
+ * compiled dither program.
  */
 
 interface DitherMaterial extends THREE.Material {
   userData: { uDither: { value: THREE.Vector2 }; base: THREE.Material };
 }
 
-const pools = new Map<THREE.Material, DitherMaterial[]>();
+const pools = new WeakMap<THREE.Material, DitherMaterial[]>();
+
+export function ditherBaseMaterial(material: THREE.Material): THREE.Material {
+  return material.userData.uDither ? (material as DitherMaterial).userData.base : material;
+}
 
 function create(base: THREE.Material): DitherMaterial {
   const m = base.clone() as DitherMaterial;
+  if (base.defines) m.defines = { ...base.defines };
   const uniform = { value: new THREE.Vector2(0, 0) };
   m.userData = { uDither: uniform, base };
   m.onBeforeCompile = (shader, renderer) => {
@@ -43,7 +48,6 @@ function create(base: THREE.Material): DitherMaterial {
         if ((uDither.y > 0.5) == (lodBayer(gl_FragCoord.xy) < uDither.x)) discard;`,
       );
   };
-  m.customProgramCacheKey = () => `lod-dither-${base.uuid}`;
   inheritVertexLightingQuality(base, m);
   return m;
 }
@@ -51,6 +55,11 @@ function create(base: THREE.Material): DitherMaterial {
 /** A dithering twin of `base` for one mesh; `outgoing` draws the complement of the incoming LOD. */
 export function acquireDither(base: THREE.Material, outgoing: boolean): THREE.Material {
   const m = pools.get(base)?.pop() ?? create(base);
+  const key = `lod-dither|${base.customProgramCacheKey()}`;
+  if (m.customProgramCacheKey() !== key) {
+    m.customProgramCacheKey = () => key;
+    m.needsUpdate = true;
+  }
   m.userData.uDither.value.set(0, outgoing ? 1 : 0);
   return m;
 }

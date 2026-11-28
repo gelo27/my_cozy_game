@@ -125,7 +125,8 @@ export const WINDOW_GLASS_FAR = createGlassMaterial({ color: 0x93b4cc, dither: '
 export const DORMER_GLASS = createGlassMaterial({ color: 0x93b4cc });
 
 /** Warm lamp light seen through a pane at night, full strength (the levels scale it). */
-const ROOM_GLOW = new THREE.Color(1.0, 0.62, 0.26);
+export const WINDOW_GLOW_COLOR = new THREE.Color(1.0, 0.62, 0.26);
+export const WINDOW_GLOW_STEP = 0.3;
 
 /**
  * Window / door glass by how lit the room behind it is: [unlit, dim, bright]. The lit ones differ
@@ -135,13 +136,13 @@ const ROOM_GLOW = new THREE.Color(1.0, 0.62, 0.26);
 export const WINDOW_GLASS_LEVELS = {
   near: [
     BUILDING_MATERIALS.windowGlass,
-    createGlassMaterial({ color: 0xa9cff5, opacity: 0.5, dither: 'near', glow: ROOM_GLOW.clone().multiplyScalar(0.3) }),
-    createGlassMaterial({ color: 0xa9cff5, opacity: 0.5, dither: 'near', glow: ROOM_GLOW.clone().multiplyScalar(0.6) }),
+    createGlassMaterial({ color: 0xa9cff5, opacity: 0.5, dither: 'near', glow: WINDOW_GLOW_COLOR.clone().multiplyScalar(WINDOW_GLOW_STEP) }),
+    createGlassMaterial({ color: 0xa9cff5, opacity: 0.5, dither: 'near', glow: WINDOW_GLOW_COLOR.clone().multiplyScalar(2 * WINDOW_GLOW_STEP) }),
   ],
   far: [
     WINDOW_GLASS_FAR,
-    createGlassMaterial({ color: 0x93b4cc, dither: 'far', glow: ROOM_GLOW.clone().multiplyScalar(0.3) }),
-    createGlassMaterial({ color: 0x93b4cc, dither: 'far', glow: ROOM_GLOW.clone().multiplyScalar(0.6) }),
+    createGlassMaterial({ color: 0x93b4cc, dither: 'far', glow: WINDOW_GLOW_COLOR.clone().multiplyScalar(WINDOW_GLOW_STEP) }),
+    createGlassMaterial({ color: 0x93b4cc, dither: 'far', glow: WINDOW_GLOW_COLOR.clone().multiplyScalar(2 * WINDOW_GLOW_STEP) }),
   ],
 };
 
@@ -166,6 +167,7 @@ export function glassLodOf(material: THREE.Material): 'near' | 'far' | null {
 
 /** Skips a geometry group (three.js does not draw groups whose material is invisible). */
 const SKIP_GROUP = new THREE.MeshBasicMaterial({ visible: false });
+export const farGlassTwinOf = new WeakMap<THREE.Mesh, THREE.Mesh>();
 
 /**
  * Gives every mesh that uses a near glass material a twin on the same geometry that draws only
@@ -192,6 +194,7 @@ export function addFarGlassTwins(root: THREE.Object3D): void {
     twin.matrixAutoUpdate = m.matrixAutoUpdate;
     twin.updateMatrix();
     m.parent!.add(twin);
+    farGlassTwinOf.set(m, twin);
   }
 }
 

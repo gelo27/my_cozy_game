@@ -27,6 +27,7 @@ import { critterSounds } from './CritterSounds';
 import { RECIPES, DISH_BUFF, Recipe, matchesRecipe } from './Recipes';
 import { audioEngine } from '../audio/AudioEngine';
 import { CompanionNPC } from '../npc/CompanionNPC';
+import { NpcAnimationView } from '../npc/NpcAnimationView';
 import { MAX_WORKERS, WORKER_HIRE_COST, WorkerManager } from '../npc/WorkerManager';
 import { CROP_DEFINITIONS, CROP_TYPES } from '../farming/types/FarmingTypes';
 import { DISH_ORDER, WorkerNPC } from '../npc/WorkerNPC';
@@ -123,6 +124,7 @@ const FAINT_RAGDOLL_MS = 2800;
  * Owns one-button interaction routing so the E key / touch button always does the obvious thing.
  */
 export class GameplayManager {
+  private readonly npcAnimationView = new NpcAnimationView();
   public panel: GameplayPanel = null;
   public prompt: GameplayPrompt | null = null;
   public readonly fishing: FishingSystem;
@@ -449,14 +451,19 @@ export class GameplayManager {
 
   // ---------------------------------------------------------------- frame
 
-  public update(dt: number, input: InputManager, isDriving: boolean, keysG: boolean): void {
+  public update(dt: number, input: InputManager, isDriving: boolean, keysG: boolean, npcCamera: THREE.PerspectiveCamera | null = null, reduceNpcPoses = false): void {
     const pos = this.character.getPosition();
     const moving = pos.distanceToSquared(this.lastPlayerPos) > 0.0004;
     this.lastPlayerPos.copy(pos);
     const anchor = this.anchorOverride ?? pos;
     this.pets.update(dt, anchor, moving && !this.anchorOverride);
-    this.companion?.update(dt, anchor, !this.anchorOverride && !!this.character.swimAbility?.isSwimming);
-    this.workers?.update(dt, pos);
+    this.npcAnimationView.update(npcCamera, reduceNpcPoses);
+    const animationView = npcCamera ? this.npcAnimationView : null;
+    if (this.companion) {
+      this.companion.animationView = reduceNpcPoses ? animationView : null;
+      this.companion.update(dt, anchor, !this.anchorOverride && !!this.character.swimAbility?.isSwimming);
+    }
+    this.workers?.update(dt, pos, animationView);
     this.updateBuff(dt);
     this.invulnerable -= dt;
     this.douseInWater(pos);

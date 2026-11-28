@@ -25,6 +25,13 @@ export class PhysicsWorld {
   /** Bodies whose render transforms need fixed-step interpolation (currently the player). */
   private readonly interpolatedBodies = new Map<number, InterpolatedBodyPose>();
   private currentGravityY: number = PHYSICS_CONFIG.GRAVITY;
+  public stepCount = 0;
+  public onStaticGeometryChanged: ((minX: number, minZ: number, maxX: number, maxZ: number) => void) | null = null;
+  private readonly staticColliderBounds = new Map<number, THREE.Box3>();
+  private readonly worldBounds = new THREE.Box3();
+  private readonly boundsMatrix = new THREE.Matrix4();
+  private readonly boundsPosition = new THREE.Vector3();
+  private readonly boundsRotation = new THREE.Quaternion();
 
   public async init(): Promise<void> {
     if (this.initialized || this.disposed) return;
@@ -81,6 +88,8 @@ export class PhysicsWorld {
     this.initialized = false;
     this.accumulator = 0;
     this.interpolatedBodies.clear();
+    this.staticColliderBounds.clear();
+    this.onStaticGeometryChanged = null;
     this.scratchRay = null;
     if (this.world) {
       try {
@@ -194,6 +203,7 @@ export class PhysicsWorld {
         this.world.timestep = fixedStep;
         beforeStep?.(fixedStep);
         this.world.step();
+        this.stepCount++;
 
         // Save the new completed pose. Large one-tick jumps are teleports (for example respawn),
         // so snap both samples instead of interpolating through the world.
@@ -240,7 +250,7 @@ export class PhysicsWorld {
       .setRestitution(0.0)
       .setCollisionGroups(this.packCollisionGroups(group, 0xffff));
 
-    const collider = this.world.createCollider(colliderDesc, body);
+    const collider = this.createStaticCollider(colliderDesc, body);
     return { body, collider };
   }
 
@@ -261,7 +271,7 @@ export class PhysicsWorld {
       .setRestitution(0.0)
       .setCollisionGroups(this.packCollisionGroups(group, 0xffff));
 
-    const collider = this.world.createCollider(colliderDesc, body);
+    const collider = this.createStaticCollider(colliderDesc, body);
     return { body, collider };
   }
 
@@ -269,6 +279,10 @@ export class PhysicsWorld {
     if (!this.world || !this.initialized || !body) return;
     try {
       if (body.isValid()) {
+        this.forEachStaticCollider(body, (handle, bounds) => {
+          this.notifyStaticBounds(body, bounds);
+          this.staticColliderBounds.delete(handle);
+        });
         this.world.removeRigidBody(body);
       }
     } catch (err) {
@@ -280,11 +294,76 @@ export class PhysicsWorld {
     if (!this.world || !this.initialized || !collider) return;
     try {
       if (collider.isValid()) {
-        this.world.removeCollider(collider, true);
+        this.removeStaticCollider(collider, true);
       }
     } catch (err) {
       console.warn('[PhysicsWorld] removeCollider error:', err);
     }
+  }
+
+  /** Track local bounds so fixed geometry edits can invalidate spatial caches without a world scan. */
+  public createStaticCollider(desc: RAPIER.ColliderDesc, body: RAPIER.RigidBody): RAPIER.Collider {
+    const collider = this.world.createCollider(desc, body);
+    if (desc.isSensor || !body.isFixed()) return collider;
+    const shape = desc.shape;
+    const bounds = new THREE.Box3();
+    if (shape instanceof RAPIER.Cuboid) {
+      const { x, y, z } = shape.halfExtents;
+      bounds.min.set(-x, -y, -z);
+      bounds.max.set(x, y, z);
+    } else if (shape instanceof RAPIER.Cylinder) {
+      const { radius, halfHeight } = shape;
+      bounds.min.set(-radius, -halfHeight, -radius);
+      bounds.max.set(radius, halfHeight, radius);
+    } else if (shape instanceof RAPIER.TriMesh || shape instanceof RAPIER.ConvexPolyhedron) {
+      bounds.setFromArray(shape.vertices);
+    }
+    if (!bounds.isEmpty()) bounds.applyMatrix4(this.poseMatrix(desc.translation, desc.rotation));
+    this.staticColliderBounds.set(collider.handle, bounds);
+    this.notifyStaticBounds(body, bounds);
+    return collider;
+  }
+
+  public removeStaticCollider(collider: RAPIER.Collider, wakeUp: boolean): void {
+    const bounds = this.staticColliderBounds.get(collider.handle);
+    const body = bounds ? collider.parent() : null;
+    if (bounds && body) this.notifyStaticBounds(body, bounds);
+    this.world.removeCollider(collider, wakeUp);
+    this.staticColliderBounds.delete(collider.handle);
+  }
+
+  public moveStaticBody(body: RAPIER.RigidBody, position: RAPIER.Vector | null, rotation: RAPIER.Rotation | null, wakeUp: boolean): void {
+    const notify = (_handle: number, bounds: THREE.Box3) => this.notifyStaticBounds(body, bounds);
+    this.forEachStaticCollider(body, notify);
+    if (position) body.setTranslation(position, wakeUp);
+    if (rotation) body.setRotation(rotation, wakeUp);
+    this.forEachStaticCollider(body, notify);
+  }
+
+  private forEachStaticCollider(body: RAPIER.RigidBody, visit: (handle: number, bounds: THREE.Box3) => void): void {
+    if (!body.isFixed()) return;
+    const count = body.numColliders();
+    for (let i = 0; i < count; i++) {
+      const handle = body.collider(i).handle;
+      const bounds = this.staticColliderBounds.get(handle);
+      if (bounds) visit(handle, bounds);
+    }
+  }
+
+  private poseMatrix(position: RAPIER.Vector, rotation: RAPIER.Rotation): THREE.Matrix4 {
+    this.boundsPosition.set(position.x, position.y, position.z);
+    this.boundsRotation.set(rotation.x, rotation.y, rotation.z, rotation.w);
+    return this.boundsMatrix.makeRotationFromQuaternion(this.boundsRotation).setPosition(this.boundsPosition);
+  }
+
+  private notifyStaticBounds(body: RAPIER.RigidBody, local: THREE.Box3): void {
+    if (!this.onStaticGeometryChanged) return;
+    if (local.isEmpty()) {
+      this.onStaticGeometryChanged(-Infinity, -Infinity, Infinity, Infinity);
+      return;
+    }
+    const bounds = this.worldBounds.copy(local).applyMatrix4(this.poseMatrix(body.translation(), body.rotation()));
+    this.onStaticGeometryChanged(bounds.min.x, bounds.min.z, bounds.max.x, bounds.max.z);
   }
 
   public createStaticTrimesh(
@@ -306,7 +385,7 @@ export class PhysicsWorld {
     const bodyDesc = this.rapier.RigidBodyDesc.fixed().setTranslation(position.x, position.y, position.z);
     const body = this.world.createRigidBody(bodyDesc);
     try {
-      return { body, collider: this.world.createCollider(colliderDesc, body) };
+      return { body, collider: this.createStaticCollider(colliderDesc, body) };
     } catch (error) {
       this.world.removeRigidBody(body);
       throw error;

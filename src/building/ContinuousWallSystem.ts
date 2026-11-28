@@ -72,7 +72,7 @@ const FLOOR_SIDES: WallFaceSide[] = ['top', 'bottom'];
 export class ContinuousWallSystem {
   public readonly lastSolvedCorners = new Map<string, SolvedSegmentCorners>();
 
-  private readonly chunks: Record<Layer, Map<string, PaintableMesh>> = { walls: new Map(), floors: new Map(), foundations: new Map() };
+  private readonly chunks: Record<Layer, Map<string, PaintableMesh[]>> = { walls: new Map(), floors: new Map(), foundations: new Map() };
   private readonly dirty: Record<Layer, Set<string>> = { walls: new Set(), floors: new Set(), foundations: new Set() };
   private readonly unconfirmed: Record<Layer, Set<string>> = { walls: new Set(), floors: new Set(), foundations: new Set() };
   /** Wall ids last baked into each wall chunk (to drop their solved corners on rebuild) */
@@ -83,17 +83,18 @@ export class ContinuousWallSystem {
   constructor(
     private readonly sceneGroup: THREE.Group,
     private readonly paint: WallPaintingSystem,
-    private readonly source: PieceSource
+    private readonly source: PieceSource,
+    private readonly detailOf: (piece: BuiltPiece) => THREE.Group | undefined,
   ) {}
 
   // ------------------------------------------------------------------ queries
 
   public getWallMeshes(): THREE.Mesh[] {
-    return Array.from(this.chunks.walls.values(), (c) => c.mesh);
+    return Array.from(this.chunks.walls.values()).flatMap((chunk) => chunk.map((c) => c.mesh));
   }
 
   public getFloorMeshes(): THREE.Mesh[] {
-    return Array.from(this.chunks.floors.values(), (c) => c.mesh);
+    return Array.from(this.chunks.floors.values()).flatMap((chunk) => chunk.map((c) => c.mesh));
   }
 
   public getLastSolvedCorners(): Map<string, SolvedSegmentCorners> {
@@ -199,7 +200,9 @@ export class ContinuousWallSystem {
   /** Re-skins every baked face (after paint was loaded or cleared in bulk). */
   public repaintAll(): void {
     for (const layer of ['walls', 'floors'] as const) {
-      for (const chunk of this.chunks[layer].values()) chunk.restyle(null, this.resolveStyle);
+      for (const chunk of this.chunks[layer].values()) {
+        for (const mesh of chunk) mesh.restyle(null, this.resolveStyle);
+      }
     }
     this.pendingRestyle.clear();
   }
@@ -212,7 +215,7 @@ export class ContinuousWallSystem {
 
   public dispose(): void {
     for (const layer of LAYERS) {
-      for (const chunk of this.chunks[layer].values()) chunk.dispose();
+      for (const chunk of this.chunks[layer].values()) for (const mesh of chunk) mesh.dispose();
       this.chunks[layer].clear();
       this.dirty[layer].clear();
       this.unconfirmed[layer].clear();
@@ -220,6 +223,11 @@ export class ContinuousWallSystem {
     this.chunkWallIds.clear();
     this.lastSolvedCorners.clear();
     this.pendingRestyle.clear();
+  }
+
+  public markLodOwnerChanged(piece: BuiltPiece): void {
+    const layer = layerOf(piece.type);
+    if (layer && piece.isConfirmed) this.dirty[layer].add(chunkKeyOf(piece.position.x, piece.position.z));
   }
 
   // ------------------------------------------------------------------ internals
@@ -279,19 +287,41 @@ export class ContinuousWallSystem {
     // Walls first: floors are cut to the freshly solved wall corners
     const segCache = new Map<string, WallSeg>();
     const openingCache = new Map<string, WallOpening[]>();
-    for (const [key, walls] of members.walls) this.rebuildWallChunk(key, walls, segCache, openingCache);
-    for (const [key, floors] of members.floors) this.rebuildFloorChunk(key, floors, segCache, openingCache);
-    for (const [key, blocks] of members.foundations) this.rebuildFoundationChunk(key, blocks);
+    for (const [key, walls] of members.walls) {
+      for (const id of this.chunkWallIds.get(key) ?? []) this.lastSolvedCorners.delete(id);
+      if (walls.length) this.chunkWallIds.set(key, walls.map((wall) => wall.id));
+      else this.chunkWallIds.delete(key);
+      this.forEachOwner('walls', key, walls, (parent, group) => this.rebuildWallChunk(key, parent, group, segCache, openingCache));
+    }
+    for (const [key, floors] of members.floors) {
+      this.forEachOwner('floors', key, floors, (parent, group) => this.rebuildFloorChunk(key, parent, group, segCache, openingCache));
+    }
+    for (const [key, blocks] of members.foundations) {
+      this.forEachOwner('foundations', key, blocks, (parent, group) => this.rebuildFoundationChunk(key, parent, group));
+    }
   }
 
-  private replaceChunk(layer: Layer, key: string, buffers: MeshBuffers | null, materials: THREE.Material | THREE.Material[], paintable: boolean): void {
-    this.chunks[layer].get(key)?.dispose();
+  private forEachOwner(layer: Layer, key: string, pieces: BuiltPiece[], rebuild: (parent: THREE.Group, pieces: BuiltPiece[]) => void): void {
+    for (const mesh of this.chunks[layer].get(key) ?? []) mesh.dispose();
     this.chunks[layer].delete(key);
-    if (!buffers || buffers.isEmpty()) return;
+    const owners = new Map<THREE.Group, BuiltPiece[]>();
+    for (const piece of pieces) {
+      const parent = this.detailOf(piece) ?? this.sceneGroup;
+      const group = owners.get(parent);
+      if (group) group.push(piece);
+      else owners.set(parent, [piece]);
+    }
+    for (const [parent, group] of owners) rebuild(parent, group);
+  }
+
+  private addChunkMesh(layer: Layer, key: string, parent: THREE.Group, buffers: MeshBuffers, materials: THREE.Material | THREE.Material[], paintable: boolean): void {
+    if (buffers.isEmpty()) return;
     const chunk = new PaintableMesh(buffers, materials, `ContinuousWallSystem_${layer}_${key}`, paintable ? this.resolveStyle : null);
     chunk.mesh.userData.paintable = chunk;
-    this.sceneGroup.add(chunk.mesh);
-    this.chunks[layer].set(key, chunk);
+    parent.add(chunk.mesh);
+    const meshes = this.chunks[layer].get(key);
+    if (meshes) meshes.push(chunk);
+    else this.chunks[layer].set(key, [chunk]);
   }
 
   private segOf(piece: BuiltPiece, cache: Map<string, WallSeg>): WallSeg {
@@ -300,14 +330,7 @@ export class ContinuousWallSystem {
     return seg;
   }
 
-  private rebuildWallChunk(key: string, walls: BuiltPiece[], segCache: Map<string, WallSeg>, openingCache: Map<string, WallOpening[]>): void {
-    for (const id of this.chunkWallIds.get(key) ?? []) this.lastSolvedCorners.delete(id);
-    this.chunkWallIds.set(key, walls.map((w) => w.id));
-    if (walls.length === 0) {
-      this.chunkWallIds.delete(key);
-      this.replaceChunk('walls', key, null, [], true);
-      return;
-    }
+  private rebuildWallChunk(key: string, parent: THREE.Group, walls: BuiltPiece[], segCache: Map<string, WallSeg>, openingCache: Map<string, WallOpening[]>): void {
     const b = new MeshBuffers();
     const style = {
       edge: this.paint.getWallEdgeMaterialIndex(),
@@ -328,14 +351,10 @@ export class ContinuousWallSystem {
       emitWall(b, solved, openings, style, covers);
       wall.meshGroup.visible = false;
     }
-    this.replaceChunk('walls', key, b, this.paint.getAllMaterials(), true);
+    this.addChunkMesh('walls', key, parent, b, this.paint.getAllMaterials(), true);
   }
 
-  private rebuildFloorChunk(key: string, floors: BuiltPiece[], segCache: Map<string, WallSeg>, openingCache: Map<string, WallOpening[]>): void {
-    if (floors.length === 0) {
-      this.replaceChunk('floors', key, null, [], true);
-      return;
-    }
+  private rebuildFloorChunk(key: string, parent: THREE.Group, floors: BuiltPiece[], segCache: Map<string, WallSeg>, openingCache: Map<string, WallOpening[]>): void {
     const b = new MeshBuffers();
     const style = {
       edge: this.paint.getMaterialIndex(FLOOR_TRIM_WALLPAPER_ID),
@@ -375,14 +394,10 @@ export class ContinuousWallSystem {
       emitFloor(b, floor, neighbourFloors, walls, style);
       floor.meshGroup.visible = false;
     }
-    this.replaceChunk('floors', key, b, this.paint.getAllMaterials(), true);
+    this.addChunkMesh('floors', key, parent, b, this.paint.getAllMaterials(), true);
   }
 
-  private rebuildFoundationChunk(key: string, blocks: BuiltPiece[]): void {
-    if (blocks.length === 0) {
-      this.replaceChunk('foundations', key, null, [], false);
-      return;
-    }
+  private rebuildFoundationChunk(key: string, parent: THREE.Group, blocks: BuiltPiece[]): void {
     const b = new MeshBuffers();
     const taken = foundationLookup(
       blocks.flatMap((blk) => this.source.near(blk.position, 2.5).filter((p) => p.isConfirmed && isFoundationPiece(p.type)))
@@ -393,7 +408,7 @@ export class ContinuousWallSystem {
       blk.meshGroup.visible = false;
     }
     b.endGroup(null, 0);
-    this.replaceChunk('foundations', key, b, BUILDING_MATERIALS.stone, false);
+    this.addChunkMesh('foundations', key, parent, b, BUILDING_MATERIALS.stone, false);
   }
 
   private applyRestyle(): void {
@@ -410,7 +425,9 @@ export class ContinuousWallSystem {
     }
     this.pendingRestyle.clear();
     for (const l of ['walls', 'floors'] as const) {
-      for (const [key, keys] of byChunk[l]) this.chunks[l].get(key)?.restyle(keys, this.resolveStyle);
+      for (const [key, keys] of byChunk[l]) {
+        for (const mesh of this.chunks[l].get(key) ?? []) mesh.restyle(keys, this.resolveStyle);
+      }
     }
   }
 }

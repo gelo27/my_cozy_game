@@ -619,7 +619,7 @@ export class RockField {
     const body = this.physics.world.createRigidBody(
       R.RigidBodyDesc.fixed().setTranslation(rock.position.x, rock.position.y, rock.position.z).setRotation({ x: q.x, y: q.y, z: q.z, w: q.w })
     );
-    const collider = this.physics.world.createCollider(
+    const collider = this.physics.createStaticCollider(
       desc.setFriction(0.6).setRestitution(0).setCollisionGroups(this.physics.packCollisionGroups(COLLISION_GROUPS.ENVIRONMENT, 0xffff)),
       body
     );

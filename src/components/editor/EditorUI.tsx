@@ -12,6 +12,7 @@ import { MusicPanel } from './MusicPanel';
 import { CavePanel } from './CavePanel';
 import { ScenePanel } from './ScenePanel';
 import { RenderPanel } from './RenderPanel';
+import { NpcRoutePanel } from './NpcRoutePanel';
 import { btn, chip, Section, Slider, NumberField } from './EditorWidgets';
 import { GameEngine, DevStats } from '../../engine/GameEngine';
 import { EditorTool, isScatterable } from '../../editor/EditorController';
@@ -2010,7 +2011,19 @@ const DebugTab: React.FC<EditorUIProps> = ({ engine, stats, isWireframe, onToggl
         <button className={chip(showConsole)} onClick={onToggleConsole}>
           <Terminal className="w-3.5 h-3.5" /> Консоль подій
         </button>
+        <button className={chip(w.npcRoadDebug.enabled)} aria-pressed={w.npcRoadDebug.enabled} onClick={() => {
+          w.npcRoadDebug.toggle();
+          force((value) => value + 1);
+        }}>
+          <Spline className="w-3.5 h-3.5" /> Граф доріг NPC
+        </button>
+        {w.npcRoadDebug.enabled && <div className="flex flex-wrap gap-x-2 gap-y-0.5 px-1 text-[10px]">
+          <span className="text-sky-300">Не перевірено</span>
+          <span className="text-green-300">Прохід</span>
+          <span className="text-red-300">Перешкода</span>
+        </div>}
       </Section>
+      {w.npcRouteTester && <NpcRoutePanel tester={w.npcRouteTester} />}
       <Section title="Симуляція">
         <Slider
           label="Швидкість часу"

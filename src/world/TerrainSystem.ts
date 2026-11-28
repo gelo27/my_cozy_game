@@ -193,12 +193,14 @@ export class TerrainSystem {
   public revision = 0;
   public lastHeightChange: GridRect | null = null;
   private waterHeightChanges: GridRect | null = null;
+  private pendingColliderBounds: GridRect | null = null;
   /** Bumped whenever a tile changes (grass density follows it). */
   public tileRevision = 0;
   /** Told which cells' tiles changed (inclusive cell rect), e.g. so the 3D grass redoes only them. */
   public onTilesDirty: ((x0: number, z0: number, x1: number, z1: number) => void) | null = null;
   /** Told which vertices' heights changed (inclusive vertex rect). */
   public onHeightsDirty: ((x0: number, z0: number, x1: number, z1: number) => void) | null = null;
+  public onNavigationDirty: ((kind: 'tiles' | 'heights', x0: number, z0: number, x1: number, z1: number) => void) | null = null;
   /** The grass surface texture (3D grass takes its colour from it). */
   public grassLayer!: THREE.Texture;
   /** The sand surface texture (the open-sea bed continues it past the map edge). */
@@ -442,6 +444,7 @@ export class TerrainSystem {
     this.splatDirty = true;
     this.tileRevision++;
     this.onTilesDirty?.(x0, z0, x1, z1);
+    this.onNavigationDirty?.('tiles', x0, z0, x1, z1);
   }
 
   /**
@@ -550,9 +553,11 @@ export class TerrainSystem {
     }
     this.lastHeightChange = { x0: minX, z0: minZ, x1: maxX, z1: maxZ };
     this.waterHeightChanges = unionRect(this.waterHeightChanges, this.lastHeightChange);
+    this.pendingColliderBounds = unionRect(this.pendingColliderBounds, this.lastHeightChange);
     this.revision++;
     this.saveEdits++;
     this.onHeightsDirty?.(minX, minZ, maxX, maxZ);
+    this.onNavigationDirty?.('heights', minX, minZ, maxX, maxZ);
   }
 
   /** Call once per frame: uploads changed chunks / weights; physics rebuilds at most 4x per second. */
@@ -1506,6 +1511,14 @@ vec3 terrainColor() {
       );
     }
     this.physicsDirtyChunks.clear();
+    const bounds = this.pendingColliderBounds;
+    this.pendingColliderBounds = null;
+    if (bounds) {
+      this.physics.onStaticGeometryChanged?.(
+        bounds.x0 - WORLD_HALF - 1, bounds.z0 - WORLD_HALF - 1,
+        bounds.x1 - WORLD_HALF + 1, bounds.z1 - WORLD_HALF + 1,
+      );
+    }
   }
 
   /** Sea bed under the open sea, and invisible walls far out in it so nothing leaves the world. */

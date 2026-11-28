@@ -500,11 +500,12 @@ export class FieldManager {
     }
     current.crop = crop;
     current.wetness = crop?.isWatered ? 1 : 0;
-    this.markCropsDirty();
+    this.markCropsDirty(current.id);
   }
 
   /** Called when the shovel digs a new field (not when a save restores one). */
   public onDug: ((field: FarmField) => void) | null = null;
+  public onWorkStateChanged: ((fieldId: string) => void) | null = null;
 
   public createField(gx: number, gz: number, crop: CropState | null = null, prevTiles?: number[]): FarmField | null {
     const terrain = this.terrain;
@@ -541,6 +542,7 @@ export class FieldManager {
     if (!Number.isInteger(gx) || !Number.isInteger(gz)) this.fractionalFields.add(field);
     this.editorRevision++;
     this.dirty = true;
+    this.onWorkStateChanged?.(field.id);
     return field;
   }
 
@@ -563,6 +565,7 @@ export class FieldManager {
     this.fractionalFields.delete(field);
     this.editorRevision++;
     this.dirty = true;
+    this.onWorkStateChanged?.(id);
     return true;
   }
 
@@ -571,6 +574,7 @@ export class FieldManager {
     for (const f of this.fields.values()) {
       this.group.remove(f.indicator);
       this.dryOut(f);
+      this.onWorkStateChanged?.(f.id);
     }
     this.fields.clear();
     this.fieldsByOrigin.clear();
@@ -580,8 +584,9 @@ export class FieldManager {
   }
 
   /** Call after a field's crop type or stage changed. */
-  public markCropsDirty(): void {
+  public markCropsDirty(fieldId: string): void {
     this.dirty = true;
+    this.onWorkStateChanged?.(fieldId);
   }
 
   // ---------------------------------------------------------------- ghost
@@ -949,24 +954,32 @@ export class FieldManager {
   private readonly activeLodTransitions = new Map<CropLodSlot, Batch>();
   private readonly lodRepack = new Set<Batch>();
   private pendingLodTransitions = false;
+  private hardLod = false;
 
   /**
    * Camera movement selects visibility and LOD targets. Active fades advance every frame,
    * including when the camera stops on either side of the visibility boundary.
    */
   public updateVisibility(camera: THREE.Vector3, dt: number): void {
+    const hardLod = userSettings.graphicsQuality === 'performance';
+    const modeChanged = hardLod !== this.hardLod;
+    this.hardLod = hardLod;
     const moving = camera.distanceToSquared(this.visibilityAt) >= 0.25;
     if (moving) this.visibilityAt.copy(camera);
+    if (modeChanged && hardLod) {
+      for (const chunk of this.fadingChunks) chunk.coverage = Number(chunk.targetVisible);
+      this.fadingChunks.clear();
+    }
     let chunkStarted = false;
-    if (camera.x !== this.chunkVisibilityAt.x || camera.z !== this.chunkVisibilityAt.y) {
+    if (modeChanged || camera.x !== this.chunkVisibilityAt.x || camera.z !== this.chunkVisibilityAt.y) {
       this.chunkVisibilityAt.set(camera.x, camera.z);
       chunkStarted = this.selectChunkVisibility(camera);
     }
-    const chunkFinished = this.advanceChunkVisibility(dt);
+    const chunkFinished = !hardLod && this.advanceChunkVisibility(dt);
     const repack = this.lodRepack;
     for (const [slot, batch] of this.activeLodTransitions) {
       slot.progress += dt / CROP_LOD_SECONDS;
-      if (slot.progress >= 1) {
+      if (hardLod || slot.progress >= 1) {
         this.activeLodTransitions.delete(slot);
         slot.progress = -1;
         slot.far = !slot.far;
@@ -980,7 +993,7 @@ export class FieldManager {
       }
     }
     const canStartQueued = this.pendingLodTransitions && this.activeLodTransitions.size < MAX_CROP_LOD_TRANSITIONS;
-    if (repack.size || canStartQueued || moving || chunkStarted || chunkFinished) {
+    if (modeChanged || repack.size || canStartQueued || moving || chunkStarted || chunkFinished) {
       this.updateCropLodSelection(camera);
     }
     for (const batch of repack) if (batch.visible) this.repackCropLods(batch);
@@ -996,7 +1009,7 @@ export class FieldManager {
       const visible = dx * dx + dz * dz < threshold * threshold;
       if (chunk.targetVisible === visible) continue;
       // Loading a save should draw already nearby chunks immediately.
-      if (chunk.targetVisible === null) chunk.coverage = Number(visible);
+      if (this.hardLod || chunk.targetVisible === null) chunk.coverage = Number(visible);
       else this.fadingChunks.add(chunk);
       chunk.targetVisible = visible;
       changed = true;
@@ -1027,8 +1040,7 @@ export class FieldManager {
 
   private updateCropLodSelection(camera: THREE.Vector3): void {
     this.pendingLodTransitions = false;
-    const performanceMode = userSettings.graphicsQuality === 'performance';
-    const startsPerFrame = performanceMode ? 1 : CROP_LOD_STARTS_PER_FRAME;
+    const startsPerFrame = this.hardLod ? 1 : CROP_LOD_STARTS_PER_FRAME;
     let starts = 0;
     for (const b of this.batches.values()) {
       const wasVisible = b.visible;
@@ -1069,9 +1081,7 @@ export class FieldManager {
         }
         starts++;
         this.lodRepack.add(b);
-        if (performanceMode) {
-          // One matrix repack per LOD change, without overlapping both meshes or uploading fades.
-          // The chunk's timed visibility dither is independent of this choice.
+        if (this.hardLod) {
           slot.far = wantFar;
           this.cropLodLevels.set(slot.field, wantFar);
           continue;

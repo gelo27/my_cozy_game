@@ -21,6 +21,7 @@ import { buildDecorRockLods } from './RockModels';
 import { createGeneratedRockMaterial } from './GeneratedRockMaterial';
 import { buildGeneratedRock, isGeneratedRockType, MAX_GENERATED_ROCKS, setGeneratedRockSurface, type GeneratedRockModel, type GeneratedRockParams, type GeneratedRockSave, type GeneratedRockSurface } from './GeneratedRocks';
 import { COLLISION_GROUPS } from '../config/constants';
+import { userSettings } from '../config/userSettings';
 import { FLOWER_MATERIAL, loadFlowerModels } from './FlowerModels';
 import { COUCH_GRASS_MATERIAL, loadCouchGrassModel } from './CouchGrassModel';
 import { withVertexLightingQuality } from './VertexLightingQuality';
@@ -577,6 +578,7 @@ interface PropBatch {
   passZ: number;
   /** Wearing its type's distance-dither materials (the cell reaches into the fade band). */
   fading: boolean;
+  hardVisible?: boolean;
 }
 
 /**
@@ -1010,6 +1012,8 @@ export class PropSystem {
   /** Shows only the cells within each type's draw distance of the camera (call once per frame). */
   public updateVisibility(camera: THREE.Vector3, editing = false): void {
     const now = performance.now();
+    const performanceMode = userSettings.graphicsQuality === 'performance';
+    const fadeSeconds = performanceMode ? 0 : veg.lodFade;
     const dt = this.lastVisibilityAt ? Math.min(0.1, (now - this.lastVisibilityAt) / 1000) : 0;
     this.lastVisibilityAt = now;
     stepTreeWind(dt);
@@ -1051,23 +1055,36 @@ export class PropSystem {
         }
         continue;
       }
-      if (band && !b.lods) {
+      if (!performanceMode && band && !b.lods) {
+        b.hardVisible = undefined;
         this.passFade(b, camera, Math.sqrt(d2), band);
         continue;
       }
       const lodBand = b.lods ? LOD_FADE_BAND[b.def.id] : undefined;
+      const hardCull = performanceMode && (band || lodBand);
       // A dissolving type stays drawn a little past its distance: the shader jitters each tree's
-      const reach = lodBand ? view + lodBand * 0.15 + 1 : view;
+      const reach = hardCull
+        ? view + (b.hardVisible === undefined ? 0 : b.hardVisible ? 2 : -2)
+        : lodBand ? view + lodBand * 0.15 + 1 : view;
       const visible = b.ids.length > 0 && d2 < reach * reach;
+      b.hardVisible = hardCull ? visible : undefined;
+      if (performanceMode && b.fading) {
+        b.fading = false;
+        if (b.lods) b.lods.setFarMaterials(null);
+        else b.mesh.material = this.geometries.get(b.def.id)!.materials;
+      }
       if (!b.lods) {
         b.mesh.visible = visible;
         continue;
       }
       b.lods.setVisible(visible);
+      if (performanceMode && b.lods.busy) b.lods.step(dt, 0, this.matrixOf);
       if (!visible) continue;
-      if (lodBand) this.passLodFade(b, camera, view, lodBand);
-      b.lods.step(dt, veg.lodFade, this.matrixOf);
-      if (lodPass) this.passLods(b, camera, Math.sqrt(d2));
+      if (!performanceMode) {
+        if (lodBand) this.passLodFade(b, camera, view, lodBand);
+        b.lods.step(dt, fadeSeconds, this.matrixOf);
+      }
+      if (lodPass) this.passLods(b, camera, Math.sqrt(d2), fadeSeconds);
     }
   }
 
@@ -1076,7 +1093,7 @@ export class PropSystem {
    * since the cell's last pass, and when the whole cell lies inside one LOD band (every tree there
    * wants the same level and already has it).
    */
-  private passLods(b: PropBatch, camera: THREE.Vector3, near: number): void {
+  private passLods(b: PropBatch, camera: THREE.Vector3, near: number, fadeSeconds: number): void {
     const lods = b.lods!;
     const moved = Math.abs(camera.x - b.passX) + Math.abs(camera.z - b.passZ) > LOD_PASS_MOVE;
     if (!moved && lods.uniform >= 0) return;
@@ -1101,7 +1118,7 @@ export class PropSystem {
     b.passX = camera.x;
     b.passZ = camera.z;
     let all = -2;
-    const fade = MOBILE && isDecorRock(b.def.id) ? 0 : veg.lodFade;
+    const fade = MOBILE && isDecorRock(b.def.id) ? 0 : fadeSeconds;
     lods.forEach((id, level) => {
       const want = this.levelFor(b, this.props.get(id)!, level);
       if (want !== level) lods.setLevel(id, want, this.matrixOf(id, PropSystem._m2), fade);
@@ -1582,7 +1599,7 @@ export class PropSystem {
         const body = this.bodies.get(prop.id);
         if (body) {
           const at = body.translation();
-          body.setTranslation({ x: at.x, y: at.y + delta, z: at.z }, false);
+          this.physics.moveStaticBody(body, { x: at.x, y: at.y + delta, z: at.z }, null, false);
         }
       }
     };
@@ -1649,7 +1666,7 @@ export class PropSystem {
     const rotation = PropSystem._q.setFromEuler(PropSystem._euler.set(prop.tilt?.[0] ?? 0, prop.rotationY, prop.tilt?.[1] ?? 0, 'YXZ'));
     const body = world.createRigidBody(rapier.RigidBodyDesc.fixed().setTranslation(x, y, z).setRotation(rotation));
     for (const desc of colliders) {
-      const collider = world.createCollider(desc, body);
+      const collider = this.physics.createStaticCollider(desc, body);
       (collider as unknown as { userData: unknown }).userData = { surface: 'stone' };
     }
     this.bodies.set(prop.id, body);

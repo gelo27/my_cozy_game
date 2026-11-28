@@ -69,6 +69,14 @@ function roofMesh(roof: BuiltPiece): THREE.Mesh | null {
   return found;
 }
 
+export function getRoofAtticFinish(roof: BuiltPiece): { material: THREE.MeshLambertMaterial; width: number; height: number } {
+  const mesh = roofMesh(roof);
+  const material = Array.isArray(mesh?.material) ? mesh.material[2] : undefined;
+  const tile = mesh?.userData.atticTile as { width: number; height: number } | undefined;
+  return { material: (material as THREE.MeshLambertMaterial | undefined) ?? PROCEDURAL_ROOF_MATERIALS.gableWall,
+    width: tile?.width ?? 1, height: tile?.height ?? 1 };
+}
+
 /**
  * Applies the roof's style and the attic finish. Attic UVs come out of the generator in metres;
  * they are scaled to the wall finish's tile size, remembered so repeated calls stay exact.

@@ -114,6 +114,11 @@ interface HistorySwap {
  * All edits are undoable (whole-world snapshots are small: ~85 KB for terrain + props JSON).
  */
 export class EditorController {
+  public npcRouteTest: {
+    picking: 'start' | 'goal' | null;
+    pick(point: THREE.Vector3): void;
+    stop(): void;
+  } | null = null;
   public active = false;
   public readonly state: EditorState = {
     tool: 'select',
@@ -270,6 +275,7 @@ export class EditorController {
     scene.add(this.gizmoTarget);
 
     dom.addEventListener('pointerdown', this.onPointerDown);
+    dom.addEventListener('pointerdown', this.onRouteTestPointerDown, true);
     window.addEventListener('pointerup', this.onPointerUp);
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('keydown', this.onKeyDown);
@@ -284,6 +290,7 @@ export class EditorController {
     this.caves.dispose();
     this.bridges.dispose();
     this.dom.removeEventListener('pointerdown', this.onPointerDown);
+    this.dom.removeEventListener('pointerdown', this.onRouteTestPointerDown, true);
     window.removeEventListener('pointerup', this.onPointerUp);
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('keydown', this.onKeyDown);
@@ -591,6 +598,19 @@ export class EditorController {
 
   // ---------------------------------------------------------------- input
 
+  private onRouteTestPointerDown = (e: PointerEvent): void => {
+    const routeTest = this.npcRouteTest;
+    if (!this.active || !routeTest?.picking || e.button !== 0) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const rect = this.dom.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const cursor = new THREE.Vector2((e.clientX - rect.left) / rect.width * 2 - 1, 1 - (e.clientY - rect.top) / rect.height * 2);
+    this.raycaster.setFromCamera(cursor, this.camera);
+    const point = this.terrain.raycast(this.raycaster.ray, 300, this.hit);
+    if (point && this.terrain.isInside(point.x, point.z)) routeTest.pick(point);
+  };
+
   private onPointerDown = (e: PointerEvent): void => {
     if (!this.active) return;
     if (e.button === 2) {
@@ -674,6 +694,11 @@ export class EditorController {
 
   private onKeyDown = (e: KeyboardEvent): void => {
     if (!this.active) return;
+    if (e.code === 'Escape' && this.npcRouteTest?.picking) {
+      e.preventDefault();
+      this.npcRouteTest.stop();
+      return;
+    }
     const tag = (e.target as HTMLElement)?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     this.keys.add(e.code);
@@ -728,6 +753,13 @@ export class EditorController {
     this.updateFlyCamera(dt);
     this.rivers.update(dt);
     this.caves.update(dt);
+
+    if (this.npcRouteTest?.picking) {
+      this.sceneHover?.(null);
+      this.updateCursor(false);
+      this.updateGhost(false);
+      return;
+    }
 
     const { tool } = this.state;
     if (tool === 'bridge') {

@@ -4,6 +4,7 @@ import type { TerrainSystem } from '../TerrainSystem';
 import { riverWorld } from './RiverWorld';
 import { WATER_DETAIL_GLSL, WATER_RIPPLE_GLSL, rippleUniforms } from '../../scene/WaterDetails';
 import { SEA_SURFACE_GLSL, WATER_LIGHT_GLSL, WATER_NORMAL_GLSL, WATER_SURFACE_GLSL, waterSurfaceUniforms } from '../WaterSurface';
+import { maskWaterForScreenSpaceLighting } from '../../scene/ScreenSpaceLighting';
 import { buildLakeGeometry, buildRiverGeometry } from './RiverMesh';
 import type { RiverDef, RiverSample, WaterfallInfo } from './RiverTypes';
 
@@ -277,6 +278,7 @@ export class RiverSystem {
     mat.customProgramCacheKey = () => (lake ? 'water-lake' : 'water-river');
     mat.onBeforeCompile = (shader) => {
       injectNightLights(shader);
+      maskWaterForScreenSpaceLighting(shader);
       shader.uniforms.uTime = this.uniforms.uTime;
       shader.uniforms.uDay = this.uniforms.uDay;
       Object.assign(shader.uniforms, waterSurfaceUniforms, rippleUniforms);

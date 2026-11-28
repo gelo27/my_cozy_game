@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { ditherBaseMaterial } from '../world/LodDither';
 
 /**
  * See-through cutaway for building and painting: whatever building geometry stands between the
@@ -176,7 +177,7 @@ export function patchCutawayMaterials(root: THREE.Object3D): void {
     const mesh = o as THREE.Mesh;
     if (!mesh.isMesh) return;
     const mat = mesh.material;
-    if (Array.isArray(mat)) for (const m of mat) patchMaterial(m as Patchable);
-    else if (mat) patchMaterial(mat as Patchable);
+    if (Array.isArray(mat)) for (const m of mat) patchMaterial(ditherBaseMaterial(m));
+    else if (mat) patchMaterial(ditherBaseMaterial(mat));
   });
 }

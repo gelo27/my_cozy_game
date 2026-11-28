@@ -7,6 +7,7 @@ import { GridNavigator, NavDoor, PathPoint } from '../navigation/GridNavigator';
 import { emitWaterRipple } from '../scene/WaterDetails';
 import { riverWorld } from '../world/rivers/RiverWorld';
 import { npcSwimDepth, npcSwimFeet, npcWaterLevel } from './NPCWater';
+import type { NpcAnimationView } from './NpcAnimationView';
 
 /** How villagers use doors (BuildingManager behind it). */
 export interface DoorControl {
@@ -46,6 +47,8 @@ export class NPCAgent {
   public static onFootstep: ((intensity: number, agent: NPCAgent) => void) | null = null;
   public readonly model: CharacterModel;
   public readonly name: string;
+  public animationView: NpcAnimationView | null = null;
+  private poseInterval: number | null = null;
   /** Debug: draws the current path when enabled. */
   public debugLine: THREE.Line | null = null;
   /**
@@ -261,7 +264,7 @@ export class NPCAgent {
   private driveRoute(dt: number, goal: THREE.Vector3 | null, pace: number, other: THREE.Vector3, look: THREE.Vector3 | null): void {
     const p = this.routePosition;
     const startX = p.x, startZ = p.z;
-    if (goal) this.steer(p, goal, dt);
+    if (goal) this.updatePath(p, goal, dt);
     else this.clearPath();
     this.updateDoors(p, other);
     if (this.isSwimming) pace *= WATER_PHYSICS_CONFIG.SWIM_BASE_SPEED * WATER_PHYSICS_CONFIG.SWIM_WALK_SPEED_RATIO / NPC_WALK;
@@ -274,6 +277,8 @@ export class NPCAgent {
       const step = Math.min(remaining, distance);
       const t = distance > 0 ? step / distance : 1;
       const x = p.x + dx * t, z = p.z + dz * t;
+      // A background step can cross several cells. Check the whole traversed segment
+      // against current navigation data, including edits made since the route was planned.
       const y = this.nav.routeHeight(p.x, p.z, p.y - NPC_FEET, x, z);
       if (!Number.isFinite(y)) {
         this.clearPath();
@@ -330,7 +335,10 @@ export class NPCAgent {
   }
 
   /** Plays the locomotion clip for horizontal speed `hs`. */
-  protected animate(dt: number, hs: number, faceAngle: number | null): void {
+  protected animate(dt: number, hs: number, faceAngle: number | null, allowBaked = true): void {
+    this.poseInterval = allowBaked
+      ? this.animationView?.poseInterval(this.model.group.position, this.poseInterval, !this.controller) ?? null
+      : null;
     this.model.updateAnimation(
       dt,
       {
@@ -344,7 +352,9 @@ export class NPCAgent {
         velocity3D: this.isSwimming ? NPCAgent._swimVelocity : undefined,
         verticalVelocity: this.grounded ? 0 : this.vy,
       },
-      faceAngle
+      faceAngle,
+      0,
+      this.poseInterval
     );
   }
 
@@ -353,8 +363,18 @@ export class NPCAgent {
     return this.pathIndex >= this.path.length && !this.partial;
   }
 
+  protected planRoute(feet: THREE.Vector3, goal: THREE.Vector3): PathPoint[] {
+    return this.nav.findPath(feet, goal, this.planNodes, this.planSamples);
+  }
+
   /** Direction (unit, horizontal) toward the next waypoint, planning when needed. */
   private steer(pos: THREE.Vector3, goal: THREE.Vector3, dt: number): THREE.Vector3 | null {
+    this.updatePath(pos, goal, dt);
+    const wp = this.path[this.pathIndex];
+    return wp ? NPCAgent._dir.set(wp.x - pos.x, 0, wp.z - pos.z).normalize() : null;
+  }
+
+  private updatePath(pos: THREE.Vector3, goal: THREE.Vector3, dt: number): void {
     this.replanTimer -= dt;
     const needPlan =
       this.pathIndex >= this.path.length || this.partial || (this.replanTimer <= 0 && goal.distanceTo(this.lastGoal) > REPLAN_MOVE);
@@ -363,7 +383,7 @@ export class NPCAgent {
       this.lastGoal.copy(goal);
       const level = this.isSwimming ? npcWaterLevel(pos.x, pos.y, pos.z) : NaN;
       const feet = NPCAgent._feet.set(pos.x, this.isSwimming ? npcSwimFeet(level) : pos.y - NPC_FEET, pos.z);
-      this.path = this.nav.findPath(feet, goal, this.planNodes, this.planSamples);
+      this.path = this.planRoute(feet, goal);
       this.pathIndex = 0;
       // Partial (budget hit): walk it now, finish planning a few frames later...
       this.partial = this.nav.lastPartial;
@@ -384,16 +404,11 @@ export class NPCAgent {
       if (this.path.length) this.searchTries = 0;
       this.updateDebugLine(feet);
     }
-    if (this.pathIndex >= this.path.length) return null;
-
     let wp = this.path[this.pathIndex];
     // Door waypoints are hit closely: turning early would cut into an open leaf next to the opening
-    while (Math.hypot(wp.x - pos.x, wp.z - pos.z) < (this.controller ? (wp.door ? 0.15 : 0.35) : 0.0001)) {
-      this.pathIndex++;
-      if (this.pathIndex >= this.path.length) return null;
-      wp = this.path[this.pathIndex];
+    while (wp && Math.hypot(wp.x - pos.x, wp.z - pos.z) < (this.controller ? (wp.door ? 0.15 : 0.35) : 0.0001)) {
+      wp = this.path[++this.pathIndex];
     }
-    return NPCAgent._dir.set(wp.x - pos.x, 0, wp.z - pos.z).normalize();
   }
 
   /** Forgets the current route (the next drive plans a new one). */
@@ -404,6 +419,15 @@ export class NPCAgent {
     this.stuckTime = 0;
     this.searchTries = 0;
     this.lastGoal.set(Infinity, 0, Infinity);
+  }
+
+  protected closeOpenedDoors(): void {
+    if (!this.doors) return;
+    const position = this.getPosition();
+    for (const id of this.openedDoors.keys()) {
+      if (this.doors.isOpen(id)) this.doors.toggle(id, position);
+    }
+    this.openedDoors.clear();
   }
 
   /** Opens a closed door just ahead on the path; closes the ones it opened once left behind. */

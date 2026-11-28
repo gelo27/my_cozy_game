@@ -242,7 +242,7 @@ export class LodInstances {
     if (!this.transitions.size) return;
     const k = dt / Math.max(0.02, fadeSeconds);
     for (const [id, tr] of this.transitions) {
-      tr.t += k;
+      tr.t = fadeSeconds < 0.02 ? 1 : tr.t + k;
       if (tr.t >= 1) {
         this.fading[tr.from].remove(id);
         this.fading[tr.to].remove(id);

@@ -16,6 +16,21 @@ import * as THREE from 'three';
 
 export const GLASS_DITHER_NEAR = 16;
 export const GLASS_DITHER_FAR = 30;
+const GLASS_LOD_DISTANCE = (GLASS_DITHER_NEAR + GLASS_DITHER_FAR) / 2;
+const GLASS_LOD_HYSTERESIS = 2;
+
+/** Chooses one glass pass for a pane or batch. Both passes use the same distance. */
+export function useFarGlass(distanceSquared: number, wasFar?: boolean): boolean {
+  const threshold = GLASS_LOD_DISTANCE
+    + (wasFar === undefined ? 0 : wasFar ? -GLASS_LOD_HYSTERESIS : GLASS_LOD_HYSTERESIS);
+  return distanceSquared > threshold * threshold;
+}
+
+const solidGlass = new WeakMap<THREE.Material, THREE.Material>();
+
+export function glassWithoutDither(material: THREE.Material): THREE.Material {
+  return solidGlass.get(material) ?? material;
+}
 
 function createGlassMatcap(): THREE.Texture {
   const S = 128;
@@ -67,7 +82,7 @@ export function setGlassLight(light: number): void {
 }
 
 /** 0 by day, 1 at night: how much the lit-window glow shows. Shared by every glass shader. */
-const GLASS_NIGHT = { value: 0 };
+export const GLASS_NIGHT = { value: 0 };
 
 /** Night amount for the window glow (0 day .. 1 night). Called every frame. */
 export function setGlassNight(night: number): void {
@@ -151,5 +166,10 @@ export function createGlassMaterial(params: {
     side: params.side ?? THREE.FrontSide,
   });
   installGlassShader(mat, params.dither, params.glow);
+  if (params.dither && params.dither !== 'none') {
+    const solid = mat.clone();
+    installGlassShader(solid, 'none', params.glow);
+    solidGlass.set(mat, solid);
+  }
   return mat;
 }

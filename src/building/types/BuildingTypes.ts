@@ -140,6 +140,8 @@ export interface BuiltPiece {
   rotation: THREE.Euler;
   quaternion: THREE.Quaternion;
   meshGroup: THREE.Group;
+  /** Runtime lamp light reaching the glazing, shared by both render LODs. */
+  windowGlowLevel?: number;
   staticBody: RAPIER.RigidBody;
   staticCollider: RAPIER.Collider;
   health: number;

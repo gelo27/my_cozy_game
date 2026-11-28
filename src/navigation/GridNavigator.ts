@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { PhysicsWorld, NPC_GHOST_COLLIDERS } from '../physics/PhysicsWorld';
+import type { RoadClearance, RoadEdge, RoadGraph, RoadNode } from './RoadGraph';
 
 /**
  * Pathfinding for agents in an open, player-buildable world.
@@ -58,6 +59,7 @@ export interface NavConfig {
   stairs?: () => NavStairs[];
   /** Small world edits since the last call: only the cells around them are forgotten. */
   edits?: () => { x: number; y: number; z: number; r: number }[];
+  roads?: { graph: RoadGraph; ground: (x: number, z: number) => number; revision: () => string };
 }
 
 export interface NavDoor {
@@ -87,6 +89,15 @@ export interface NavStairs {
 /** A path waypoint; `door` is set on the points just before and after a doorway. */
 export type PathPoint = THREE.Vector3 & { door?: NavDoor };
 
+export interface RouteInspection {
+  path: PathPoint[];
+  source: 'direct' | 'roads' | 'grid' | 'none';
+  roadLegs: { from: PathPoint; path: PathPoint[] }[];
+  samples: number;
+  ms: number;
+  outcome: 'complete' | 'partial' | 'unreachable';
+}
+
 interface Cell {
   walkable: boolean;
   y: number;
@@ -115,6 +126,7 @@ const MAX_SLOPE_STEP = 0.62;
 const DOOR_BAND = 0.4;
 /** Within this (m) of a goal on another floor, a partial search stops short instead of walking under it. */
 const SEARCH_NEAR = 6;
+const ROAD_MIN_DISTANCE = 18;
 const DIRS: [number, number, number][] = [
   [1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1],
   [1, 1, SQRT2], [1, -1, SQRT2], [-1, 1, SQRT2], [-1, -1, SQRT2],
@@ -143,6 +155,12 @@ export class GridNavigator {
    */
   public lastSearching = false;
   private sampleLimit = Infinity;
+  private roadProbeLimit = Infinity;
+  private roadRevision?: string;
+  private isolatedRoads?: RoadClearance;
+  private inspection?: RouteInspection;
+  private readonly structureEdits: THREE.Box3[] = [];
+  private structureReset = false;
   private doors: NavDoor[] = [];
   private stairs: NavStairs[] = [];
 
@@ -160,6 +178,63 @@ export class GridNavigator {
     this.cells.clear();
     this.slopes.clear();
     this.revision = -1;
+    if (this.isolatedRoads) this.isolatedRoads = new WeakMap();
+    else this.cfg.roads?.graph.invalidateAll();
+  }
+
+  public refreshRoadClearance(): void {
+    const roads = this.cfg.roads;
+    if (!roads) return;
+    const revision = roads.revision();
+    if (revision !== this.roadRevision) {
+      this.roadRevision = revision;
+      if (this.isolatedRoads) this.isolatedRoads = new WeakMap();
+      else roads.graph.invalidateAll();
+    }
+    this.checkRevision();
+  }
+
+  public worldRevision(): number | string { return this.getRevision(); }
+
+  public structureChanged(bounds: THREE.Box3): void {
+    if (bounds.isEmpty()) return;
+    const { min, max } = bounds;
+    this.cfg.roads?.graph.invalidateBounds(min.x, min.z, max.x, max.z);
+    if (this.structureReset) return;
+    if (this.structureEdits.length >= 48) {
+      this.structureEdits.length = 0;
+      this.structureReset = true;
+    } else {
+      this.structureEdits.push(bounds);
+    }
+  }
+
+  /** Fresh grid and per-edge clearance caches for an A/B run over the live world. */
+  public forkForTest(useRoads: boolean): GridNavigator {
+    const nav = new GridNavigator(this.physics, this.getRevision, {
+      ...this.cfg,
+      edits: undefined,
+      roads: useRoads ? this.cfg.roads : undefined,
+    });
+    if (nav.cfg.roads) nav.isolatedRoads = new WeakMap();
+    return nav;
+  }
+
+  public inspectPath(start: THREE.Vector3, goal: THREE.Vector3, nodes: number, budget: number): RouteInspection {
+    const result: RouteInspection = { path: [], source: 'none', roadLegs: [], samples: 0, ms: 0, outcome: 'unreachable' };
+    this.inspection = result;
+    const samples = this.samples, time = performance.now();
+    try {
+      result.path = this.findPath(start, goal, nodes, budget);
+      const end = result.path[result.path.length - 1];
+      result.outcome = !this.lastPartial && end && end.distanceTo(goal) <= 0.9 ? 'complete'
+        : this.lastPartial || end ? 'partial' : 'unreachable';
+      return result;
+    } finally {
+      result.ms = performance.now() - time;
+      result.samples = this.samples - samples;
+      this.inspection = undefined;
+    }
   }
 
   /** A door opened or closed: re-read the openings (which side the leaves stand on) and resample around it. */
@@ -170,6 +245,7 @@ export class GridNavigator {
 
   /** Forget cells around a point (e.g. when an agent got stuck on something the cache missed). */
   public invalidateAround(p: THREE.Vector3, radius: number): void {
+    this.cfg.roads?.graph.invalidateAround(p.x, p.z, radius);
     const r = Math.ceil(radius / this.cfg.cell);
     const cx = this.toCell(p.x);
     const cz = this.toCell(p.z);
@@ -190,7 +266,8 @@ export class GridNavigator {
    * the goal or the closest reachable point). Empty when no progress is possible.
    */
   public findPath(start: THREE.Vector3, goal: THREE.Vector3, maxNodes = 2500, sampleBudget = 160): PathPoint[] {
-    this.checkRevision();
+    if (this.cfg.roads) this.refreshRoadClearance();
+    else this.checkRevision();
     this.lastPartial = false;
     this.lastSearching = false;
     this.sampleLimit = this.samples + sampleBudget;
@@ -203,14 +280,14 @@ export class GridNavigator {
     }
   }
 
-  private plan(start: THREE.Vector3, goal: THREE.Vector3, maxNodes: number): PathPoint[] {
+  private plan(start: THREE.Vector3, goal: THREE.Vector3, maxNodes: number, useRoads = true): PathPoint[] {
     const s = this.snap(start.x, start.z, start.y);
     if (!s) {
       // Pressed against a wall: the agent's own cell fails the clearance test, step off it first
       const free = this.nearestWalkable(start, 2);
       if (!free) return [];
       const off = new THREE.Vector3(free.x, free.y, free.z) as PathPoint;
-      return [off, ...this.plan(off, goal, maxNodes)];
+      return [off, ...this.plan(off, goal, maxNodes, useRoads)];
     }
     let g = this.snap(goal.x, goal.z, goal.y);
     if (!g) g = this.nearestWalkable(goal);
@@ -221,10 +298,17 @@ export class GridNavigator {
     //    waypoints, so the legs to and from them must be clear too (an open leaf in the way)
     if (this.lineWalkable(start.x, start.z, s.y, g.x, g.z, false, g.y)) {
       const pts = this.withDoorPoints(start.x, start.z, s.y, [goalPt]);
-      if (pts.length === 1 || this.legsClear(start.x, start.z, s.y, pts)) return pts;
+      if (pts.length === 1 || this.legsClear(start.x, start.z, s.y, pts)) {
+        if (this.inspection && useRoads) this.inspection.source = 'direct';
+        return pts;
+      }
     }
 
+    const roadPath = useRoads && this.tryRoadPath(s, goalPt);
+    if (roadPath) return roadPath;
+
     // 2. A*
+    if (this.inspection && useRoads) this.inspection.source = 'grid';
     const nodes = this.astar(s, g, maxNodes);
     if (nodes.length === 0) return [];
 
@@ -250,6 +334,126 @@ export class GridNavigator {
       i = j + 1;
     }
     return out;
+  }
+
+  private tryRoadPath(start: { x: number; y: number; z: number }, goal: PathPoint): PathPoint[] | null {
+    const roads = this.cfg.roads;
+    if (!roads || Math.hypot(start.x - goal.x, start.z - goal.z) < ROAD_MIN_DISTANCE) return null;
+    const { graph, ground } = roads;
+    const starts = graph.candidates(start), ends = graph.candidates(goal);
+    if (!starts.length || !ends.length) return null;
+
+    // Leave most cold samples available for the ordinary search if the road cannot be used.
+    this.roadProbeLimit = this.samples + Math.floor(Math.max(0, this.sampleLimit - this.samples) * 0.45);
+    const startPoint = new THREE.Vector3(start.x, start.y, start.z);
+    const access = new Map<RoadNode, PathPoint[]>(), exits = new Map<RoadNode, PathPoint[]>();
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const route = graph.route(start, goal, starts, ends, this.isolatedRoads);
+        if (!route.length) return null;
+        const first = route[0].node, last = route[route.length - 1].node;
+        if (route.length === 1) {
+          starts.splice(starts.indexOf(first), 1);
+          continue;
+        }
+        const entry = access.get(first) ?? this.roadConnector(startPoint, this.roadPoint(first, ground));
+        if (!entry) {
+          if (this.samples >= this.roadProbeLimit) return null;
+          starts.splice(starts.indexOf(first), 1);
+          continue;
+        }
+        access.set(first, entry);
+        const lastPoint = this.roadPoint(last, ground);
+        const exit = exits.get(last) ?? (lastPoint && this.roadConnector(lastPoint, goal));
+        if (!exit) {
+          if (this.samples >= this.roadProbeLimit) return null;
+          ends.splice(ends.indexOf(last), 1);
+          continue;
+        }
+        exits.set(last, exit);
+
+        const path = entry.slice();
+        const roadLegs: RouteInspection['roadLegs'] | undefined = this.inspection ? [] : undefined;
+        let blocked = false;
+        for (let i = 1; i < route.length; i++) {
+          const from = route[i - 1].node, to = route[i].node, edge = route[i].edge!;
+          const direction = edge.a === from ? 0 : 1;
+          let crossing = graph.path(edge, direction, this.isolatedRoads);
+          if (crossing === undefined) {
+            crossing = this.roadCrossing(edge, from, to, ground);
+            // A finite work budget is not evidence that a crossing is blocked.
+            if (crossing === null && this.samples >= this.roadProbeLimit) return null;
+            graph.remember(edge, direction, crossing, this.isolatedRoads);
+          }
+          if (!crossing) {
+            blocked = true;
+            break;
+          }
+          if (roadLegs) roadLegs.push({ from: path[path.length - 1], path: crossing });
+          path.push(...crossing);
+        }
+        if (!blocked) {
+          if (this.inspection) {
+            this.inspection.source = 'roads';
+            this.inspection.roadLegs = roadLegs!;
+          }
+          path.push(...exit);
+          return path;
+        }
+      }
+      return null;
+    } finally {
+      this.roadProbeLimit = Infinity;
+    }
+  }
+
+  private roadCrossing(edge: RoadEdge, from: RoadNode, to: RoadNode, ground: (x: number, z: number) => number): PathPoint[] | null {
+    const a = this.roadPoint(from, ground), b = this.roadPoint(to, ground);
+    if (!a || !b) return null;
+    const via = (portal: RoadEdge['portal']) => {
+      const bends = Math.abs((portal.x - a.x) * (b.z - a.z) - (portal.z - a.z) * (b.x - a.x)) > 0.01;
+      const mid = bends ? this.roadPoint(portal, ground) : null;
+      if (bends && !mid) return null;
+      const points = this.withDoorPoints(a.x, a.z, a.y, mid ? [mid, b] : [b]);
+      return this.legsClear(a.x, a.z, a.y, points, ground) ? points : null;
+    };
+    const main = via(edge.portal);
+    if (main) return main;
+    for (const portal of edge.alternatePortals) {
+      if (this.samples >= this.roadProbeLimit) break;
+      const path = via(portal);
+      if (path) return path;
+    }
+    return null;
+  }
+
+  private roadPoint(point: { x: number; z: number }, ground: (x: number, z: number) => number): PathPoint | null {
+    const y = ground(point.x, point.z);
+    if (!Number.isFinite(y)) return null;
+    const cell = this.sample(this.toCell(point.x), this.toCell(point.z), y);
+    return cell.walkable && Math.abs(cell.y - y) < 0.65 ? new THREE.Vector3(point.x, cell.y, point.z) : null;
+  }
+
+  private roadConnector(from: THREE.Vector3, to: PathPoint | null): PathPoint[] | null {
+    if (!to) return null;
+    const direct = this.withDoorPoints(from.x, from.z, from.y, [to]);
+    if (this.legsClear(from.x, from.z, from.y, direct)) return direct;
+    if (this.samples >= this.roadProbeLimit) return null;
+    const limit = this.sampleLimit;
+    this.sampleLimit = this.roadProbeLimit;
+    try {
+      const path = this.plan(from, to, 120, false);
+      const end = path[path.length - 1];
+      if (this.lastPartial || !end || end.distanceTo(to) > 0.55) return null;
+      if (end.distanceToSquared(to) > 1e-6) {
+        if (!this.lineWalkable(end.x, end.z, end.y, to.x, to.z, false, to.y)) return null;
+        path.push(to);
+      }
+      return path;
+    } finally {
+      this.lastPartial = this.lastSearching = false;
+      this.sampleLimit = limit;
+    }
   }
 
   /** Inserts a waypoint pair (in front of and behind the door, on its centre line) at every doorway crossed. */
@@ -287,11 +491,11 @@ export class GridNavigator {
   }
 
   /** Every leg of a waypoint list is walkable, except the straight passages through doorways. */
-  private legsClear(ax: number, az: number, ay: number, pts: PathPoint[]): boolean {
+  private legsClear(ax: number, az: number, ay: number, pts: PathPoint[], ground?: (x: number, z: number) => number): boolean {
     for (let i = 0; i < pts.length; i++) {
       const p = pts[i];
       const through = i > 0 && p.door && pts[i - 1].door === p.door;
-      if (!through && !this.lineWalkable(ax, az, ay, p.x, p.z, false, p.y)) return false;
+      if (!through && !(Math.abs(this.segmentHeight(ax, az, ay, p.x, p.z, false, ground) - p.y) < 0.6)) return false;
       ax = p.x;
       az = p.z;
       ay = p.y;
@@ -348,7 +552,8 @@ export class GridNavigator {
     }
   }
 
-  private segmentHeight(ax: number, az: number, ay: number, bx: number, bz: number, cachedOnly: boolean): number {
+  private segmentHeight(ax: number, az: number, ay: number, bx: number, bz: number, cachedOnly: boolean,
+    ground?: (x: number, z: number) => number): number {
     const dx = bx - ax;
     const dz = bz - az;
     const len = Math.hypot(dx, dz);
@@ -370,6 +575,7 @@ export class GridNavigator {
       }
       const c = this.sample(cx, cz, y, cachedOnly);
       if (!this.passable(c, y, lastCx, lastCz, cx, cz, cachedOnly)) return NaN;
+      if (ground && !(Math.abs(c.y - ground(this.toWorld(cx), this.toWorld(cz))) < 0.65)) return NaN;
       y = c.y;
       lastCx = cx;
       lastCz = cz;
@@ -564,7 +770,7 @@ export class GridNavigator {
     const key = edge * 2 + Number(this.sampleWater);
     const known = this.slopes.get(key);
     if (known !== undefined) return known;
-    if (cachedOnly) return false;
+    if (cachedOnly || this.samples >= this.roadProbeLimit) return false;
     const world = this.physics.world;
     if (!world) return false;
     this.samples++;
@@ -586,7 +792,7 @@ export class GridNavigator {
     const key = this.key(cx, cz, this.level(refY)) * 2 + Number(this.sampleWater);
     let c = this.cells.get(key);
     if (c) return c;
-    if (cachedOnly) return GridNavigator.UNKNOWN;
+    if (cachedOnly || this.samples >= this.roadProbeLimit) return GridNavigator.UNKNOWN;
     c = this.query(this.toWorld(cx), this.toWorld(cz), refY);
     this.cells.set(key, c);
     return c;
@@ -640,18 +846,45 @@ export class GridNavigator {
 
   private checkRevision(): void {
     const r = this.getRevision();
-    if (r !== this.revision || this.cells.size > 60000) {
+    const clearGrid = r !== this.revision || this.cells.size > 60000 || this.structureReset;
+    if (clearGrid) {
       this.revision = r;
       this.cells.clear();
       this.slopes.clear();
+    } else if (this.structureEdits.length) {
+      this.slopes.clear();
+      for (const bounds of this.structureEdits) this.forgetStructureCells(bounds);
+    }
+    if (clearGrid || this.structureEdits.length) {
+      this.structureReset = false;
+      this.structureEdits.length = 0;
       this.doors = this.cfg.doors?.() ?? [];
       this.stairs = this.cfg.stairs?.() ?? [];
-      this.cfg.edits?.();
-      return;
     }
     // Small world edits (a tree felled, a prop placed) only forget the cells around them
     const edits = this.cfg.edits?.();
     if (edits) for (const e of edits) this.invalidateAround(GridNavigator._e.set(e.x, e.y, e.z), e.r);
+  }
+
+  private forgetStructureCells({ min, max }: THREE.Box3): void {
+    // Include capsule clearance, the diagonal checks and the full vertical span of the floor ray.
+    const padding = this.cfg.cell + this.cfg.radius;
+    const x0 = this.toCell(min.x - padding), x1 = this.toCell(max.x + padding);
+    const z0 = this.toCell(min.z - padding), z1 = this.toCell(max.z + padding);
+    const y0 = this.level(min.y - this.cfg.height - 1), y1 = this.level(max.y + this.cfg.maxDrop + 4);
+    if ((x1 - x0 + 1) * (z1 - z0 + 1) * (y1 - y0 + 1) > 10000) {
+      this.cells.clear();
+      return;
+    }
+    for (let z = z0; z <= z1; z++) {
+      for (let x = x0; x <= x1; x++) {
+        for (let y = y0; y <= y1; y++) {
+          const key = this.key(x, z, y) * 2;
+          this.cells.delete(key);
+          this.cells.delete(key + 1);
+        }
+      }
+    }
   }
 
   private static readonly _e = new THREE.Vector3();
