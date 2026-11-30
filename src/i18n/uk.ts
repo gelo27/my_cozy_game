@@ -2,6 +2,7 @@ import type { TKey } from './en';
 
 /** Ukrainian UI strings. The type forces every English key to have a translation. */
 export const uk: Record<TKey, string> = {
+  'pause.voice': 'Голоси NPC',
   'dozer.lowerBlade': 'Опустити відвал',
   'dozer.bladeMouse': 'ЛКМ',
   'dozer.raiseBlade': 'Підняти відвал',

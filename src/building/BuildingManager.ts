@@ -22,6 +22,7 @@ import {
   pieceTraits,
 } from './types/BuildingTypes';
 import { GreenhouseBatch } from './GreenhouseBatch';
+import { setGlassSheltered } from '../scene/GlassMatcap';
 import { houseRoofRects } from './RoofFootprint';
 import { StaticPieceBatch } from './StaticPieceBatch';
 import { BUILDING_PIECES, BUILDING_MATERIALS, createPieceMeshGroup, getPieceMeshTemplate, HALF_SIZE, MODULE_SIZE, WALL_THICKNESS, isProceduralRoofPiece, getDefaultRoofConfig, isPieceBelowSurface, createRoofGeometry, addFarGlassTwins } from './config/BuildingPiecesConfig';
@@ -128,7 +129,7 @@ export class BuildingManager {
   public pieces: Map<string, BuiltPiece> = new Map();
   /** Bumped whenever colliders change (place, remove, move): navigation re-samples. */
   public revision = 0;
-  /** Invalidates the world map's cached roof layer after an authored roof edit. */
+  /** Invalidates cached roof geometry consumers after a roof or bay-window edit. */
   public roofMapRevision = 0;
   /** Door open/close only changes colliders around that door, so navigation forgets just those cells. */
   public onDoorToggled: ((piece: BuiltPiece) => void) | null = null;
@@ -297,6 +298,23 @@ export class BuildingManager {
     this.houseLod.updateWindowGlow(piece);
   }
 
+  public setOpeningSheltered(piece: BuiltPiece, sheltered: boolean): void {
+    if (!sheltered && !piece.glassSheltered) return;
+    let changed = false;
+    piece.meshGroup.traverse((object) => {
+      const mesh = object as THREE.Mesh;
+      if (mesh.isMesh && setGlassSheltered(mesh, sheltered)) changed = true;
+    });
+    if (sheltered && !changed && !piece.glassSheltered) return;
+    const previous = !!piece.glassSheltered;
+    piece.glassSheltered = sheltered;
+    if (changed) {
+      if (isGreenhousePiece(piece.type)) this.dirtyGreenhouse = true;
+      else this.staticBatch.markPiece(piece);
+    }
+    if (previous !== sheltered) this.houseLod.updateWindowShelter(piece);
+  }
+
   /** Update building detail and distance-culled glass and furniture from the final render camera. */
   public updateDrawDistance(camera: THREE.PerspectiveCamera, forceDetail: boolean, performanceMode: boolean, now?: number | null): void {
     const hardLod = userSettings.graphicsQuality === 'performance';
@@ -305,6 +323,11 @@ export class BuildingManager {
     this.houseLod.update(camera, forceDetail, performanceMode, hardLod ? null : now);
     this.staticBatch.updateView(camera.position, hardLod);
     this.greenhouseBatch.updateView(camera.position, hardLod);
+  }
+
+  public getRoofGarlandDetail(id: string): THREE.Group | undefined {
+    const piece = this.pieces.get(id);
+    return piece?.roofConfig ? this.houseLod.detailOf(piece) : undefined;
   }
 
   /** Shows every batch mesh that distance hides, for one GPU warm-up draw (updateDrawDistance undoes it). */
@@ -618,7 +641,7 @@ export class BuildingManager {
     this.staticBatch.markPiece(builtPiece);
     this.cachedPiecesArray = null; // Invalidate cached pieces array
     this.revision++;
-    if (pieceTraits(type)?.kind === 'roof') this.roofMapRevision++;
+    if (pieceTraits(type)?.kind === 'roof' || type === BuildingPieceType.WOOD_WALL_WINDOW_BAY) this.roofMapRevision++;
 
     if (isProceduralRoofPiece(type)) {
       this.rebuildRoofPhysicsCollider(builtPiece);
@@ -1016,7 +1039,7 @@ export class BuildingManager {
     this.staticBatch.markPiece(piece);
     this.cachedPiecesArray = null;
     this.revision++;
-    if (pieceTraits(piece.type)?.kind === 'roof') this.roofMapRevision++;
+    if (pieceTraits(piece.type)?.kind === 'roof' || piece.type === BuildingPieceType.WOOD_WALL_WINDOW_BAY) this.roofMapRevision++;
 
     // 7. Baked meshes around it (a turned window moves its hole; a turned pending wall re-cuts the floor)
     this.continuousWallSystem.pieceChanged(piece);
@@ -1665,7 +1688,7 @@ export class BuildingManager {
     this.staticBatch.removePiece(piece);
     this.cachedPiecesArray = null;
     this.revision++;
-    if (pieceTraits(piece.type)?.kind === 'roof') this.roofMapRevision++;
+    if (pieceTraits(piece.type)?.kind === 'roof' || piece.type === BuildingPieceType.WOOD_WALL_WINDOW_BAY) this.roofMapRevision++;
 
     // 4. Sound & Particles
     const isWood = piece.type !== BuildingPieceType.STONE_FOUNDATION_2X2;

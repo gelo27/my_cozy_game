@@ -51,7 +51,7 @@ export const BUILDING_MATERIALS = {
     map: createCheckerWindowTexture(),
     }),
   // Glass is matcap-shaded (no per-light work): see createGlassMatcap / setGlassLight
-  windowGlass: createGlassMaterial({ color: 0xa9cff5, opacity: 0.5, dither: 'near' }),
+  windowGlass: createGlassMaterial({ color: 0xa9cff5, opacity: 0.5, dither: 'near', rain: true, frost: 'pane' }),
   wood: new THREE.MeshLambertMaterial({
     map: createNorseWoodTexture(),
     }),
@@ -69,7 +69,7 @@ export const BUILDING_MATERIALS = {
   greenhouseFrame: new THREE.MeshLambertMaterial({
     color: 0x9a6a3e, // warm oak: the greenhouse is timber-framed
   }),
-  greenhouseGlass: createGlassMaterial({ color: 0xe4f5f6, opacity: 0.32, side: THREE.DoubleSide, dither: 'near' }),
+  greenhouseGlass: createGlassMaterial({ color: 0xe4f5f6, opacity: 0.32, side: THREE.DoubleSide, dither: 'near', rain: true, frost: 'greenhouse' }),
   roofHeartopia: PROCEDURAL_ROOF_MATERIALS.heartopiaShingle,
   roofTrim: PROCEDURAL_ROOF_MATERIALS.woodTrim,
   roofGableWall: PROCEDURAL_ROOF_MATERIALS.gableWall,
@@ -118,11 +118,11 @@ export const BUILDING_MATERIALS = {
  * material discards everything: distant glass costs no blending/overdraw and sorts correctly.
  */
 /** Greenhouse glass from afar: the reflection over the green interior, opaque. */
-export const GREENHOUSE_GLASS_FAR = createGlassMaterial({ color: 0xc4dcd8, side: THREE.DoubleSide, dither: 'far' });
+export const GREENHOUSE_GLASS_FAR = createGlassMaterial({ color: 0xc4dcd8, side: THREE.DoubleSide, dither: 'far', frost: 'distant' });
 /** Window / door glass seen from afar: the blue-grey the tinted pane reads as over a dark room. */
-export const WINDOW_GLASS_FAR = createGlassMaterial({ color: 0x93b4cc, dither: 'far' });
+export const WINDOW_GLASS_FAR = createGlassMaterial({ color: 0x93b4cc, dither: 'far', frost: 'distant' });
 /** Dormer window panes: the far window glass at every distance (opaque, no dither hand-over). */
-export const DORMER_GLASS = createGlassMaterial({ color: 0x93b4cc });
+export const DORMER_GLASS = createGlassMaterial({ color: 0x93b4cc, frost: 'distant' });
 
 /** Warm lamp light seen through a pane at night, full strength (the levels scale it). */
 export const WINDOW_GLOW_COLOR = new THREE.Color(1.0, 0.62, 0.26);
@@ -136,13 +136,13 @@ export const WINDOW_GLOW_STEP = 0.3;
 export const WINDOW_GLASS_LEVELS = {
   near: [
     BUILDING_MATERIALS.windowGlass,
-    createGlassMaterial({ color: 0xa9cff5, opacity: 0.5, dither: 'near', glow: WINDOW_GLOW_COLOR.clone().multiplyScalar(WINDOW_GLOW_STEP) }),
-    createGlassMaterial({ color: 0xa9cff5, opacity: 0.5, dither: 'near', glow: WINDOW_GLOW_COLOR.clone().multiplyScalar(2 * WINDOW_GLOW_STEP) }),
+    createGlassMaterial({ color: 0xa9cff5, opacity: 0.5, dither: 'near', rain: true, frost: 'pane', glow: WINDOW_GLOW_COLOR.clone().multiplyScalar(WINDOW_GLOW_STEP) }),
+    createGlassMaterial({ color: 0xa9cff5, opacity: 0.5, dither: 'near', rain: true, frost: 'pane', glow: WINDOW_GLOW_COLOR.clone().multiplyScalar(2 * WINDOW_GLOW_STEP) }),
   ],
   far: [
     WINDOW_GLASS_FAR,
-    createGlassMaterial({ color: 0x93b4cc, dither: 'far', glow: WINDOW_GLOW_COLOR.clone().multiplyScalar(WINDOW_GLOW_STEP) }),
-    createGlassMaterial({ color: 0x93b4cc, dither: 'far', glow: WINDOW_GLOW_COLOR.clone().multiplyScalar(2 * WINDOW_GLOW_STEP) }),
+    createGlassMaterial({ color: 0x93b4cc, dither: 'far', frost: 'distant', glow: WINDOW_GLOW_COLOR.clone().multiplyScalar(WINDOW_GLOW_STEP) }),
+    createGlassMaterial({ color: 0x93b4cc, dither: 'far', frost: 'distant', glow: WINDOW_GLOW_COLOR.clone().multiplyScalar(2 * WINDOW_GLOW_STEP) }),
   ],
 };
 

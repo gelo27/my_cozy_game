@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { createWainscotTexture } from '../textures/WallpaperTextures';
 import { createRoofLapSidingTexture } from '../ProceduralRoofSystem';
+import { garlandFacadeMaterial } from '../GarlandFacadeLight';
 
 /**
  * Default look of an unpainted wall: white lap siding on the outer (+Z, "left") face, like the
@@ -61,7 +62,7 @@ function metricMaterial(mat: THREE.MeshLambertMaterial, tile: { width: number; h
   return out;
 }
 
-const PIECE_SIDING = metricMaterial(LAP_SIDING_MATERIAL, LAP_SIDING_TILE);
+const PIECE_SIDING = garlandFacadeMaterial(metricMaterial(LAP_SIDING_MATERIAL, LAP_SIDING_TILE));
 const PIECE_WAINSCOT = metricMaterial(WHITE_WAINSCOT_MATERIAL, WHITE_WAINSCOT_TILE);
 
 /** Material arrays in BoxGeometry group order (+X, -X, +Y, -Y, +Z, -Z) */

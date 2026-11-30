@@ -3,6 +3,7 @@ import { DEFAULT_FLOOR_MATERIAL } from '../building/config/DefaultFloorMaterials
 import { COLLISION_GROUPS } from '../config/constants';
 import type { PhysicsWorld } from '../physics/PhysicsWorld';
 import { buildBridge, sampleBridgeSupports, type BridgeSupport } from './BridgeGeometry';
+import { withSnowCover } from './SnowCover';
 import type { TerrainSystem } from './TerrainSystem';
 import { isMobileDevice } from './WorldSettings';
 import type { BridgeDef } from './BridgeTypes';
@@ -33,10 +34,10 @@ export class BridgeSystem {
   private terrainRevision: number;
   private nextSupportRefresh = 0;
   public revision = 0;
-  private readonly material = new THREE.MeshLambertMaterial({
+  private readonly material = withSnowCover(new THREE.MeshLambertMaterial({
     map: DEFAULT_FLOOR_MATERIAL.map,
     vertexColors: true,
-  });
+  }));
 
   constructor(scene: THREE.Scene, private readonly physics: PhysicsWorld,
     private readonly terrain: Pick<TerrainSystem, 'getHeight' | 'revision'>) {

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { unpatchedShaderHooks } from './BuildCutaway';
+import { compileRoofSnow, injectRoofSnow } from './RoofSnow';
 
 /**
  * Texture-array stand-ins for the plain textured Lambert materials of buildings (wood, shingles,
@@ -105,7 +106,7 @@ function isMergeable(m: THREE.Material): m is THREE.MeshLambertMaterial {
   if (l.clippingPlanes && l.clippingPlanes.length) return false;
   // Its own shader patch would be lost (the cutaway's, wrapped around it, is fine)
   const own = unpatchedShaderHooks(m);
-  if (own.compile !== THREE.Material.prototype.onBeforeCompile) return false;
+  if (own.compile !== THREE.Material.prototype.onBeforeCompile && own.compile !== compileRoofSnow) return false;
   if (own.key !== THREE.Material.prototype.customProgramCacheKey) return false;
   if (l.map && !isPlainMap(l.map)) return false;
   return true;
@@ -231,6 +232,7 @@ function poolMaterial(pool: Pool, side: THREE.Side, skipInteriorShade: boolean):
   mat.onBeforeCompile = function (this: THREE.Material, shader, renderer) {
     // The global night-light / waterline patch every lit material gets
     THREE.Material.prototype.onBeforeCompile.call(this, shader, renderer);
+    if (skipInteriorShade) injectRoofSnow(shader);
     shader.uniforms.uTexLayers = uniform;
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `#include <common>\nattribute float ${TEX_LAYER_ATTRIBUTE};\nflat varying float vTexLayer;`)

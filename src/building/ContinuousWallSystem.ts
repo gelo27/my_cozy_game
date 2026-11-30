@@ -316,7 +316,8 @@ export class ContinuousWallSystem {
 
   private addChunkMesh(layer: Layer, key: string, parent: THREE.Group, buffers: MeshBuffers, materials: THREE.Material | THREE.Material[], paintable: boolean): void {
     if (buffers.isEmpty()) return;
-    const chunk = new PaintableMesh(buffers, materials, `ContinuousWallSystem_${layer}_${key}`, paintable ? this.resolveStyle : null);
+    const chunk = new PaintableMesh(buffers, materials, `ContinuousWallSystem_${layer}_${key}`,
+      paintable ? this.resolveStyle : null, layer === 'walls');
     chunk.mesh.userData.paintable = chunk;
     parent.add(chunk.mesh);
     const meshes = this.chunks[layer].get(key);

@@ -3,7 +3,9 @@ import { OTHER_RANGE, OTHER_VOICES, R, SURFACE_GAIN, SYNTH_RATE, VARIANTS, VARIA
 import { SfxBank } from './SfxRender';
 
 /** Takes per sound: more for steps (heard constantly), fewer for long, rare sounds. */
-const STEP_VARIANTS = Object.fromEntries(WARM_ORDER.map((k) => [k, k === 'splash' || k === 'exhale' ? VARIANTS_LONG : VARIANTS])) as Record<Kind, number>;
+const STEP_VARIANTS = Object.fromEntries(WARM_ORDER.map((k) => [
+  k, k === 'skateGlide' ? 1 : k === 'splash' || k === 'exhale' ? VARIANTS_LONG : VARIANTS,
+])) as Record<Kind, number>;
 const renderTake = (kind: Kind) => ({ data: render(kind, SYNTH_RATE), rate: SYNTH_RATE });
 
 export type { FootSurface } from './FootstepSynth';
@@ -31,6 +33,8 @@ export class FootstepAudio {
   private lapTimer = 2;
   private exhaleTimer = 3;
   private wasUnder = false;
+  private skateLoop: { src: AudioBufferSourceNode; gain: GainNode } | null = null;
+  private skateBraking = false;
 
   /** Where the player's body sounds come from (call every frame; the feet / swimmer position). */
   public setPosition(x: number, y: number, z: number): void {
@@ -78,6 +82,59 @@ export class FootstepAudio {
   /** Big entry splash (jump / fall into water); `impact` = vertical speed (m/s). */
   public splash(impact: number): void {
     this.play('splash', Math.min(1, 0.25 + impact * 0.07), rr(0.92, 1.05), false);
+  }
+
+  /** Keep one positional blade loop, with short contacts driven by the actual stride and brake. */
+  public updateSkating(speed: number, brake: number | null, push: number): void {
+    if (brake === null) {
+      this.stopSkating();
+      return;
+    }
+    const ctx = audioEngine.context;
+    if (!ctx) return;
+    if (!this.skateLoop) {
+      if (!this.pool(ctx, 'sfx')) return;
+      const out = this.panner ?? audioEngine.channel('sfx');
+      if (!out) return;
+      const src = ctx.createBufferSource();
+      const gain = ctx.createGain();
+      src.buffer = this.takes(ctx).get('skateGlide');
+      src.loop = true;
+      gain.gain.value = 0;
+      src.connect(gain).connect(out);
+      src.start();
+      this.skateLoop = { src, gain };
+    }
+    const speedFactor = Math.min(1, Math.max(0, (speed - 0.4) / 8));
+    const { src, gain } = this.skateLoop;
+    gain.gain.setTargetAtTime(speedFactor * (0.075 + brake * 0.08), ctx.currentTime, 0.055);
+    src.playbackRate.setTargetAtTime(0.75 + speedFactor * 0.53 + brake * 0.13, ctx.currentTime, 0.09);
+    if (push > 0) this.play('skatePush', (0.12 + speedFactor * 0.08) * push, rr(0.91, 1.08), false);
+    if (brake < 0.16) this.skateBraking = false;
+    if (!this.skateBraking && brake > 0.36 && speed > 1.6) {
+      this.skateBraking = true;
+      this.play('skateBrake', (0.18 + speedFactor * 0.2) * (0.65 + brake * 0.35), rr(0.92, 1.05), false);
+    }
+  }
+
+  public stopSkating(immediate = false): void {
+    this.skateBraking = false;
+    if (!this.skateLoop) return;
+    const { src, gain } = this.skateLoop;
+    this.skateLoop = null;
+    if (immediate) {
+      src.stop();
+      src.disconnect();
+      gain.disconnect();
+    } else {
+      const now = gain.context.currentTime;
+      gain.gain.setTargetAtTime(0, now, 0.024);
+      src.onended = () => {
+        src.disconnect();
+        gain.disconnect();
+      };
+      src.stop(now + 0.13);
+    }
   }
 
   /** Per frame: swim strokes, lapping water, bubbles and the underwater bed (positional args: no per-frame objects). */

@@ -3,6 +3,10 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import { BUILDING_MATERIALS } from '../BuildingMaterials';
 import type { PieceMeshTemplate } from './PieceMeshTemplate';
 
+function pushWallPane(list: THREE.BufferGeometry[], width: number, height: number, x: number, y: number): void {
+  list.push(new THREE.PlaneGeometry(width, height).translate(x, y, 0));
+}
+
 /**
  * Greenhouse wall panel: wooden glazing frame (sill, head, jambs, mullions, a low kick rail and
  * a transom rail) around one thin pane of glass. With `doorway`, the lower 2.4m is an open
@@ -20,12 +24,6 @@ export function buildGreenhouseWallGeometry(width: number, height: number, doorw
     g.translate(x, y, 0);
     frame.push(g);
   };
-  const pane = (w: number, h: number, x: number, y: number) => {
-    const g = new THREE.BoxGeometry(w, h, 0.012);
-    g.translate(x, y, 0);
-    glass.push(g);
-  };
-
   // Jambs and head
   box(bar, height, depth, -halfW + bar / 2, 0);
   box(bar, height, depth, halfW - bar / 2, 0);
@@ -36,7 +34,7 @@ export function buildGreenhouseWallGeometry(width: number, height: number, doorw
 
   if (doorway) {
     // Glazed transom above the opening
-    pane(width - bar * 2, halfH - transomY - bar * 1.2, 0, (transomY + halfH - bar) / 2);
+    pushWallPane(glass, width - bar * 2, halfH - transomY - bar * 1.2, 0, (transomY + halfH - bar) / 2);
   } else {
     // Sill, low kick rail, and vertical mullions every 0.5m
     box(width, bar * 1.4, depth * 1.1, 0, -halfH + bar * 0.7);
@@ -45,7 +43,7 @@ export function buildGreenhouseWallGeometry(width: number, height: number, doorw
     for (let i = 1; i < bays; i++) {
       box(bar * 0.6, height - bar * 2, depth * 0.8, -halfW + (i * width) / bays, 0);
     }
-    pane(width - bar * 2, height - bar * 2.4, 0, bar * 0.2);
+    pushWallPane(glass, width - bar * 2, height - bar * 2.4, 0, bar * 0.2);
   }
 
   const mergedFrame = mergeGeometries(frame)!;
@@ -126,7 +124,7 @@ export function greenhouseDoorFrameParts(parts: GreenhouseParts): void {
   pushBox(parts.frame, 1.0 - bar * 2, 0.02, depth * 1.2, 0, -1.5 + 0.01);
   const tB = openTop + bar;
   const tT = 1.5 - bar;
-  pushBox(parts.glass, 1.0 - bar * 2, tT - tB, 0.012, 0, (tB + tT) / 2);
+  pushWallPane(parts.glass, 1.0 - bar * 2, tT - tB, 0, (tB + tT) / 2);
   pushBox(parts.frame, 0.035, tT - tB, depth * 0.7, 0, (tB + tT) / 2);
 }
 

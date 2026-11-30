@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { PAVING_FLAG } from '../terrain/PavingRules';
 import { TerrainTileType as Tile } from '../terrain/types/TerrainTypes';
 import { uSnowCover, withSnowCover } from './SnowCover';
+import { injectSnowGlints } from './SnowGlints';
 import { withVertexLightingQuality } from './VertexLightingQuality';
 import { WORLD_HALF, WORLD_SIZE } from './WorldSettings';
 import { getRockSurfaceTexture, ROCK_SURFACE_TONE_GLSL } from './RockSurfaceTexture';
@@ -18,6 +19,7 @@ export function createGeneratedRockMaterial(contact?: RockContactMaps, previewMo
   const appearance = material.onBeforeCompile;
   material.onBeforeCompile = function (shader, renderer) {
     appearance.call(this, shader, renderer);
+    injectSnowGlints(shader);
     shader.uniforms.tRockSurface = { value: getRockSurfaceTexture() };
     if (previewMode) shader.uniforms.uRockCoverPreview = previewMode;
     if (contact) {
@@ -58,10 +60,10 @@ export function createGeneratedRockMaterial(contact?: RockContactMaps, previewMo
                        + texture2D(tRockSurface, rockUV.xz).rgb * rockWeights.y
                        + texture2D(tRockSurface, rockUV.xy).rgb * rockWeights.z;
         diffuseColor.rgb *= rockSurfaceTone(rockDetail);
-        ${contact ? 'diffuseColor.rgb = rockGroundContact(diffuseColor.rgb, rockDetail.gb);' : previewMode ? `
+        ${contact ? 'diffuseColor.rgb = rockGroundContact(diffuseColor.rgb, rockDetail.gb, -vViewPosition);' : previewMode ? `
         if (uRockCoverPreview > 0.5) {
           diffuseColor.rgb = rockCoverBlend(diffuseColor.rgb, rockDetail.gb, vRockPosition.y,
-            1.0 - step(1.5, uRockCoverPreview), step(1.5, uRockCoverPreview));
+            1.0 - step(1.5, uRockCoverPreview), step(1.5, uRockCoverPreview), -vViewPosition);
         }` : ''}`);
   };
   material.customProgramCacheKey = () => contact ? 'generated-rock-terrain' : previewMode ? 'generated-rock-preview-cover' : 'generated-rock-preview';
@@ -70,7 +72,9 @@ export function createGeneratedRockMaterial(contact?: RockContactMaps, previewMo
 
 const MOSS_TILES = [Tile.GRASS, Tile.DIRT_ROAD, Tile.FALLEN_LEAVES, Tile.DRY_GRASS, Tile.BIRCH_GRASS, Tile.MUD, Tile.FLOWER_GRASS];
 const ROCK_COVER_GLSL = `
-  vec3 rockCoverBlend(vec3 stone, vec2 detail, float gap, float mossStrength, float snowStrength) {
+  float snowObjectGlint(vec3 fromCam);
+
+  vec3 rockCoverBlend(vec3 stone, vec2 detail, float gap, float mossStrength, float snowStrength, vec3 fromCam) {
     float breakup = smoothstep(0.22, 0.62, detail.x);
     float above = max(0.0, gap);
     float nearGround = smoothstep(-0.12, -0.035, gap);
@@ -79,7 +83,9 @@ const ROCK_COVER_GLSL = `
     vec3 moss = mix(vec3(0.056, 0.091, 0.026), vec3(0.20, 0.29, 0.075), breakup * 0.72 + detail.y * 0.28);
     vec3 snow = mix(vec3(0.64, 0.74, 0.83), vec3(0.9, 0.94, 0.98), detail.y);
     stone = mix(stone, moss, cover.x * mossStrength * vRockCover.x * (0.52 + breakup * 0.38));
-    return mix(stone, snow, cover.y * snowStrength * vRockCover.y * 0.96);
+    float snowWeight = cover.y * snowStrength * vRockCover.y * 0.96;
+    if (snowWeight > 0.001) snow += snowObjectGlint(fromCam);
+    return mix(stone, snow, snowWeight);
   }`;
 
 const ROCK_CONTACT_GLSL = `
@@ -89,7 +95,7 @@ const ROCK_CONTACT_GLSL = `
   uniform float uRockWaterLevel;
   uniform float uRockSeasonSnow;
 
-  vec3 rockGroundContact(vec3 stone, vec2 detail) {
+  vec3 rockGroundContact(vec3 stone, vec2 detail, vec3 fromCam) {
     if (max(vRockCover.x, vRockCover.y) <= 0.0) return stone;
     vec2 grid = vRockWorldPosition.xz + ${WORLD_HALF.toFixed(1)};
     if (any(lessThan(grid, vec2(0.0))) || any(greaterThan(grid, vec2(${WORLD_SIZE.toFixed(1)})))) return stone;
@@ -100,5 +106,5 @@ const ROCK_CONTACT_GLSL = `
     float tile = mod(floor(texture2D(tRockTiles, grid / ${WORLD_SIZE.toFixed(1)}).r * 255.0 + 0.5), ${PAVING_FLAG.toFixed(1)});
     bool growsMoss = ${MOSS_TILES.map((tile) => `tile == ${tile.toFixed(1)}`).join(' || ')};
     float snow = tile == ${Tile.SNOW.toFixed(1)} ? 1.0 : smoothstep(0.1, 0.55, uRockSeasonSnow);
-    return rockCoverBlend(stone, detail, gap, growsMoss ? 1.0 : 0.0, snow);
+    return rockCoverBlend(stone, detail, gap, growsMoss ? 1.0 : 0.0, snow, fromCam);
   }`;

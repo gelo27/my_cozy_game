@@ -142,6 +142,8 @@ export interface BuiltPiece {
   meshGroup: THREE.Group;
   /** Runtime lamp light reaching the glazing, shared by both render LODs. */
   windowGlowLevel?: number;
+  /** Both sides of the opening are enclosed. Computed from the room layout. */
+  glassSheltered?: boolean;
   staticBody: RAPIER.RigidBody;
   staticCollider: RAPIER.Collider;
   health: number;

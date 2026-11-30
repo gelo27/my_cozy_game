@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { BuildingPieceType, BuiltPiece, isGreenhousePiece } from './types/BuildingTypes';
 import { BUILDING_MATERIALS, GREENHOUSE_GLASS_FAR } from './config/BuildingPiecesConfig';
 import { farGlassTwinOf, glassLodOf } from './config/BuildingMaterials';
-import { GLASS_DITHER_FAR, GLASS_DITHER_NEAR, glassWithoutDither, useFarGlass } from '../scene/GlassMatcap';
+import { GLASS_DITHER_FAR, GLASS_DITHER_NEAR, GLASS_SHELTER_ATTRIBUTE, glassWithoutDither, useFarGlass } from '../scene/GlassMatcap';
 
 /** World is cut into CHUNK x CHUNK metre cells; each cell with greenhouse pieces gets its own batch. */
 const CHUNK = 32;
@@ -31,6 +31,7 @@ interface Buffers {
   frameNor: number[];
   glassPos: number[];
   glassNor: number[];
+  glassShelter: number[];
 }
 
 const _m = new THREE.Matrix4();
@@ -90,7 +91,7 @@ export class GreenhouseBatch {
       const key = `${Math.floor(piece.position.x / CHUNK)},${Math.floor(piece.position.z / CHUNK)}`;
       let buf = buffers.get(key);
       if (!buf) {
-        buf = { framePos: [], frameNor: [], glassPos: [], glassNor: [] };
+        buf = { framePos: [], frameNor: [], glassPos: [], glassNor: [], glassShelter: [] };
         buffers.set(key, buf);
       }
       piece.meshGroup.updateMatrixWorld(true);
@@ -103,7 +104,7 @@ export class GreenhouseBatch {
           this.liveGlass.delete(mesh);
           oldLive.delete(mesh);
         }
-        this.appendMesh(mesh, buf!);
+        this.appendMesh(mesh, buf!, !!piece.glassSheltered);
       });
     }
     for (const mesh of oldLive) this.liveGlass.delete(mesh);
@@ -134,6 +135,7 @@ export class GreenhouseBatch {
       }
       this.fill(meshes.frame, buf.framePos, buf.frameNor);
       const glass = this.fill(meshes.glassNear, buf.glassPos, buf.glassNor);
+      glass.setAttribute(GLASS_SHELTER_ATTRIBUTE, new THREE.Uint8BufferAttribute(buf.glassShelter, 1));
       // Far and near glass draw the very same triangles: share one geometry
       if (meshes.glassFar.geometry !== glass) {
         meshes.glassFar.geometry.dispose();
@@ -217,7 +219,7 @@ export class GreenhouseBatch {
   }
 
   /** Splits a piece mesh by material group into frame / glass triangles, in batch-root space. */
-  private appendMesh(mesh: THREE.Mesh, buf: Buffers): void {
+  private appendMesh(mesh: THREE.Mesh, buf: Buffers, sheltered: boolean): void {
     const geo = mesh.geometry;
     const pos = geo.getAttribute('position') as THREE.BufferAttribute;
     const nor = geo.getAttribute('normal') as THREE.BufferAttribute;
@@ -240,6 +242,7 @@ export class GreenhouseBatch {
         outPos.push(_v.x, _v.y, _v.z);
         _v.fromBufferAttribute(nor, vi).applyMatrix3(_nm).normalize();
         outNor.push(_v.x, _v.y, _v.z);
+        if (isGlass) buf.glassShelter.push(sheltered ? 1 : 0);
       }
     }
   }

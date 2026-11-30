@@ -67,6 +67,7 @@ export function renderTerrainMap(terrain: TerrainSystem): HTMLCanvasElement {
         else if (tile === TerrainTileType.GRANITE_SETTS) { r = 127; g = 121; b = 115; }
         else if (tile === TerrainTileType.SANDSTONE_FLAGSTONE) { r = 187; g = 151; b = 111; }
         else if (tile === TerrainTileType.ICE) { r = 176; g = 212; b = 232; }
+        else if (tile === TerrainTileType.LAKE_ICE) { r = 69; g = 129; b = 152; }
         else if (tile === TerrainTileType.MUD) { r = 96; g = 72; b = 52; }
         else if (tile === TerrainTileType.PUDDLE) { r = 92; g = 110; b = 128; }
 

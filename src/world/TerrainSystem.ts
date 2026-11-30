@@ -1,12 +1,14 @@
 import { injectNightLights } from './NightLighting';
 import { withVertexLightingQuality } from './VertexLightingQuality';
 import { updateSnowMask } from './SnowCover';
+import { SNOW_GLINT_GLSL } from './SnowGlints';
 import * as THREE from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { PhysicsWorld } from '../physics/PhysicsWorld';
 import { COLLISION_GROUPS } from '../config/constants';
-import { GRASSY_TILES, TerrainTileType, TILE_DEFINITIONS, sanitizeTile } from '../terrain/types/TerrainTypes';
+import { GRASSY_TILES, TerrainTileType, TILE_DEFINITIONS, isIceTile, sanitizeTile } from '../terrain/types/TerrainTypes';
 import { paintCurbTexture, paintPavingTexture } from '../terrain/PavingTextures';
+import { bakeIceSurface, ICE_SURFACE_GLSL } from '../terrain/IceSurface';
 import { PAVING_FLAG, PAVING_TYPES, writeTerrainTileRules } from '../terrain/PavingRules';
 import { stripDistanceSq } from '../terrain/TerrainStrip';
 import { MAX_SEA_FLOOR_DEPTH, MIN_SEA_FLOOR_DEPTH, SEA_BED_COLLIDER_OFFSET, SEA_FLOOR_Y, WORLD_HALF, WORLD_LIMIT, WORLD_SIZE, isMobileDevice, worldSettings } from './WorldSettings';
@@ -167,6 +169,10 @@ export class TerrainSystem {
   private physicsTimer = 0;
   private readonly chunkColliders: (RAPIER.Collider | null)[] = new Array(CHUNKS * CHUNKS).fill(null);
   private body: RAPIER.RigidBody | null = null;
+
+  public ownsGroundCollider(collider: RAPIER.Collider | null): boolean {
+    return this.body !== null && collider?.parent()?.handle === this.body.handle;
+  }
   private readonly seaBedBodies: RAPIER.RigidBody[] = [];
   private seaFloorDepth = MAX_SEA_FLOOR_DEPTH;
 
@@ -244,6 +250,11 @@ export class TerrainSystem {
     return this.sampleHeight(x, z, false);
   }
 
+  /** Height on the full-resolution terrain triangles, for marks that sit on the mesh. */
+  public getMeshHeight(x: number, z: number): number {
+    return this.sampleHeight(x, z, false, true);
+  }
+
   public getRockContactMaps(): RockContactMaps {
     if (!this.rockHeightMap) {
       const data = new Uint16Array(V * V);
@@ -275,7 +286,7 @@ export class TerrainSystem {
     return this.sampleHeight(x, z, true);
   }
 
-  private sampleHeight(x: number, z: number, uncarved: boolean): number {
+  private sampleHeight(x: number, z: number, uncarved: boolean, triangulated = false): number {
     const fx = THREE.MathUtils.clamp(x + WORLD_HALF, 0, N);
     const fz = THREE.MathUtils.clamp(z + WORLD_HALF, 0, N);
     const ix = Math.min(Math.floor(fx), N - 1);
@@ -289,6 +300,11 @@ export class TerrainSystem {
     const b = h[row + 1] - (uncarved ? cut[row + 1] : 0);
     const c = h[row + V] - (uncarved ? cut[row + V] : 0);
     const d = h[row + V + 1] - (uncarved ? cut[row + V + 1] : 0);
+    if (triangulated) {
+      return tx + tz <= 1
+        ? a + (b - a) * tx + (c - a) * tz
+        : d + (c - d) * (1 - tx) + (b - d) * (1 - tz);
+    }
     return (a * (1 - tx) + b * tx) * (1 - tz) + (c * (1 - tx) + d * tx) * tz;
   }
 
@@ -1189,12 +1205,30 @@ vec3 terrHexColor(vec2 uv, vec2 dx, vec2 dy, int layer) {
   return color;
 }
 #endif
+// Reflect into the procedural sky shared by ice and rain puddles.
+vec3 terrSkyReflection(vec3 ray, bool polished) {
+  float skyH = clamp(ray.y, 0.0, 1.0);
+  vec3 sky = mix(uPuddleSkyH, uPuddleSkyZ, sqrt(skyH));
+  vec2 cloudUv = ray.xz / (abs(ray.y) + 0.18);
+  float cloudN = sin(cloudUv.x * 3.1 + cloudUv.y * 1.7) * sin(cloudUv.y * 2.6 - cloudUv.x * 1.2);
+  float cloudEdge = polished ? 0.075 : 0.20;
+  float cloudMask = smoothstep(0.02 - cloudEdge, 0.02 + cloudEdge, cloudN + (uPuddleCloudCover - 0.5) * 0.45);
+  sky = mix(sky, mix(uPuddleCloudShade, uPuddleCloud, smoothstep(0.3, 0.9, skyH)), cloudMask * uPuddleCloudCover);
+  float sunReflection = pow(max(dot(ray, normalize(uPuddleSunDir)), 0.0), polished ? 192.0 : 96.0);
+  return sky + uPuddleSunColor * sunReflection * (polished ? 2.25 : 0.75);
+}
+${ICE_SURFACE_GLSL}
 vec3 terrSurfaceColor(vec2 uv, vec2 dx, vec2 dy, int id) {
+  bool lakeIce = id == ${TerrainTileType.LAKE_ICE};
+  if (lakeIce || id == ${TerrainTileType.ICE}) return terrIceColor(uv, dx, dy, float(T_LAYER[id]), lakeIce);
 #ifndef TERRAIN_LITE
   if (T_HEX[id] > 0.5) return terrHexColor(uv, dx, dy, T_LAYER[id]);
 #endif
   return textureGrad(tLayers, vec3(uv, float(T_LAYER[id])), dx, dy).rgb;
 }
+#ifndef TERRAIN_LITE
+${SNOW_GLINT_GLSL}
+#endif
 vec3 terrainColor() {
   vec2 suv = (vTerrWorld.xz + uWorldSize * 0.5) / uWorldSize;
   vec2 uv = vTerrWorld.xz * 0.5;
@@ -1234,7 +1268,8 @@ vec3 terrainColor() {
   ivec2 d = terrTileAt(t0 + ivec2(1, 1), tMax);
   ivec2 cell = tf.y < 0.5 ? (tf.x < 0.5 ? a : b) : (tf.x < 0.5 ? cTile : d);
   int cellId = cell.x & ${PAVING_FLAG - 1};
-  if (terrIsPaving(cell.x)) {
+  bool paving = terrIsPaving(cell.x);
+  if (paving) {
     // The curb and paving meet the cell boundary exactly.
     sIds.x = cellId;
     sW.x = 1.0;
@@ -1253,7 +1288,6 @@ vec3 terrainColor() {
   // Weights of bare earth (rain darkens it, fallen snow melts on it) and of painted snow tiles
   float earthW = 0.0;
   float snowTileW = 0.0;
-  float iceW = 0.0;
   float mudW = 0.0;
   float puddleW = 0.0;
   if (sN > 0) {
@@ -1282,7 +1316,6 @@ vec3 terrainColor() {
       if (w < 0.001) continue;
       int id = sIds[i];
       earthW += w * T_EARTH[id];
-      iceW += w * T_ICE[id];
       mudW += w * T_MUD[id];
       puddleW += w * T_PUDDLE[id];
       if (T_OVERLAY[id] > 0.5) {
@@ -1329,12 +1362,6 @@ vec3 terrainColor() {
   if (beach > 0.001) c = mix(c, sandColor, beach);
   float rock = 1.0 - smoothstep(0.62, 0.8, vTerrUpY);
   if (rock > 0.001) c = mix(c, rockTriplanar(worldDX, worldDY), rock);
-  // Ice: a cold sky sheen, strongest at grazing angles (a cheap Fresnel instead of a reflection)
-  if (iceW > 0.001) {
-    float iceFres = 1.0 - max(dot(normalize(cameraPosition - vTerrWorld), normalize(vTerrN)), 0.0);
-    iceFres *= iceFres * iceFres;
-    c = mix(c, vec3(0.78, 0.88, 1.0), iceW * (1.0 - rock) * (0.1 + iceFres * 0.6));
-  }
   // Damp soil: watered fields, and in the rain every patch of bare earth (the dirt layer) as one
   // surface; dark wet earth, a little mottled, under the snow
   // splatB.a: ground under a roof (greenhouse, house) stays dry in the rain and gets no snow
@@ -1394,17 +1421,7 @@ vec3 terrainColor() {
       vec3 viewW = normalize(cameraPosition - vTerrWorld);
       float fresW = 1.0 - max(dot(viewW, nW), 0.0);
       fresW *= fresW;
-      // Reflect the view ray into the procedural sky. Two broad hashed cloud bands mimic the
-      // sky dome at almost no cost; no screen-space reflection or extra render target is needed.
-      vec3 reflectW = reflect(-viewW, nW);
-      float skyH = clamp(reflectW.y, 0.0, 1.0);
-      vec3 skyW = mix(uPuddleSkyH, uPuddleSkyZ, pow(skyH, 0.5));
-      vec2 cloudUv = reflectW.xz / max(0.18, abs(reflectW.y) + 0.18);
-      float cloudN = sin(cloudUv.x * 3.1 + cloudUv.y * 1.7) * sin(cloudUv.y * 2.6 - cloudUv.x * 1.2);
-      float cloudMask = smoothstep(-0.18, 0.22, cloudN + (uPuddleCloudCover - 0.5) * 0.45);
-      skyW = mix(skyW, mix(uPuddleCloudShade, uPuddleCloud, smoothstep(0.3, 0.9, skyH)), cloudMask * uPuddleCloudCover);
-      float sunReflection = pow(max(dot(reflectW, normalize(uPuddleSunDir)), 0.0), 96.0);
-      skyW += uPuddleSunColor * sunReflection * 0.75;
+      vec3 sky = terrSkyReflection(reflect(-viewW, nW), false);
       float ripple = 0.0;
       // Drawn rain rings only where the simulation isn't running (it drops its own)
       if (uRainFall > 0.02 && simOn < 0.999) {
@@ -1423,7 +1440,6 @@ vec3 terrainColor() {
       }
       float simShade = clamp(dot(simG, vec2(0.55, 0.45)) * 0.6, -0.35, 0.35);
       // (linear colours: the sky's reflection is dimmer than it looks in sRGB)
-      vec3 sky = skyW;
       vec3 waterC = mix(c * 0.72, sky, 0.16 + fresW * 0.34) + sky * (ripple * 0.28 + simShade * 0.3);
       waterC = max(waterC, vec3(0.0));
       // Keep the ground clearly visible through shallow water; reflection stays a soft highlight.
@@ -1436,7 +1452,11 @@ vec3 terrainColor() {
   // Fallen snow from the weather: the drift noise decides where it settles first, so a light
   // dusting shows as patches that join up as it deepens (no extra texture fetches)
   // Bare earth (fields, dirt paths) stays dark: the snow melts on tilled soil and trodden tracks
-  float snowW = uSnowCover > 0.001 ? max(snowTileW, smoothstep(0.0, 0.3, uSnowCover * 1.6 - 0.55 + n * 1.2) * (1.0 - earthW) * (1.0 - roofed)) : snowTileW;
+  // Paving and asphalt stay clear up to the cell edge, including overlap from painted snow.
+  float snowW = 0.0;
+  if (!paving && cellId != ${TerrainTileType.ASPHALT_ROAD}) {
+    snowW = uSnowCover > 0.001 ? max(snowTileW, smoothstep(0.0, 0.3, uSnowCover * 1.6 - 0.55 + n * 1.2) * (1.0 - earthW) * (1.0 - roofed)) : snowTileW;
+  }
   if (snowW > 0.001) {
     float sw = snowW * (1.0 - rock) * smoothstep(waterY + 0.05, waterY + 0.35, vTerrWorld.y);
     float drift = clamp(n * 2.2 + 0.5, 0.0, 1.0);
@@ -1447,16 +1467,7 @@ vec3 terrainColor() {
     vec3 sTex = texture(tLayers, vec3(uv * 0.5, ${SNOW_LAYER}.0)).rgb;
     vec3 snow = mix(vec3(0.74, 0.82, 0.93), vec3(1.0, 1.0, 1.02), drift) * mix(0.93, 1.04, sTex.g);
     snow = mix(snow, vec3(0.70, 0.78, 0.90), smoothstep(0.97, 0.75, vTerrUpY) * 0.5);
-    // Fine crystal grid (~3.5cm cells); each glint is a small round dot, not the whole cell
-    vec2 gp = vTerrWorld.xz * 28.0;
-    vec2 cell = floor(gp);
-    float h = fract(sin(dot(cell, vec2(127.1, 311.7))) * 43758.5453);
-    vec2 off = vec2(h, fract(h * 17.31)) * 0.5 + 0.25;
-    float dotM = smoothstep(0.3, 0.1, length(fract(gp) - off));
-    vec3 toCam = cameraPosition - vTerrWorld;
-    float tw = fract(sin(dot(cell + floor(toCam.xz * 2.5 + toCam.y), vec2(269.5, 183.3))) * 17853.13);
-    float glint = step(0.9, h) * step(0.6, tw) * dotM * smoothstep(28.0, 5.0, length(toCam));
-    snow += glint * 1.1;
+    snow += snowCrystalGlint(vTerrWorld);
 #endif
     // Footprints: trodden snow is packed down and sits in shadow (one fetch, only near the player)
     vec2 stD = abs(vTerrWorld.xz - uSnowTrailC);
@@ -1730,12 +1741,12 @@ const SURFACE_TILES = (Object.keys(TILE_DEFINITIONS).map(Number) as TerrainTileT
  * Shader traits per surface type. `jitter`: how the border noise pushes this layer's share
  * (neighbouring types with opposite signs make the seam between them ragged; defaults cycle
  * through +-0.45 / +-0.3). `earth`: bare soil, darkened by rain, fallen snow melts on it.
- * `overlay`: laid over the other surfaces afterwards with its own look (snow). `ice`: a glossy sheen. `mud`: wet sheen and footprints. `puddle`: like mud, plus water that
+ * `overlay`: laid over the other surfaces afterwards with its own look (snow). `mud`: wet sheen and footprints. `puddle`: like mud, plus water that
  * fills and dries with the rain. A new type needs
  * only a TerrainTileType + TILE_DEFINITIONS entry (+ a pattern in createLayerTexture); add it here
  * only if it needs one of these traits.
  */
-const SURFACE_TRAITS: Partial<Record<TerrainTileType, { jitter?: number; earth?: boolean; overlay?: boolean; ice?: boolean; mud?: boolean; puddle?: boolean }>> = {
+const SURFACE_TRAITS: Partial<Record<TerrainTileType, { jitter?: number; earth?: boolean; overlay?: boolean; mud?: boolean; puddle?: boolean }>> = {
   [TerrainTileType.DIRT_ROAD]: { jitter: 0.45, earth: true },
   [TerrainTileType.ASPHALT_ROAD]: { jitter: -0.45 },
   [TerrainTileType.STONE_COBBLE]: { jitter: 0.3 },
@@ -1746,7 +1757,6 @@ const SURFACE_TRAITS: Partial<Record<TerrainTileType, { jitter?: number; earth?:
   [TerrainTileType.LIMESTONE_PAVERS]: { jitter: 0.12 },
   [TerrainTileType.SAND_BEACH]: { jitter: -0.3 },
   [TerrainTileType.SNOW]: { jitter: 0, overlay: true },
-  [TerrainTileType.ICE]: { ice: true },
   [TerrainTileType.MUD]: { earth: true, mud: true },
   [TerrainTileType.PUDDLE]: { earth: true, puddle: true },
 };
@@ -1761,7 +1771,6 @@ const SURFACE_GLSL = (() => {
   const jitter: number[] = new Array(count).fill(0);
   const earth: number[] = new Array(count).fill(0);
   const overlay: number[] = new Array(count).fill(0);
-  const ice: number[] = new Array(count).fill(0);
   const mud: number[] = new Array(count).fill(0);
   const puddle: number[] = new Array(count).fill(0);
   const hex: number[] = new Array(count).fill(0);
@@ -1774,7 +1783,6 @@ const SURFACE_GLSL = (() => {
     jitter[t] = tr.jitter ?? cycle[i % cycle.length];
     earth[t] = tr.earth ? 1 : 0;
     overlay[t] = tr.overlay ? 1 : 0;
-    ice[t] = tr.ice ? 1 : 0;
     mud[t] = tr.mud ? 1 : 0;
     puddle[t] = tr.puddle ? 1 : 0;
     hex[t] = GRASSY_TILES.has(t) || tr.earth || t === TerrainTileType.SAND_BEACH ? 1 : 0;
@@ -1786,7 +1794,6 @@ const int T_LAYER[${count}] = int[${count}](${layer.join(', ')});
 const float T_JITTER[${count}] = float[${count}](${f(jitter)});
 const float T_EARTH[${count}] = float[${count}](${f(earth)});
 const float T_OVERLAY[${count}] = float[${count}](${f(overlay)});
-const float T_ICE[${count}] = float[${count}](${f(ice)});
 const float T_MUD[${count}] = float[${count}](${f(mud)});
 const float T_PUDDLE[${count}] = float[${count}](${f(puddle)});
 const int T_CURB_LAYER[${count}] = int[${count}](${curbLayer.join(', ')});
@@ -1867,18 +1874,22 @@ function createSurfaceArray(): THREE.DataArrayTexture {
   const layerBytes = size * size * 4;
   const layerCount = CURB_LAYER + PAVING_TYPES.length;
   const data = new Uint8Array(layerBytes * layerCount);
+  const detailCanvas = document.createElement('canvas');
+  detailCanvas.width = detailCanvas.height = size;
+  const detail = detailCanvas.getContext('2d')!;
   SURFACE_TILES.forEach((t, i) => {
+    if (isIceTile(t)) {
+      data.set(bakeIceSurface(size, t === TerrainTileType.LAKE_ICE), i * layerBytes);
+      return;
+    }
     const tex = createLayerTexture(t);
     const canvas = tex.image as HTMLCanvasElement;
     data.set(canvas.getContext('2d')!.getImageData(0, 0, size, size).data, i * layerBytes);
     tex.dispose();
   });
-  const curbCanvas = document.createElement('canvas');
-  curbCanvas.width = curbCanvas.height = size;
-  const curb = curbCanvas.getContext('2d')!;
   PAVING_TYPES.forEach((type, i) => {
-    paintCurbTexture(curb, size, type);
-    data.set(curb.getImageData(0, 0, size, size).data, (CURB_LAYER + i) * layerBytes);
+    paintCurbTexture(detail, size, type);
+    data.set(detail.getImageData(0, 0, size, size).data, (CURB_LAYER + i) * layerBytes);
   });
   const arr = new THREE.DataArrayTexture(data, size, size, layerCount);
   arr.format = THREE.RGBAFormat;
@@ -2036,43 +2047,6 @@ function createLayerTexture(type: TerrainTileType): THREE.CanvasTexture {
         ctx.globalAlpha = 0.45;
         ctx.fillStyle = '#d4cfc4';
         wrapShape(x - r * 0.3, y - r * 0.3, () => ellipse(0, 0, r * 0.45, r * 0.3, a));
-      }
-      break;
-    }
-    case TerrainTileType.ICE: {
-      // Clear ice: soft deep and pale patches, frozen bubbles, long white cracks
-      for (let i = 0; i < 30; i++) {
-        ctx.fillStyle = rnd() < 0.5 ? def.secondaryColor : def.accentColor;
-        ctx.globalAlpha = 0.15 + rnd() * 0.2;
-        wrapShape(rnd() * size, rnd() * size, () => ellipse(0, 0, 20 + rnd() * 50, 12 + rnd() * 30, rnd() * Math.PI));
-      }
-      for (let i = 0; i < 120; i++) {
-        ctx.fillStyle = '#f2f9fd';
-        ctx.globalAlpha = 0.3 + rnd() * 0.4;
-        const r = 0.6 + rnd() * 1.4;
-        wrapShape(rnd() * size, rnd() * size, () => ellipse(0, 0, r, r, 0));
-      }
-      ctx.strokeStyle = '#f4fbff';
-      for (let i = 0; i < 14; i++) {
-        const x = rnd() * size, y = rnd() * size;
-        let a = rnd() * Math.PI * 2;
-        ctx.globalAlpha = 0.35 + rnd() * 0.35;
-        ctx.lineWidth = 0.6 + rnd() * 0.8;
-        const pts: [number, number][] = [[0, 0]];
-        let px = 0, py = 0;
-        for (let k = 0; k < 6; k++) {
-          a += (rnd() - 0.5) * 1.1;
-          const step = 6 + rnd() * 14;
-          px += Math.cos(a) * step;
-          py += Math.sin(a) * step;
-          pts.push([px, py]);
-        }
-        wrapShape(x, y, () => {
-          ctx.beginPath();
-          ctx.moveTo(0, 0);
-          for (const [qx, qy] of pts) ctx.lineTo(qx, qy);
-          ctx.stroke();
-        });
       }
       break;
     }

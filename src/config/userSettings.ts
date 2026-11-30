@@ -3,6 +3,7 @@
  * Systems read the live object; `onUserSettingsChange` notifies them after every edit.
  */
 export type GraphicsQuality = 'standard' | 'performance';
+export type NpcVoiceStyle = 'modern' | 'classic' | 'chipmunk';
 
 export interface UserSettings {
   /** 0..1 */
@@ -11,8 +12,11 @@ export interface UserSettings {
   sfx: number;
   /** Reserved for future music; the bus already exists. */
   music: number;
+  voice: number;
+  npcVoiceStyle: NpcVoiceStyle;
   sfxOn: boolean;
   musicOn: boolean;
+  voiceOn: boolean;
   /** Multiplier of the default mouse / touch look speed. */
   sensitivity: number;
   invertY: boolean;
@@ -23,8 +27,11 @@ const DEFAULTS: UserSettings = {
   master: 0.9,
   sfx: 1,
   music: 0.7,
+  voice: 0.8,
+  npcVoiceStyle: 'modern',
   sfxOn: true,
   musicOn: true,
+  voiceOn: true,
   sensitivity: 1,
   invertY: false,
   graphicsQuality: 'standard',
@@ -42,6 +49,10 @@ function load(): UserSettings {
       const v = data[k];
       if (k === 'graphicsQuality') {
         if (v === 'standard' || v === 'performance') s.graphicsQuality = v;
+        continue;
+      }
+      if (k === 'npcVoiceStyle') {
+        if (v === 'modern' || v === 'classic' || v === 'chipmunk') s.npcVoiceStyle = v;
         continue;
       }
       if (typeof v === typeof DEFAULTS[k] && (typeof v !== 'number' || Number.isFinite(v))) (s as Record<string, unknown>)[k] = v;

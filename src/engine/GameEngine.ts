@@ -16,7 +16,7 @@ import {
 } from '../config/renderSettings';
 import { loadTreeModels, setFoliageWeatherWind } from '../world/TreeModels';
 import { setSnowCover } from '../world/SnowCover';
-import type { Season } from '../world/Seasons';
+import { currentSeason, type Season } from '../world/Seasons';
 import { ThirdPersonCamera } from '../camera/ThirdPersonCamera';
 import { DebugRenderer } from '../physics/DebugRenderer';
 import { InputManager } from '../input/InputManager';
@@ -37,6 +37,8 @@ import { ForestZone } from '../forest/ForestZone';
 import { FURNITURE_LIGHTS, FURNITURE_MATERIALS } from '../building/furniture/FurnitureCatalog';
 import { keepOwnMaterial } from '../building/TextureArrayMaterials';
 import type { ExtraLight } from '../world/NightLighting';
+import { RoofGarlands } from '../building/RoofGarlands';
+import { RoofDrips } from '../building/RoofDrips';
 import { CoastAudio, CoastState } from '../audio/CoastAudio';
 import { AmbientAudio } from '../audio/AmbientAudio';
 import { audioEngine } from '../audio/AudioEngine';
@@ -44,13 +46,11 @@ import { music, type MusicWorldState } from '../audio/music/MusicDirector';
 import { caveAudio } from '../audio/CaveAudio';
 import { FootstepAudio, FootSurface } from '../audio/Footsteps';
 import { WheatRustle } from '../audio/WheatRustle';
-import { TerrainTileType } from '../terrain/types/TerrainTypes';
+import { isIceTile, TerrainTileType } from '../terrain/types/TerrainTypes';
+import { isSnowFreePaving } from '../terrain/PavingRules';
 import type RAPIER from '@dimforge/rapier3d-compat';
 
 const WHITE_MIST = new THREE.Color(0.92, 0.95, 1);
-
-/** Traction on ice (share of the usual acceleration and braking): the player slides on. */
-const ICE_GRIP = 0.15;
 
 /** Villagers' footsteps are only played this close to the listener (m). */
 const NPC_STEP_RANGE = 26;
@@ -74,6 +74,7 @@ const TILE_SURFACE: Record<TerrainTileType, FootSurface> = {
   [TerrainTileType.FLOWER_GRASS]: 'grass',
   [TerrainTileType.GRAVEL]: 'gravel',
   [TerrainTileType.ICE]: 'ice',
+  [TerrainTileType.LAKE_ICE]: 'ice',
   [TerrainTileType.MUD]: 'mud',
   [TerrainTileType.PUDDLE]: 'mud', // 'water' while the puddle holds water (surfaceUnder)
 };
@@ -134,6 +135,7 @@ import { GrassField } from '../world/GrassField';
 import { LightningStrikes } from '../world/Lightning';
 import { fireFx } from '../world/FlameField';
 import { TerrainSystem } from '../world/TerrainSystem';
+import { SkateTrails } from '../world/SkateTrails';
 import { WaterSystem } from '../world/WaterSystem';
 import { emitWaterRipple, setRippleCamera, setWaterBody } from '../scene/WaterDetails';
 import { waterRippleSim } from '../scene/WaterRippleSim';
@@ -152,6 +154,8 @@ import { SaveSystem, AUTOSAVE_SLOT } from '../world/SaveSystem';
 import { setAlgaeDaylight } from '../world/AlgaeChains';
 import { setWebLight } from '../world/SpiderWebs';
 import { setGlassLight, setGlassNight } from '../scene/GlassMatcap';
+import { updateGlassFrost } from '../scene/GlassFrost';
+import { updateGlassRain } from '../scene/GlassRain';
 import { WindowGlow } from '../building/WindowGlow';
 import { interactionFocus } from '../gameplay/InteractionFocus';
 import { uiScreens } from '../ui/UiScreens';
@@ -250,6 +254,7 @@ export interface GameWorld {
   fallingLeaves: FallingLeaves;
   rocks: RockField;
   particleManager: ParticleManager;
+  skateTrails: SkateTrails;
   vehicle: VehicleController;
   moped: MopedController;
   boat: BoatController;
@@ -334,6 +339,8 @@ export class GameEngine {
   private pausedRedraw = false;
   private readonly stopWatchingGraphicsQuality: () => void;
   private renderSettings = loadRenderSettings();
+  private roofGarlands: RoofGarlands | null = null;
+  private roofDrips: RoofDrips | null = null;
   private screenSpaceLighting: ScreenSpaceLighting | null = null;
   private renderSettingsSaveTimer: number | undefined;
   /** 1 on land, fading to 0 when the player is far out at sea (no crickets there). */
@@ -492,7 +499,12 @@ export class GameEngine {
     this.resizeObserver.disconnect();
     this.stopWatchingGraphicsQuality();
     this.input.dispose();
+    this.roofGarlands?.dispose();
+    this.roofGarlands = null;
+    this.roofDrips?.dispose();
+    this.roofDrips = null;
     this.world?.editor.dispose();
+    this.world?.gameplay.npcVoice.clear();
     this.world?.bridges.dispose();
     this.world?.bulldozer.dispose();
     this.world?.props.disposeGeneratedRocks();
@@ -501,6 +513,8 @@ export class GameEngine {
     this.world?.npcRouteTester?.dispose();
     this.npcRenderer.dispose();
     this.world?.character.swimAbility?.waterParticles?.dispose();
+    this.world?.skateTrails.dispose();
+    this.footsteps.stopSkating(true);
     this.underwaterParticles?.dispose();
     // Cave network: GPU buffers, colliders, the generator worker if still running, its sounds
     this.world?.exploration.dispose();
@@ -572,7 +586,8 @@ export class GameEngine {
     const current = this.renderSettings;
     const next = normalizeRenderSettings(patch, current);
     if (current.toneMapping === next.toneMapping && current.exposure === next.exposure &&
-        current.outputColorSpace === next.outputColorSpace && current.ssgi === next.ssgi) return;
+        current.outputColorSpace === next.outputColorSpace && current.ssgi === next.ssgi &&
+        current.roofGarlands === next.roofGarlands) return;
 
     this.renderSettings = next;
     if (!next.ssgi) this.releaseScreenSpaceLighting();
@@ -592,6 +607,23 @@ export class GameEngine {
     if (this.renderer.outputColorSpace !== output) this.renderer.outputColorSpace = output;
   }
 
+  private updateRoofGarlands(w: GameWorld, camera: THREE.Camera, dt: number): void {
+    if (!this.renderSettings.roofGarlands) {
+      if (this.roofGarlands) {
+        this.roofGarlands.dispose();
+        this.roofGarlands = null;
+        w.nightLighting.setRoofGarlandLights();
+      }
+      return;
+    }
+    const buildings = w.character.buildAbility?.buildingManager;
+    if (!buildings) return;
+    this.roofGarlands ??= new RoofGarlands(this.scene, buildings, this.isMobile);
+    const inCave = w.exploration.inCave !== null;
+    this.roofGarlands.update(dt, camera, w.weather.nightFactor, this.renderer.domElement.height, inCave);
+    w.nightLighting.setRoofGarlandLights(inCave ? undefined : this.roofGarlands.lights);
+  }
+
   private flushRenderSettings = (): void => {
     if (this.renderSettingsSaveTimer === undefined) return;
     window.clearTimeout(this.renderSettingsSaveTimer);
@@ -606,7 +638,10 @@ export class GameEngine {
     this.lastFpsUpdate = performance.now();
     this.frameCount = this.frameMsAccum = 0;
     audioEngine.setPaused(paused);
-    if (paused) this.saveProgress();
+    if (paused) {
+      this.world?.gameplay.npcVoice.clear();
+      this.saveProgress();
+    }
     // Do not let the paused time arrive as one big step
     this.clock.getDelta();
   }
@@ -622,12 +657,14 @@ export class GameEngine {
     const { character, editor } = this.world;
     if (mode === 'play' && editor.hasUnsavedEdits && !window.confirm('Є незбережені зміни світу. Повернутися до гри без збереження?')) return;
     if (mode === 'editor') {
+      this.world.skateTrails.clear();
       if (this.world.bulldozer.isPlayerInside) this.world.bulldozer.exit(character, this.camera);
       if (character.buildAbility?.isBuildModeActive) character.buildAbility.toggleBuildMode();
       if (character.buildAbility?.isPaintingModeActive) character.buildAbility.togglePaintingMode();
       this.world.gameplay.fishing.cancel();
     }
     this.mode = mode;
+    this.world.gameplay.npcVoice.clear();
     if (mode === 'play') this.world.npcRouteTester?.clear();
     editor.setActive(mode === 'editor');
     this.callbacks.onModeChange(mode);
@@ -710,6 +747,17 @@ export class GameEngine {
       );
 
       const character = new CharacterController(physics, scene, SPAWN_POSITION.clone(), particleManager);
+      character.sampleGround = (feet, collider) => {
+        const tile = feet ? this.terrainTileUnder(feet, collider) : null;
+        character.setIceContact(
+          !!feet && isIceTile(tile) && terrain.ownsGroundCollider(collider) &&
+          riverWorld.waterLevelAt3(feet.x, feet.y + 0.5, feet.z) <= feet.y + 0.04
+        );
+        character.groundSpeed = tile !== null ? GROUND_SPEED[tile] ?? 1 : 1;
+        if (feet && tile !== null && terrain.hasPuddleAt(feet.x, feet.z, tile)) {
+          setWaterBody(feet.x, feet.z, character.telemetry.speed, 0.28);
+        }
+      };
       character.setWaterSystems(waterEffects, waterParticles);
       character.setBuildingSystems(buildingManager, previewGhostRenderer);
       character.onFootstep = (intensity, point, collider) => this.playFootstep(intensity, point, collider);
@@ -840,6 +888,7 @@ export class GameEngine {
       gameplay.companion = settlement.companion;
       gameplay.storage = settlement.storage;
       gameplay.workers = settlement.workers;
+      settlement.workers.onJobDone = (worker, listener) => gameplay.onWorkerJobDone(worker, listener);
       exploration = new ExplorationManager(scene, physics, terrain, props, rocks, inventoryManager, gameplay, weather, nightLighting, particleManager);
       character.gatheringAbility.caveNetwork = exploration.caveNetwork;
       character.gatheringAbility.onNuggetCollected = (itemId) => callbacks.onResourcesGathered([{ itemId, amount: 1 }]);
@@ -952,6 +1001,7 @@ export class GameEngine {
         fallingLeaves,
         rocks,
         particleManager,
+        skateTrails: new SkateTrails(scene, terrain),
         vehicle,
         moped,
         boat,
@@ -1128,6 +1178,7 @@ export class GameEngine {
         w.terrain.updateLod(camera.position, this.terrainSeaOcclusionLevel(w, camera));
         w.bridges.updateLod(camera.position);
         this.updateBuildingLod(w, camera, null);
+        this.updateRoofGarlands(w, camera, 0);
         this.drawScene(w, camera);
       }
       return;
@@ -1219,21 +1270,18 @@ export class GameEngine {
     w.bulldozer.syncVisuals(dt);
 
     // Asleep in bed: the player stays put until morning
-    if (!editing && !isDriving && !w.gameplay.sleeping) {
-      const feet = character.groundInfo.isGrounded ? character.groundInfo.surfaceHitPoint : null;
-      character.groundGrip = this.groundGrip(feet, character.groundCollider);
-      const tile = feet ? this.terrainTileUnder(feet, character.groundCollider) : null;
-      character.groundSpeed = tile !== null ? GROUND_SPEED[tile] ?? 1 : 1;
-      // Wading through a puddle: the feet push a wake into the wave simulation
-      if (feet && tile !== null && terrain.hasPuddleAt(feet.x, feet.z, tile)) {
-        setWaterBody(feet.x, feet.z, character.telemetry.speed, 0.28);
-      }
+    const updatesCharacter = !editing && !isDriving && !w.gameplay.sleeping;
+    if (updatesCharacter) {
       character.update(dt, inputManager, tpCamera);
-    } else if (editing) {
-      // Physics keeps stepping in the editor; keep the visible mannequin in sync with its capsule
-      // and advance its idle/fall animation instead of leaving it at the last gameplay pose.
-      character.syncEditorVisual(rawDt);
+    } else {
+      character.clearSkating();
+      if (editing) {
+        // Physics keeps stepping in the editor; keep the visible mannequin in sync with its capsule.
+        character.syncEditorVisual(rawDt);
+      }
     }
+    const skateContact = character.skateContact;
+    w.skateTrails.update(dt, skateContact !== null ? character.model : null, skateContact ?? 0);
     // Splash drops and the swimmer's rising air bubbles
     character.swimAbility?.waterParticles?.update(dt);
     const buildings = character.buildAbility?.buildingManager;
@@ -1307,6 +1355,11 @@ export class GameEngine {
     const caveSurface = riverWorld.caveLevelAt(camPos.x, camPos.y, camPos.z);
     const inCave = Boolean(w.exploration.inCave) || Number.isFinite(caveSurface);
     const surfaceY = inCave ? caveSurface : riverWorld.waterLevelAt(camPos.x, camPos.z);
+    if (buildings) {
+      this.roofDrips ??= new RoofDrips(this.scene, buildings, terrain, physics, this.isMobile);
+      this.roofDrips.update(dt, camPos, w.weather.rainIntensity * (1 - w.weather.snowAmount), w.weather.nightFactor,
+        inCave, w.bridges.revision + w.props.revision);
+    }
     character.swimAbility?.waterEffects?.update(dt, camPos.y < surfaceY);
     this.underwaterParticles?.update(
       dt, tpCamera.camera, surfaceY, inCave, w.weather.nightFactor,
@@ -1325,7 +1378,8 @@ export class GameEngine {
     w.nightLighting.setViewportHeight(this.renderer.domElement.height);
     w.lightning.update(dt, tpCamera.camera, this.renderer.domElement.height);
     const lightingPlayerPos = editing ? null : ride ? ride.getPosition() : character.getPosition();
-    w.interiors.update(dt, lightingPlayerPos ?? camPos, !editing && !inCave && w.weather.nightFactor < 1);
+    w.interiors.update(dt, lightingPlayerPos ?? camPos);
+    this.updateRoofGarlands(w, tpCamera.camera, dt);
     w.nightLighting.update(dt, tpCamera.camera, lightingPlayerPos, w.interiors);
     farmingManager.rainIntensity = w.weather.rainIntensity;
     farmingManager.meltWet = w.weather.melting && !w.exploration.inCave;
@@ -1433,9 +1487,11 @@ export class GameEngine {
     w.propTrees.gustsAllowed = wt !== 'rain' && wt !== 'storm' && wt !== 'snow' && wt !== 'blizzard' && w.weather.rainIntensity < 0.05;
     setFoliageWeatherWind(w.exploration.inCave ? 0 : w.weather.sound.wind);
     w.terrain.setSnowCover(w.weather.snowCover);
-    // Puddles fill in the rain and dry out slowly afterwards (they freeze rather than dry in snow)
+    // Use liquid precipitation for surface wetness. Puddles freeze rather than dry in snow.
     {
       const rain = w.weather.rainIntensity * (1 - w.weather.snowAmount);
+      updateGlassRain(dt, rain, !w.exploration.inCave);
+      updateGlassFrost(dt, w.weather.snowAmount, w.weather.snowCover, currentSeason() === 'winter', w.weather.melting);
       if (rain > 0.02) this.puddleFill = Math.min(1, this.puddleFill + (rain * dt) / PUDDLE_FILL_TIME);
       else if (w.weather.snowAmount < 0.05) this.puddleFill = Math.max(0, this.puddleFill - dt / PUDDLE_DRY_TIME);
       w.terrain.setPuddleFill(this.puddleFill);
@@ -1805,6 +1861,7 @@ export class GameEngine {
     this.prevSwimming = swimming;
     this.prevVelY = tel.velocity.y;
     this.footsteps.updateSwim(dt, swimming, swimming && !!w.character.oxygenAbility?.isUnderwater, tel.speed);
+    this.footsteps.updateSkating(tel.speed, w.character.skateContact, w.character.skatePush);
 
     // Wheat parting around the player: driven by how fast the nearby stalks actually move (last frame's springs)
     const fields = w.farmingManager.fields;
@@ -1965,12 +2022,6 @@ export class GameEngine {
     return w.terrain.getTile(Math.floor(p.x), Math.floor(p.z));
   }
 
-  /** Traction underfoot: ice (painted, not under water) lets the player slide; null = airborne. */
-  private groundGrip(p: THREE.Vector3 | null, collider: RAPIER.Collider | null): number {
-    if (!p || riverWorld.waterLevelAt3(p.x, p.y + 0.5, p.z) > p.y + 0.04) return 1;
-    return this.terrainTileUnder(p, collider) === TerrainTileType.ICE ? ICE_GRIP : 1;
-  }
-
   /** What the foot landed on: building floor paint, structure/prop tag, wading water or the painted terrain tile. */
   private surfaceUnder(p: THREE.Vector3, collider: RAPIER.Collider | null): FootSurface {
     const w = this.world!;
@@ -1989,8 +2040,8 @@ export class GameEngine {
     if (t !== null) {
       if (w.terrain.hasPuddleAt(p.x, p.z, t)) return 'water';
       const tile = TILE_SURFACE[t] ?? 'grass';
-      // Fallen snow covers the ground once it is more than a dusting (it melts on fields and dirt tracks)
-      return w.weather.snowCover > 0.35 && tile !== 'dirt' && p.y > worldSettings.waterLevel + 0.3 ? 'snow' : tile;
+      // Play the underlying footstep on cleared paving and on dirt tracks.
+      return w.weather.snowCover > 0.35 && tile !== 'dirt' && !isSnowFreePaving(t) && p.y > worldSettings.waterLevel + 0.3 ? 'snow' : tile;
     }
     return 'stone';
   }

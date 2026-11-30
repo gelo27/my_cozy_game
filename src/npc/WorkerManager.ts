@@ -109,6 +109,7 @@ export class WorkerManager {
   public findChest: ((from: THREE.Vector3) => THREE.Vector3 | null) | null = null;
   /** Messages for the player (hungry workers with nothing to eat). */
   public onNotify: ((text: string) => void) | null = null;
+  public onJobDone: ((worker: WorkerNPC, listener: THREE.Vector3) => void) | null = null;
   private readonly gate = (): boolean => {
     if (this.plannedThisFrame) return false;
     this.plannedThisFrame = true;
@@ -229,7 +230,9 @@ export class WorkerManager {
       position.copy(simulatedPosition);
       const wasAsleep = worker.asleep;
       worker.animationView = view;
+      const jobsDone = worker.jobsDone;
       worker.update(step, player, hour, secondsPerHour > 0 ? step / secondsPerHour : 0);
+      if (near && worker.jobsDone > jobsDone) this.onJobDone?.(worker, player);
       state.pending -= step;
       if (interval > 0 && now + 1e-6 >= state.nextUpdate) {
         state.nextUpdate += (Math.floor(Math.max(0, now - state.nextUpdate) / interval) + 1) * interval;
@@ -259,13 +262,13 @@ export class WorkerManager {
     for (const w of this.workers) w.fastForward(seconds / sph, worldSettings.timeOfDay);
   }
 
-  public nearest(pos: THREE.Vector3, reach: number): WorkerNPC | null {
+  public nearest(pos: THREE.Vector3, reach: number, eligible?: (worker: WorkerNPC) => boolean): WorkerNPC | null {
     let best: WorkerNPC | null = null;
     let bestD = reach;
     for (const w of this.workers) {
       const p = w.model.group.position;
       const d = Math.hypot(p.x - pos.x, p.z - pos.z);
-      if (d < bestD && Math.abs(p.y - pos.y) < 2.5) {
+      if (d < bestD && Math.abs(p.y - pos.y) < 2.5 && (!eligible || eligible(w))) {
         bestD = d;
         best = w;
       }

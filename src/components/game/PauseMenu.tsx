@@ -12,10 +12,11 @@ function useUserSettings(): UserSettings {
   return userSettings;
 }
 
-type VolumeKey = 'sfx' | 'music';
-const CHANNELS: { key: VolumeKey; on: 'sfxOn' | 'musicOn'; label: TKey }[] = [
+type VolumeKey = 'sfx' | 'music' | 'voice';
+const CHANNELS: { key: VolumeKey; on: 'sfxOn' | 'musicOn' | 'voiceOn'; label: TKey }[] = [
   { key: 'sfx', on: 'sfxOn', label: 'pause.sfx' },
   { key: 'music', on: 'musicOn', label: 'pause.music' },
+  { key: 'voice', on: 'voiceOn', label: 'pause.voice' },
 ];
 const QUALITY_OPTIONS: { value: GraphicsQuality; label: TKey }[] = [
   { value: 'standard', label: 'pause.qualityStandard' },

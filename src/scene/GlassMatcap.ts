@@ -1,4 +1,7 @@
 import * as THREE from 'three';
+import { ditherBaseMaterial } from '../world/LodDither';
+import { installGlassFrost, type GlassFrost } from './GlassFrost';
+import { installGlassRain } from './GlassRain';
 
 /**
  * Shared matcap glass for everything glazed in the world: building windows and doors, greenhouse
@@ -27,6 +30,31 @@ export function useFarGlass(distanceSquared: number, wasFar?: boolean): boolean 
 }
 
 const solidGlass = new WeakMap<THREE.Material, THREE.Material>();
+export const GLASS_SHELTER_ATTRIBUTE = 'glassSheltered';
+const weatherGlass = new WeakSet<THREE.Material>();
+const shelteredGeometry = new WeakMap<THREE.BufferGeometry, THREE.BufferGeometry>();
+const exposedGeometry = new WeakMap<THREE.BufferGeometry, THREE.BufferGeometry>();
+
+export function setGlassSheltered(mesh: THREE.Mesh, sheltered: boolean): boolean {
+  const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+  const current = mesh.geometry;
+  const exposed = exposedGeometry.get(current);
+  if (!sheltered) {
+    if (!exposed) return false;
+    mesh.geometry = exposed;
+    return true;
+  }
+  if (exposed || !materials.some((material) => weatherGlass.has(ditherBaseMaterial(material)))) return false;
+  let geometry = shelteredGeometry.get(current);
+  if (!geometry) {
+    geometry = current.clone();
+    geometry.setAttribute(GLASS_SHELTER_ATTRIBUTE, new THREE.Uint8BufferAttribute(new Uint8Array(geometry.getAttribute('position').count).fill(1), 1));
+    shelteredGeometry.set(current, geometry);
+    exposedGeometry.set(geometry, current);
+  }
+  mesh.geometry = geometry;
+  return true;
+}
 
 export function glassWithoutDither(material: THREE.Material): THREE.Material {
   return solidGlass.get(material) ?? material;
@@ -96,15 +124,36 @@ export type GlassDither = 'near' | 'far' | 'none';
  * `glow` is the warm light of a lamp-lit room behind the pane, added at night. Every glass material
  * runs the same code (black glow for the rest), so the lit variants share the compiled programs.
  */
-export function installGlassShader(mat: THREE.MeshMatcapMaterial, dither: GlassDither = 'none', glow?: THREE.Color): void {
+export function installGlassShader(mat: THREE.MeshMatcapMaterial, dither: GlassDither = 'none', glow?: THREE.Color, rain = false, frost?: GlassFrost): void {
   const fresnel = mat.transparent;
+  const iceDetail = frost === 'pane' || frost === 'greenhouse';
+  const weather = rain || frost !== undefined;
+  if (weather) {
+    weatherGlass.add(mat);
+    Object.assign(mat, { defaultAttributeValues: { [GLASS_SHELTER_ATTRIBUTE]: [0] } });
+  }
   const glowU = { value: glow ? glow.clone() : new THREE.Color(0, 0, 0) };
-  mat.customProgramCacheKey = () => `glass-${dither}-${fresnel ? 'f' : 'o'}`;
+  mat.customProgramCacheKey = () => `glass-${dither}-${fresnel ? 'f' : 'o'}${rain ? '-rain' : ''}${frost ? `-frost-${frost}` : ''}`;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uGlassLight = GLASS_LIGHT;
     shader.uniforms.uGlassNight = GLASS_NIGHT;
     shader.uniforms.uGlassGlow = glowU;
     let pars = 'uniform float uGlassLight;\nuniform float uGlassNight;\nuniform vec3 uGlassGlow;';
+    if (weather) {
+      const varying = '\nflat varying float vGlassSheltered;';
+      pars += varying;
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', `#include <common>${varying}\nattribute float ${GLASS_SHELTER_ATTRIBUTE};`)
+        .replace('#include <begin_vertex>', `#include <begin_vertex>\nvGlassSheltered = ${GLASS_SHELTER_ATTRIBUTE};`);
+    }
+    if (rain || iceDetail) {
+      const varying = '\nvarying vec3 vGlassWorldPosition;';
+      pars += varying;
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', `#include <common>${varying}`)
+        .replace('#include <project_vertex>', `#include <project_vertex>
+          vGlassWorldPosition = mvPosition.xyz * mat3(viewMatrix) + cameraPosition;`);
+    }
     if (dither !== 'none') {
       shader.uniforms.uGlassNear = { value: GLASS_DITHER_NEAR };
       shader.uniforms.uGlassFar = { value: GLASS_DITHER_FAR };
@@ -135,15 +184,26 @@ float glassBayer4(vec2 p) {
       // the third-person camera, which looks down at panes, still sees sky in their upper part.
       .replace(
         'vec4 matcapColor = texture2D( matcap, uv );',
-        `vec3 glassR = inverseTransformDirection(reflect(-viewDir, normal), viewMatrix);
-		vec4 matcapColor = texture2D( matcap, vec2(uv.x, 0.5 + 0.495 * clamp((glassR.y + 0.3) * 3.0, -1.0, 1.0)) );`
+        `vec3 glassReflectionNormal = ${rain ? 'glassWetNormal' : 'normal'};
+        float glassMatcapX = uv.x;
+        ${iceDetail ? `if (glassIceCoverage > 0.001) {
+          glassReflectionNormal = normalize(glassReflectionNormal - glassIceSlope);
+          glassMatcapX = clamp(glassMatcapX + dot(x, glassIceSlope) * 0.24, 0.005, 0.995);
+        }` : ''}
+        vec3 glassR = inverseTransformDirection(reflect(-viewDir, glassReflectionNormal), viewMatrix);
+		vec4 matcapColor = texture2D( matcap, vec2(glassMatcapX, 0.5 + 0.495 * clamp((glassR.y + 0.3) * 3.0, -1.0, 1.0)) );`
       )
       .replace(
       '#include <opaque_fragment>',
       `outgoingLight = outgoingLight * uGlassLight + uGlassGlow * uGlassNight;
 ${fresnel ? '// Grazing angles reflect more and let less through: thicker towards the rim\ndiffuseColor.a = mix(diffuseColor.a, min(1.0, diffuseColor.a * 2.6), pow(min(1.0, length(uv - 0.5) * 2.0), 3.0));' : ''}
+${rain ? `vec3 waterLight = vec3(0.55, 0.75, 0.96) * (0.10 + 0.62 * uGlassLight) + uGlassGlow * uGlassNight;
+outgoingLight = max(vec3(0.0), outgoingLight + glassWater.z * waterLight);
+diffuseColor.a = mix(diffuseColor.a, 1.0, min(1.0, glassWater.a) * 0.26);` : ''}
 #include <opaque_fragment>`
     );
+    if (rain) installGlassRain(shader);
+    if (frost) installGlassFrost(shader, frost);
   };
 }
 
@@ -155,6 +215,8 @@ export function createGlassMaterial(params: {
   dither?: GlassDither;
   /** Warm glow of a lit room behind the pane (night only) */
   glow?: THREE.Color;
+  rain?: boolean;
+  frost?: GlassFrost;
 }): THREE.MeshMatcapMaterial {
   const transparent = params.opacity !== undefined;
   const mat = new THREE.MeshMatcapMaterial({
@@ -165,10 +227,10 @@ export function createGlassMaterial(params: {
     depthWrite: !transparent,
     side: params.side ?? THREE.FrontSide,
   });
-  installGlassShader(mat, params.dither, params.glow);
+  installGlassShader(mat, params.dither, params.glow, params.rain, params.frost);
   if (params.dither && params.dither !== 'none') {
     const solid = mat.clone();
-    installGlassShader(solid, 'none', params.glow);
+    installGlassShader(solid, 'none', params.glow, params.rain, params.frost);
     solidGlass.set(mat, solid);
   }
   return mat;

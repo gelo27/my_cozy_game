@@ -66,6 +66,14 @@ export const RenderPanel: React.FC<{ engine: GameEngine }> = ({ engine }) => {
           </span>
         </span>
       </label>
+      <label className="mt-1 flex items-center gap-2 text-zinc-200">
+        <input
+          type="checkbox" className="accent-sky-500"
+          checked={settings.roofGarlands}
+          onChange={(event) => update({ roofGarlands: event.target.checked })}
+        />
+        <span>Гірлянди на всіх дахах</span>
+      </label>
       <button type="button" className={`${chip(false)} mt-1 self-start`} onClick={() => update(DEFAULT_RENDER_SETTINGS)}>
         Скинути налаштування рендера
       </button>

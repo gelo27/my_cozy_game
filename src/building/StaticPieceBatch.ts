@@ -11,6 +11,7 @@ import {
 import { glassLodOf } from './config/BuildingMaterials';
 import { GLASS_DITHER_FAR, GLASS_DITHER_NEAR, glassWithoutDither, useFarGlass } from '../scene/GlassMatcap';
 import { TEX_LAYER_ATTRIBUTE, TextureArraySlot, textureArraySlot } from './TextureArrayMaterials';
+import { garlandFacadeBase, garlandFacadeMaterial } from './GarlandFacadeLight';
 
 /** Chunk edge length, m (same grid as the baked walls, so a house usually sits in few chunks) */
 const CHUNK = 16;
@@ -38,6 +39,7 @@ interface Bucket {
   parent: THREE.Group;
   /** Draws with a texture-array material: sources carry a layer and a colour per vertex */
   array: boolean;
+  facade: boolean;
   sources: Source[];
 }
 
@@ -228,15 +230,17 @@ export class StaticPieceBatch {
       piece.meshGroup.updateMatrixWorld(true);
       collectSources(piece.meshGroup, (mesh, material, start, count) => {
         // Plain textured materials share one texture-array material (one draw for all of them)
-        const slot = textureArraySlot(material);
+        const facadeBase = garlandFacadeBase(material);
+        const slot = textureArraySlot(facadeBase ?? material);
         const drawWith = slot ? slot.material : material;
         const id = `${drawWith.uuid}|${parent.id}|${interior ? 'i' : 's'}`;
         let b = buckets.get(id);
         if (!b) {
-          b = { material: drawWith, interior, parent, array: !!slot, sources: [] };
+          b = { material: drawWith, interior, parent, array: !!slot, facade: false, sources: [] };
           buckets.set(id, b);
         }
-        b.sources.push({ mesh, start, count, material, slot });
+        b.facade ||= facadeBase !== undefined;
+        b.sources.push({ mesh, start, count, material: facadeBase ?? material, slot });
       });
     }
 
@@ -244,7 +248,8 @@ export class StaticPieceBatch {
     for (const b of buckets.values()) {
       const geo = mergeSources(b.sources, b.array);
       if (!geo) continue;
-      const mesh = new THREE.Mesh(geo, b.material);
+      const material = b.facade ? garlandFacadeMaterial(b.material) : b.material;
+      const mesh = new THREE.Mesh(geo, material);
       const first = b.sources[0].mesh;
       mesh.name = `StaticPieceBatch_${key}_${b.interior ? 'interior' : 'shell'}`;
       mesh.matrixAutoUpdate = false;
@@ -252,7 +257,7 @@ export class StaticPieceBatch {
       mesh.receiveShadow = first.receiveShadow;
       mesh.renderOrder = first.renderOrder;
       b.parent.add(mesh);
-      out.push({ mesh, material: b.material, lod: glassLodOf(b.material), interior: b.interior });
+      out.push({ mesh, material, lod: glassLodOf(material), interior: b.interior });
     }
     if (out.length) this.chunks.set(key, out);
   }

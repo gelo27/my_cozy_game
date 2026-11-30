@@ -4,11 +4,12 @@ import {
   TreePine, TreeDeciduous, Sprout, Gem, Mountain, Flower2, Cherry, Circle, Fence, Lamp, Armchair, Box, Wheat, Droplets,
   Flame, Mailbox, Package, MousePointer2, PaintBucket, Brush, Undo2, Redo2, Play, Save, FolderOpen, Download, Upload, Trash2,
   Copy, Crosshair, Activity, Layers, Sun, ArrowUpFromLine, ArrowDownToLine, Waves, Minus, Move3d, Rotate3d, Plus, Car,
-  PawPrint, User, Globe2, Terminal, Bug, Spline, Shell, Leaf, Music, Skull, Fish, X, SprayCan, Eraser, Search, Star, Clock3, Monitor, Construction,
+  PawPrint, User, Globe2, Terminal, Bug, Spline, Shell, Leaf, Music, AudioLines, Skull, Fish, X, SprayCan, Eraser, Search, Star, Clock3, Monitor, Construction,
 } from 'lucide-react';
 import { RiverPanel } from './RiverPanel';
 import { BridgePanel } from './BridgePanel';
 import { MusicPanel } from './MusicPanel';
+import { NpcVoicePanel } from './NpcVoicePanel';
 import { CavePanel } from './CavePanel';
 import { ScenePanel } from './ScenePanel';
 import { RenderPanel } from './RenderPanel';
@@ -23,6 +24,7 @@ import { WEB_LIMITS, WebParams, webSettings, setWebSetting, resetWebSettings } f
 import { CHAIN_SPECIES, LILY_HEADS, algaeSettings, setAlgae, resetAlgaeSettings } from '../../world/AlgaeChains';
 import { TerrainTileType, TILE_DEFINITIONS } from '../../terrain/types/TerrainTypes';
 import { WeatherType, WEATHER_LABELS, WEATHER_PROFILES, WeatherProfiles, WeatherSound } from '../../world/WeatherSystem';
+import { auroraSettings, generateAuroraSeed, setAuroraSeed, setAuroraSettings } from '../../world/AuroraSettings';
 import { SEASONS, SEASON_LABELS, currentSeason } from '../../world/Seasons';
 import { MAX_SEA_FLOOR_DEPTH, MIN_SEA_FLOOR_DEPTH, worldSettings } from '../../world/WorldSettings';
 import { duckweed } from '../../world/Duckweed';
@@ -53,7 +55,7 @@ function readEditorList(key: string): string[] {
 
 const CATEGORY_LABELS: Record<PropCategory, string> = { nature: 'Природа', decor: 'Декор', farm: 'Ферма', stations: 'Станції', objects: 'Об’єкти' };
 
-type Tab = 'world' | 'scene' | 'atmo' | 'render' | 'water' | 'veg' | 'rocks' | 'music' | 'save' | 'debug';
+type Tab = 'world' | 'scene' | 'atmo' | 'render' | 'water' | 'veg' | 'rocks' | 'music' | 'voice' | 'save' | 'debug';
 const RockGeneratorPanel = React.lazy(() => import('./RockGeneratorPanel'));
 
 interface EditorUIProps {
@@ -112,6 +114,7 @@ export const EditorUI: React.FC<EditorUIProps> = (props) => {
     { id: 'bridge', icon: Construction, label: 'Мости' },
   ];
   const tabs: { id: Tab; icon: React.ElementType; label: string }[] = [
+    { id: 'voice', icon: AudioLines, label: 'Репліки NPC' },
     { id: 'rocks', icon: Gem, label: 'Генератор каменів' },
     { id: 'scene', icon: Layers, label: 'Сцена та інспектор' },
     { id: 'atmo', icon: Sun, label: 'Час, погода, вода' },
@@ -126,7 +129,7 @@ export const EditorUI: React.FC<EditorUIProps> = (props) => {
     ...tools.map((item) => ({ key: `tool:${item.id}`, label: item.label.replace(/ \(\d\)$/, ''), icon: item.icon })),
     ...tabs.map((item) => ({ key: `tab:${item.id}`, label: item.label, icon: item.icon })),
     ...[
-      ['atmo', 'Час доби'], ['atmo', 'Пора року'], ['atmo', 'Погода'], ['atmo', 'Нічні джерела світла'],
+      ['atmo', 'Час доби'], ['atmo', 'Пора року'], ['atmo', 'Погода'], ['atmo', 'Полярне сяйво'], ['atmo', 'Нічні джерела світла'],
       ['atmo', 'Голоси птахів'], ['atmo', 'Вода'], ['water', 'Параметри хвиль'], ['veg', 'Трава'],
       ['veg', 'Дерева'], ['scene', 'Швидкі перевірки'], ['scene', 'Ієрархія сцени'], ['save', 'Пресети середовища'],
       ['render', 'Колір та експозиція'], ['debug', 'Продуктивність'], ['debug', 'Сценарії перевірки'],
@@ -253,6 +256,7 @@ export const EditorUI: React.FC<EditorUIProps> = (props) => {
           }} />
         </React.Suspense>}
         {tab === 'music' && <MusicPanel />}
+        {tab === 'voice' && <NpcVoicePanel voice={world.gameplay.npcVoice} />}
         {tab === 'save' && <SavePanel engine={engine} notify={props.notify} />}
         {tab === 'debug' && <DebugTab {...props} />}
       </div>
@@ -1102,6 +1106,90 @@ const AtmospherePanel: React.FC<{ engine: GameEngine; rerender(): void }> = ({ e
               .join(' → ')}
           </div>
         )}
+      </Section>
+      <Section title="Полярне сяйво">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className={chip(auroraSettings.enabled)}
+            aria-pressed={auroraSettings.enabled}
+            onClick={() => set(() => setAuroraSettings({ enabled: !auroraSettings.enabled }))}
+          >
+            {auroraSettings.enabled ? 'Увімкнено' : 'Вимкнено'}
+          </button>
+          <button
+            type="button"
+            className={chip(false)}
+            onClick={() => set(() => w.weather.devAurora())}
+          >
+            Показати в ясну ніч
+          </button>
+          <button type="button" className={chip(false)} onClick={() => set(generateAuroraSeed)}>
+            Згенерувати закручення
+          </button>
+        </div>
+        <label className="flex flex-col gap-0.5">
+          <span className="text-[10px] text-zinc-500">Код форми</span>
+          <input
+            key={auroraSettings.seed}
+            type="number"
+            min={0}
+            step={1}
+            defaultValue={auroraSettings.seed}
+            onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+            onBlur={(e) => {
+              setAuroraSeed(e.currentTarget.valueAsNumber);
+              e.currentTarget.value = String(auroraSettings.seed);
+              rerender();
+            }}
+            className="w-full rounded border border-white/10 bg-black/30 px-1.5 py-1 tabular-nums text-zinc-100 outline-none focus:border-sky-500"
+          />
+        </label>
+        <Slider
+          label="Частка ясних ночей"
+          value={auroraSettings.frequency}
+          min={0}
+          max={1}
+          step={0.05}
+          onChange={(v) => set(() => setAuroraSettings({ frequency: v }))}
+          fmt={(v) => `${Math.round(v * 100)}%`}
+        />
+        <Slider
+          label="Яскравість"
+          value={auroraSettings.intensity}
+          min={0}
+          max={2}
+          step={0.01}
+          onChange={(v) => set(() => setAuroraSettings({ intensity: v }))}
+          fmt={(v) => `${Math.round(v * 100)}%`}
+        />
+        <Slider
+          label="Швидкість руху"
+          value={auroraSettings.speed}
+          min={0}
+          max={3}
+          step={0.05}
+          onChange={(v) => set(() => setAuroraSettings({ speed: v }))}
+          fmt={(v) => `×${v.toFixed(2)}`}
+        />
+        <Slider
+          label="Азимут (0° — північ)"
+          value={auroraSettings.azimuth}
+          min={0}
+          max={359}
+          step={1}
+          onChange={(v) => set(() => setAuroraSettings({ azimuth: v }))}
+          fmt={(v) => `${v}°`}
+        />
+        <label className="flex items-center justify-between text-zinc-400">
+          Колір
+          <input
+            type="color"
+            value={auroraSettings.color}
+            className="h-6 w-8 cursor-pointer rounded border border-white/10 bg-transparent"
+            onChange={(e) => set(() => setAuroraSettings({ color: e.target.value }))}
+          />
+        </label>
       </Section>
       <WeatherTuner type={w.weather.weather} rerender={rerender} />
       <CloudShadowTuner rerender={rerender} />

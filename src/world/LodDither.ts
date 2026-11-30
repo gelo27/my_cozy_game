@@ -24,6 +24,8 @@ export function ditherBaseMaterial(material: THREE.Material): THREE.Material {
 function create(base: THREE.Material): DitherMaterial {
   const m = base.clone() as DitherMaterial;
   if (base.defines) m.defines = { ...base.defines };
+  const defaults = (base as THREE.ShaderMaterial).defaultAttributeValues;
+  if (defaults) Object.assign(m, { defaultAttributeValues: defaults });
   const uniform = { value: new THREE.Vector2(0, 0) };
   m.userData = { uDither: uniform, base };
   m.onBeforeCompile = (shader, renderer) => {

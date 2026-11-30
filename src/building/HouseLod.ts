@@ -3,10 +3,12 @@ import { DEFAULT_ROOF_STYLE } from './ProceduralRoofSystem';
 import { solveBaseRoofShape } from './RoofGeometry';
 import { getRoofAtticFinish } from './RoofDressing';
 import { describeWallSeg, type WallSeg } from './continuous/WallJoints';
-import { HOUSE_TILE_INSET, HouseLodTextures } from './HouseLodTextures';
+import { HOUSE_GARLAND_TILE, HOUSE_TILE_INSET, HouseLodTextures } from './HouseLodTextures';
+import { garlandEdges, garlandStripQuad } from './RoofGarlands';
 import { HouseLodFade } from './HouseLodFade';
 import { isGreenhousePiece, isSolidWallPiece, isWindowOrDoorPiece, pieceTraits, type BuiltPiece } from './types/BuildingTypes';
 import type { WallPaintingSystem } from './WallPaintingSystem';
+import { RoofSnowAttributes, RoofSnowEdges } from './RoofSnow';
 
 const EDGE_TOLERANCE = 0.18;
 const JOIN_TOLERANCE = 0.035;
@@ -97,7 +99,7 @@ export class HouseLod {
   private owners = new Map<string, THREE.Group>();
   private readonly frustum = new THREE.Frustum();
   private readonly clipMatrix = new THREE.Matrix4();
-  private readonly shellWindows = new Map<THREE.Group, { glow: THREE.BufferAttribute; offsets: Map<string, number> }>();
+  private readonly shellWindows = new Map<THREE.Group, { glow: THREE.BufferAttribute; shelter: THREE.BufferAttribute; offsets: Map<string, number> }>();
 
   constructor(private readonly root: THREE.Group, private readonly paint: WallPaintingSystem) {}
 
@@ -112,6 +114,17 @@ export class HouseLod {
     glow.array.fill(piece.windowGlowLevel ?? 0, offset, offset + 4);
     glow.addUpdateRange(offset, 4);
     glow.needsUpdate = true;
+  }
+
+  public updateWindowShelter(piece: BuiltPiece): void {
+    const owner = this.owners.get(piece.id);
+    const windows = owner && this.shellWindows.get(owner);
+    const offset = windows?.offsets.get(piece.id);
+    if (!windows || offset === undefined) return;
+    const { shelter } = windows;
+    shelter.array.fill(piece.glassSheltered ? 1 : 0, offset, offset + 4);
+    shelter.addUpdateRange(offset, 4);
+    shelter.needsUpdate = true;
   }
 
   /** Refresh only on committed geometry edits. Returns the pieces whose existing batches must move. */
@@ -288,7 +301,11 @@ export class HouseLod {
         const textures = this.textures ??= new HouseLodTextures(this.paint);
         const windows = new Map<string, number>();
         const geometry = buildShell(house, this.paint, textures, windows);
-        this.shellWindows.set(house.detail, { glow: geometry.getAttribute('houseGlow') as THREE.BufferAttribute, offsets: windows });
+        this.shellWindows.set(house.detail, {
+          glow: geometry.getAttribute('houseGlow') as THREE.BufferAttribute,
+          shelter: geometry.getAttribute('houseGlassShelter') as THREE.BufferAttribute,
+          offsets: windows,
+        });
         house.shell = new THREE.Mesh(geometry, textures.material);
         house.shell.name = house.detail.name.replace('LOD0', 'LOD1');
         house.shell.matrixAutoUpdate = false;
@@ -351,14 +368,17 @@ const probe = new THREE.Vector3();
 
 function buildShell(house: House, paint: WallPaintingSystem, textures: HouseLodTextures, windows: Map<string, number>): THREE.BufferGeometry {
   const positions: number[] = [], normals: number[] = [], uvs: number[] = [], layers: number[] = [], indices: number[] = [];
+  const snow = new RoofSnowAttributes();
   const glowLevels = new Map<number, number>();
+  const sheltered = new Set<number>();
   const ab = new THREE.Vector3(), ac = new THREE.Vector3();
-  function face(points: THREE.Vector3[], normal: THREE.Vector3, layer: number, uv: THREE.Vector2[], triangles = [[0, 1, 2], [0, 2, 3]]): void {
+  function face(points: THREE.Vector3[], normal: THREE.Vector3, layer: number, uv: THREE.Vector2[], triangles = [[0, 1, 2], [0, 2, 3]], snowData?: number[][]): void {
     const start = positions.length / 3;
-    for (const p of points) {
+    for (const [i, p] of points.entries()) {
       positions.push(p.x, p.y, p.z);
       normals.push(Math.round(normal.x * 127), Math.round(normal.y * 127), Math.round(normal.z * 127));
       layers.push(layer);
+      snow.push(snowData?.[i]);
     }
     for (const point of uv) uvs.push(point.x, point.y);
     for (const [a, b, c] of triangles) {
@@ -401,12 +421,14 @@ function buildShell(house: House, paint: WallPaintingSystem, textures: HouseLodT
       const offset = positions.length / 3;
       windows.set(piece.id, offset);
       if (piece.windowGlowLevel) glowLevels.set(offset, piece.windowGlowLevel);
+      if (piece.glassSheltered) sheltered.add(offset);
       panel(opening, textures.opening(piece, face), -fullWidth, y1 - y0, fullRight, y0, HOUSE_TILE_INSET, 0.025 + i * 0.001);
     }
   }
 
   for (const roof of house.roofs) {
     const shape = solveBaseRoofShape(roof.roofConfig!);
+    const snowEdges = RoofSnowEdges.outline(shape.outline);
     const world = (points: THREE.Vector3[]) => points.map((p) => p.clone().applyQuaternion(roof.quaternion).add(roof.position));
     const layer = textures.roof(roof.roofStyle ?? DEFAULT_ROOF_STYLE);
     const uvScale = roof.roofConfig!.uvScale ?? 1;
@@ -425,7 +447,11 @@ function buildShell(house: House, paint: WallPaintingSystem, textures: HouseLodT
       const uv = slope.map((p) => Math.abs(localNormal.y) > 0.985
         ? new THREE.Vector2(p.x * uvScale, p.z * uvScale)
         : new THREE.Vector2(p.dot(across) * uvScale, p.y / rise * uvScale));
-      face(points, normal, layer, uv, triangles);
+      for (const triangle of triangles) {
+        snowEdges.triangle(triangle.map((i) => ({ point: slope[i], uv: uv[i] })), (vertices, data) => {
+          face(world(vertices.map(({ point }) => point)), normal, layer, vertices.map(({ uv }) => uv), [[0, 1, 2]], data);
+        });
+      }
     }
     const attic = getRoofAtticFinish(roof);
     for (const { pts, out } of shape.attic) {
@@ -435,15 +461,23 @@ function buildShell(house: House, paint: WallPaintingSystem, textures: HouseLodT
       const uv = polygon.map((p) => new THREE.Vector2(p.x / attic.width, p.y / attic.height));
       face(world(pts), normal, textures.surface(attic.material), uv, triangles);
     }
+    for (const edge of garlandEdges(roof)) {
+      const { points, uv } = garlandStripQuad(edge);
+      face(points, edge.out, HOUSE_GARLAND_TILE, uv);
+    }
   }
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geometry.setAttribute('normal', new THREE.Int8BufferAttribute(normals, 3, true));
   geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  snow.apply(geometry);
   geometry.setAttribute('houseTile', new THREE.Uint8BufferAttribute(layers, 1));
   const glow = new Uint8Array(layers.length);
   for (const [offset, level] of glowLevels) glow.fill(level, offset, offset + 4);
   geometry.setAttribute('houseGlow', new THREE.BufferAttribute(glow, 1).setUsage(THREE.DynamicDrawUsage));
+  const shelter = new Uint8Array(layers.length);
+  for (const offset of sheltered) shelter.fill(1, offset, offset + 4);
+  geometry.setAttribute('houseGlassShelter', new THREE.BufferAttribute(shelter, 1).setUsage(THREE.DynamicDrawUsage));
   geometry.setIndex(indices);
   geometry.computeBoundingSphere();
   return geometry;

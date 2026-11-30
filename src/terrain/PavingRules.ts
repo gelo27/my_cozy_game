@@ -12,6 +12,10 @@ export const PAVING_TYPES = [
 export type PavingTile = (typeof PAVING_TYPES)[number];
 const PAVING_TILES = new Set<TerrainTileType>(PAVING_TYPES);
 
+export function isSnowFreePaving(type: TerrainTileType): boolean {
+  return type === TerrainTileType.ASPHALT_ROAD || PAVING_TILES.has(type);
+}
+
 export const PAVING_FLAG = 128;
 
 /** RG8 texel: tile ID with the paving flag in R, curb edges and inside corners in G. */

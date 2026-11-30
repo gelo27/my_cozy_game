@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { emitRoof, roofColliderTriangles, solveRoofShape } from './RoofGeometry';
 import type { RoofDormer } from './RoofDormers';
+import { compileRoofSnow, type RoofSnowAttributes } from './RoofSnow';
 import {
   createBarkwoodShingleTexture, createSunriseShingleTexture, createMissionTileTexture,
   createBlueSlateTexture, createScallopedRoofTexture, createStandingSeamRoofTexture, createStrawRoofTexture,
@@ -63,6 +64,7 @@ export interface RoofBuffers {
   positions: Float32Array;
   normals: Float32Array;
   uvs: Float32Array;
+  snow: RoofSnowAttributes;
   indices: Uint32Array;
   groups: Array<{ start: number; count: number; materialIndex: number }>;
 }
@@ -177,6 +179,7 @@ export function getRoofShingleMaterial(style: RoofStyle): THREE.MeshLambertMater
   if (!mat) {
     mat = createRoofSurfaceMaterial({ map: SHINGLE_TEXTURES[style]() });
     mat.name = `RoofShingle_${style}`;
+    mat.onBeforeCompile = compileRoofSnow;
     shingleMaterials.set(style, mat);
   }
   return mat;
@@ -206,7 +209,7 @@ export const PROCEDURAL_ROOF_MATERIALS = {
 export class ProceduralRoofGenerator {
   public static generateBuffers(config: Partial<ProceduralRoofConfig>): RoofBuffers {
     const cfg: ProceduralRoofConfig = { ...DEFAULT_ROOF_CONFIG, ...config };
-    const buckets = emitRoof(solveRoofShape(cfg), cfg.uvScale ?? 1);
+    const { buckets, snow } = emitRoof(solveRoofShape(cfg), cfg.uvScale ?? 1);
 
     const counts = buckets.map((bk) => bk.p.length / 3);
     const total = counts.reduce((a, c) => a + c, 0);
@@ -227,6 +230,7 @@ export class ProceduralRoofGenerator {
       positions,
       normals,
       uvs,
+      snow,
       indices,
       groups: [
         { start: 0, count: counts[0], materialIndex: 0 },
@@ -255,6 +259,7 @@ export class ProceduralRoofGenerator {
     geometry.setAttribute('position', new THREE.BufferAttribute(buffers.positions, 3));
     geometry.setAttribute('normal', new THREE.BufferAttribute(buffers.normals, 3));
     geometry.setAttribute('uv', new THREE.BufferAttribute(buffers.uvs, 2));
+    buffers.snow.apply(geometry, buffers.positions.length / 3);
     geometry.setIndex(new THREE.BufferAttribute(buffers.indices, 1));
     for (const g of buffers.groups) geometry.addGroup(g.start, g.count, g.materialIndex);
     geometry.computeBoundingBox();
@@ -285,6 +290,7 @@ export class ProceduralRoofGenerator {
       uvAttr.needsUpdate = true;
     }
 
+    buffers.snow.apply(geometry, buffers.positions.length / 3);
     geometry.clearGroups();
     for (const g of buffers.groups) geometry.addGroup(g.start, g.count, g.materialIndex);
     geometry.computeBoundingBox();

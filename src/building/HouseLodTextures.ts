@@ -1,13 +1,18 @@
 import * as THREE from 'three';
+import { injectGarlandFacadeLight } from './GarlandFacadeLight';
+import { bindGarlandMask, GARLAND_MASK_GLSL } from './GarlandBulbMask';
 import { createRoofSurfaceMaterial, getRoofShingleMaterial, PROCEDURAL_ROOF_MATERIALS, ROOF_STYLES, type RoofStyle } from './ProceduralRoofSystem';
 import { BUILDING_MATERIALS, WINDOW_GLOW_COLOR, WINDOW_GLOW_STEP } from './config/BuildingMaterials';
 import { GLASS_NIGHT } from '../scene/GlassMatcap';
+import { GLASS_FROST } from '../scene/GlassFrost';
 import { isGreenhousePiece, isWindowOrDoorPiece, BuildingPieceType, type BuiltPiece } from './types/BuildingTypes';
 import { bakeOpeningTile, OPENING_SOLID_ALPHA } from './HouseLodOpeningTile';
 import type { WallPaintingSystem } from './WallPaintingSystem';
+import { injectRoofSnow } from './RoofSnow';
 
 const SIZE = 32;
 export const HOUSE_TILE_INSET = 0.5 / SIZE;
+export const HOUSE_GARLAND_TILE = 255;
 const OPENING_TYPES = Object.values(BuildingPieceType).filter((type) => !isGreenhousePiece(type) && isWindowOrDoorPiece(type));
 
 /** Shared downsampled albedo layers use independent mipmaps and repeat without atlas seams. */
@@ -54,36 +59,59 @@ export class HouseLodTextures {
     this.material.name = 'HouseLOD1Textures';
     this.material.onBeforeCompile = function (shader, renderer) {
       THREE.Material.prototype.onBeforeCompile.call(this, shader, renderer);
+      injectRoofSnow(shader);
+      injectGarlandFacadeLight(shader);
+      bindGarlandMask(shader.uniforms);
       shader.uniforms.houseTextures = layers;
       shader.uniforms.houseGlassNight = GLASS_NIGHT;
+      shader.uniforms.houseGlassFrost = GLASS_FROST;
       shader.uniforms.houseGlowColor = glowColor;
       shader.vertexShader = shader.vertexShader
         .replace('#include <common>', `#include <common>
 attribute float houseTile;
 attribute float houseGlow;
+attribute float houseGlassShelter;
 flat varying float vHouseTile;
 flat varying float vHouseGlow;
+flat varying float vHouseGlassShelter;
 varying vec2 vHouseUv;`)
         .replace('#include <uv_vertex>', `#include <uv_vertex>
 vHouseTile = houseTile;
 vHouseGlow = houseGlow;
+vHouseGlassShelter = houseGlassShelter;
 vHouseUv = uv;`);
       shader.fragmentShader = shader.fragmentShader
         .replace('#include <common>', `#include <common>
 uniform highp sampler2DArray houseTextures;
+${GARLAND_MASK_GLSL}
 uniform float houseGlassNight;
+uniform float houseGlassFrost;
 uniform vec3 houseGlowColor;
 flat varying float vHouseTile;
 flat varying float vHouseGlow;
+flat varying float vHouseGlassShelter;
 varying vec2 vHouseUv;`)
-        .replace('#include <map_fragment>', `vec4 houseTexel = texture(houseTextures, vec3(vHouseUv, vHouseTile));
-if (vHouseTile >= ${firstOpening} && houseTexel.a < 0.4 * ${solidAlpha}) discard;
-diffuseColor.rgb *= houseTexel.rgb;`)
+        .replace('#include <map_fragment>', `bool garlandTile = vHouseTile == ${HOUSE_GARLAND_TILE.toFixed(1)};
+float garlandCoverage = 0.0;
+vec4 houseTexel = vec4(1.0, 1.0, 1.0, 0.0);
+if (garlandTile) {
+  garlandCoverage = garlandBulbCoverage(vHouseUv, length(vViewPosition));
+  if (garlandCoverage < 0.16) discard;
+} else {
+  houseTexel = texture(houseTextures, vec3(vHouseUv, vHouseTile));
+  if (vHouseTile >= ${firstOpening} && houseTexel.a < 0.4 * ${solidAlpha}) discard;
+  diffuseColor.rgb *= houseTexel.rgb;
+}`)
         .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
 float houseGlass = clamp((houseTexel.a - ${solidAlpha}) / (1.0 - ${solidAlpha}), 0.0, 1.0);
-totalEmissiveRadiance += houseGlowColor * (houseGlassNight * vHouseGlow * houseGlass);`);
+diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.68, 0.83, 0.99), houseGlass * houseGlassFrost * 0.12 * (1.0 - vHouseGlassShelter));
+totalEmissiveRadiance += houseGlowColor * (houseGlassNight * vHouseGlow * houseGlass);`)
+        .replace('#include <opaque_fragment>', `if (garlandTile) {
+  outgoingLight = garlandBulbEmission(garlandCoverage);
+}
+#include <opaque_fragment>`);
     };
-    this.material.customProgramCacheKey = () => `house-lod-textures-glow-${firstOpening}`;
+    this.material.customProgramCacheKey = () => `house-lod-textures-glow-frost-shelter-${firstOpening}`;
   }
 
   public get foundation(): number {

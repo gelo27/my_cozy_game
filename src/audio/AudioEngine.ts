@@ -7,7 +7,7 @@ import { userSettings, onUserSettingsChange } from '../config/userSettings';
 
 /** Mixer channels, each with its own volume in the pause menu. */
 /** `sfxDry`: effects heard inside the water (after the underwater muffle), e.g. bubbles. */
-export type AudioChannel = 'sfx' | 'ambient' | 'music' | 'sfxDry';
+export type AudioChannel = 'sfx' | 'ambient' | 'music' | 'sfxDry' | 'voice';
 
 export interface SoundPos {
   x: number;
@@ -75,7 +75,7 @@ class AudioEngine {
       this.muffle.Q.value = 0.5;
       this.volume = this.ctx.createGain();
       this.master.connect(this.muffle).connect(this.volume).connect(this.ctx.destination);
-      for (const ch of ['sfx', 'ambient', 'music', 'sfxDry'] as AudioChannel[]) {
+      for (const ch of ['sfx', 'ambient', 'music', 'sfxDry', 'voice'] as const) {
         const g = this.ctx.createGain();
         // Music is not part of the world: it skips the underwater muffle (the director turns it down instead)
         g.connect(ch === 'sfxDry' || ch === 'music' ? this.volume : this.master);
@@ -106,6 +106,7 @@ class AudioEngine {
     set(this.channels.ambient, sfx);
     set(this.channels.sfxDry, sfx);
     set(this.channels.music, u.musicOn ? u.music * u.music : 0);
+    set(this.channels.voice, u.voiceOn ? u.voice * u.voice : 0);
   }
 
   /** Pause mutes every channel (quick fade, no click); resuming fades them back in. */
@@ -138,6 +139,11 @@ class AudioEngine {
   /** The running audio context, or null before the first user gesture. */
   public get context(): AudioContext | null {
     return this.ctx && this.ctx.state === 'running' ? this.ctx : null;
+  }
+
+  public get canPlayVoice(): boolean {
+    return !!this.context && !this.paused && !document.hidden && userSettings.voiceOn &&
+      userSettings.voice > 0 && userSettings.master > 0;
   }
 
   /**

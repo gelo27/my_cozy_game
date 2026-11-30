@@ -19,6 +19,11 @@ export enum TerrainTileType {
   GRANITE_SETTS = 18,
   SANDSTONE_FLAGSTONE = 19,
   LIMESTONE_PAVERS = 20,
+  LAKE_ICE = 21,
+}
+
+export function isIceTile(type: TerrainTileType | null): boolean {
+  return type === TerrainTileType.ICE || type === TerrainTileType.LAKE_ICE;
 }
 
 /** Tiles that grow 3D grass blades (each in its own tint: GrassField). */
@@ -204,6 +209,18 @@ export const TILE_DEFINITIONS: Record<TerrainTileType, TileDefinition> = {
     borderColor: '#6f9ab4',
     icon: '🧊',
     description: 'Гладкий слизький лід: по ньому ковзають',
+  },
+  [TerrainTileType.LAKE_ICE]: {
+    id: TerrainTileType.LAKE_ICE,
+    name: 'Lake Ice',
+    ukrainianName: 'Озерний лід',
+    category: 'nature',
+    primaryColor: '#326f88',
+    secondaryColor: '#183e54',
+    accentColor: '#7ab9cc',
+    borderColor: '#123042',
+    icon: '🧊',
+    description: 'Темний слизький лід із глибокими розломами та відбиттям неба',
   },
   [TerrainTileType.MUD]: {
     id: TerrainTileType.MUD,

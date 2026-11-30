@@ -62,8 +62,14 @@ export interface CharacterContext {
   jumpForce: number;
   jumpCutMultiplier: number;
   airControl: number;
-  /** Traction of the ground underfoot: 1 normally, low on ice (the player slides on). */
-  groundGrip: number;
+  isOnIce: boolean;
+  isSkating: boolean;
+  skateDrive: number;
+  skateBrake: number;
+  skatePhase: number;
+  skatePush: number;
+  skateShoreStep: number;
+  skateJumpDirection: number;
   /** Ground movement multiplier, including drag from mud, puddles and wading. */
   groundSpeed: number;
   gravity: number;

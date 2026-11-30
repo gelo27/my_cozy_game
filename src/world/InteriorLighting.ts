@@ -9,14 +9,17 @@ import {
   isDoorwayPiece,
   isFloorPiece,
   isFoundationPiece,
+  isGlassWallPiece,
   isGreenhousePiece,
   isSolidWallPiece,
   isWindowPiece,
+  isWindowOrDoorPiece,
   PIECE_TRAITS,
 } from '../building/types/BuildingTypes';
 import { describeWallSeg, WallSeg } from '../building/continuous/WallJoints';
 import { findWallOpenings } from '../building/continuous/WallGeometry';
 import { isMobileDevice } from './WorldSettings';
+import { IndoorProbe } from './IndoorProbe';
 
 /**
  * Daylight inside built houses.
@@ -424,6 +427,8 @@ export class InteriorLighting {
   private checkTimer = 0;
   private dirtyTexture = false;
   private ray: RAPIER.Ray | null = null;
+  private glassShelterDirty = true;
+  private readonly greenhouseShelterProbe = new IndoorProbe();
 
   constructor(
     private readonly physics: PhysicsWorld,
@@ -484,11 +489,12 @@ export class InteriorLighting {
   }
 
   /** Call once per frame with the player (or camera, in the editor) position. */
-  public update(dt: number, focus: THREE.Vector3, trackOccupancy: boolean): void {
+  public update(dt: number, focus: THREE.Vector3): void {
     const u = interiorUniforms.uIntB.value;
     u.x = interiorSettings.ambient;
     u.y = interiorSettings.sun;
-    if ((!interiorSettings.enabled && !trackOccupancy) || !this.physics.world) {
+    // Glazing still needs the room layout when interior shading is disabled.
+    if (!this.physics.world) {
       u.z = 0;
       return;
     }
@@ -509,11 +515,16 @@ export class InteriorLighting {
       this.checkTimer = 0.25;
       this.seenRevision = this.buildings.revision;
       this.discover(focus);
+      this.glassShelterDirty = true;
     }
 
     // 3. Bake within the frame budget
     const t0 = performance.now();
     this.runJobs(t0 + BUDGET_MS);
+    if (this.glassShelterDirty) {
+      this.glassShelterDirty = false;
+      this.updateGlassShelter(focus);
+    }
     this.stats.frameMs = performance.now() - t0;
 
     this.dropStale();
@@ -524,6 +535,38 @@ export class InteriorLighting {
       this.updateBox();
     }
     this.stats.queued = this.queue.length + (this.job ? 1 : 0);
+  }
+
+  /** Sample either side of the fixed opening, independent of the door leaf or camera. */
+  private updateGlassShelter(focus: THREE.Vector3): void {
+    const reach = N * CELL * 0.75;
+    const pending = [...this.current].flatMap((key) => {
+      const house = this.clusters.get(key);
+      return house && !house.layers ? [house.rect] : [];
+    });
+    const normal = new THREE.Vector3();
+    const probe = new THREE.Vector3();
+    for (const piece of this.buildings.getAllPieces()) {
+      const greenhouse = isGlassWallPiece(piece.type);
+      if (!isWindowOrDoorPiece(piece.type) && !greenhouse) continue;
+      const p = piece.position;
+      if (Math.abs(p.x - focus.x) > reach || Math.abs(p.z - focus.z) > reach) continue;
+      const x = Math.floor(p.x / CELL);
+      const z = Math.floor(p.z / CELL);
+      // Keep the previous answer until a replacement room map for this opening is ready.
+      if (pending.some((r) => x >= r.x0 && x <= r.x1 && z >= r.z0 && z <= r.z1)) continue;
+      normal.set(0, 0, 1).applyQuaternion(piece.quaternion).setY(0).normalize();
+      const offset = 0.3 + CELL;
+      const a = probe.copy(p).addScaledVector(normal, offset);
+      const behind = normal.multiplyScalar(-offset).add(p);
+      let sheltered = !!this.roomAt(a) && !!this.roomAt(behind);
+      // Greenhouses are deliberately omitted from daylight baking. Check their physical enclosure.
+      if (!sheltered && greenhouse) {
+        const world = this.physics.world;
+        sheltered = this.greenhouseShelterProbe.isEnclosed(world, a) && this.greenhouseShelterProbe.isEnclosed(world, behind);
+      }
+      this.buildings.setOpeningSheltered(piece, sheltered);
+    }
   }
 
   // ------------------------------------------------------------------ houses around
@@ -857,6 +900,7 @@ export class InteriorLighting {
         this.stats.lastBakeMs = job.t;
         this.stats.baked++;
         this.write(job.cl);
+        this.glassShelterDirty = true;
       } else {
         this.clusters.delete(job.cl.key);
         // A collider can be replaced while this bake is yielding. The failed job removes its

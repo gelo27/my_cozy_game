@@ -6,6 +6,16 @@ import { ARCH_DOOR_JAMB, ARCH_DOOR_LEAF_DEPTH, archedDoorContour, doorwayClearan
 import type { PieceMeshTemplate } from './PieceMeshTemplate';
 import { applyExtrudedWallFaces } from '../DefaultWallMaterials';
 
+function glassPane(width: number, height: number, depth: number, x: number, y: number): THREE.BufferGeometry {
+  const face = new THREE.PlaneGeometry(width, height);
+  const rear = face.clone().rotateY(Math.PI).translate(x, y, -depth / 2);
+  face.translate(x, y, depth / 2);
+  const geometry = mergeGeometries([face, rear])!;
+  face.dispose();
+  rear.dispose();
+  return geometry;
+}
+
 /**
  * Builds stylized separate window geometry with larger outer frame,
  * smaller inner frame, cross-braces, translucent glass, and warm honey checker texture.
@@ -65,14 +75,19 @@ export function buildWindowPieceGeometry(width: number, height: number): PieceMe
     p.dispose();
   }
 
-  // 4. Glass pane in center
+  // Each opening above a sill or crossbar has its own pane coordinates.
   const glassW = Math.max(0.1, innerOpeningW - innerBorder * 2);
   const glassH = Math.max(0.1, innerOpeningH - innerBorder * 2);
-  const glassGeo = new THREE.BoxGeometry(glassW, glassH, 0.02);
+  const panes = [-1, 1].flatMap((x) => [-1, 1].map((y) => glassPane(
+    (glassW - crossWidth) / 2, (glassH - crossWidth) / 2, 0.02,
+    x * (glassW + crossWidth) / 4, y * (glassH + crossWidth) / 4,
+  )));
+  const glassGeo = mergeGeometries(panes)!;
+  panes.forEach((pane) => pane.dispose());
 
   // Combined geometry with material groups:
   // group 0 = windowChecker material (outer/inner frames + cross)
-  // group 1 = windowGlass material (center translucent pane)
+  // group 1 = windowGlass material (four glazed openings)
   const finalGeo = mergeGeometries([mergedFrame, glassGeo], true)!;
   mergedFrame.dispose();
   glassGeo.dispose();
@@ -138,6 +153,19 @@ export function buildSingleHungWindowPieceGeometry(width: number, height: number
 
 type SpecialWindowStyle = 'arch' | 'palladian' | 'round' | 'singleHung';
 
+/** Extruded panes need normalized face coordinates for the frost rim. */
+function normalizeGlassUv(geometry: THREE.BufferGeometry): void {
+  geometry.computeBoundingBox();
+  const { min, max } = geometry.boundingBox!;
+  const width = max.x - min.x;
+  const height = max.y - min.y;
+  const position = geometry.getAttribute('position');
+  const uv = geometry.getAttribute('uv');
+  for (let i = 0; i < uv.count; i++) {
+    uv.setXY(i, (position.getX(i) - min.x) / width, (position.getY(i) - min.y) / height);
+  }
+}
+
 /** Clean framed specialty windows: curved frame and glazing are built from matching profiles. */
 export function buildArchedWindowPieceGeometry(width: number, height: number, style: SpecialWindowStyle = 'arch'): PieceMeshTemplate {
   const profile = style === 'singleHung' ? 'rect' : style === 'palladian' ? 'arch' : style;
@@ -183,7 +211,19 @@ export function buildArchedWindowPieceGeometry(width: number, height: number, st
 
   const frame = mergeGeometries(parts)!;
   parts.forEach(part => part.dispose());
-  const glass = extrude(new THREE.Shape(inner), 0.014);
+  let glass: THREE.BufferGeometry;
+  if (style === 'singleHung') {
+    const openingHeight = height - 2 * border;
+    const paneHeight = (openingHeight - 0.05) / 2;
+    const panes = [-1, 1].map((side) => glassPane(width - 2 * border, paneHeight, 0.014, 0, side * (openingHeight + 0.05) / 4));
+    const indexed = mergeGeometries(panes)!;
+    glass = indexed.toNonIndexed();
+    indexed.dispose();
+    panes.forEach((pane) => pane.dispose());
+  } else {
+    glass = extrude(new THREE.Shape(inner), 0.014);
+    normalizeGlassUv(glass);
+  }
   const geometry = mergeGeometries([frame, glass], true)!;
   frame.dispose();
   glass.dispose();
@@ -289,6 +329,7 @@ export function getArchedDoorLeaf(): PieceMeshTemplate {
   const woodParts = [wood, bar(0.52, 0.022, 0.43), bar(0.022, 0.488, 0.435)];
   const panelWithBars = mergeGeometries(woodParts)!;
   const glass = extrudeOpening(new THREE.Shape(glazing), 0.012);
+  normalizeGlassUv(glass);
   const knob = new THREE.SphereGeometry(0.032, 10, 6);
   const handles = [0.052, -0.052].map(z => {
     const part = knob.toNonIndexed();

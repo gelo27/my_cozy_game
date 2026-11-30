@@ -574,6 +574,7 @@ export const en = {
   'pause.qualityPerformance': 'Performance',
   'pause.master': 'Volume',
   'pause.sfx': 'Sounds',
+  'pause.voice': 'NPC voices',
   'pause.music': 'Music',
   'pause.controls': 'Controls',
   'pause.sensitivity': 'Mouse speed',

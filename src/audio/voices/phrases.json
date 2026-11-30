@@ -1,0 +1,14 @@
+{
+  "morning": { "en": "Good morning!", "uk": "Доброго ранку!" },
+  "hello": { "en": "Hello there!", "uk": "Привіт!" },
+  "hi": { "en": "Hi there!", "uk": "Вітаю!" },
+  "evening": { "en": "Good evening!", "uk": "Добрий вечір!" },
+  "done": { "en": "All done!", "uk": "Готово!" },
+  "ready": { "en": "There we go!", "uk": "Ось і все!" },
+  "finished": { "en": "That's done!", "uk": "Вже готово!" },
+  "accept": { "en": "You got it!", "uk": "Добре!" },
+  "okay": { "en": "All right!", "uk": "Гаразд!" },
+  "follow": { "en": "Right behind you!", "uk": "Я за тобою!" },
+  "wait": { "en": "I'll wait here.", "uk": "Я тут зачекаю." },
+  "thanks": { "en": "Thank you!", "uk": "Дякую!" }
+}

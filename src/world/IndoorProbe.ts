@@ -45,11 +45,12 @@ export class IndoorProbe {
 
     this.world = world;
     this.remaining = SAMPLE_INTERVAL;
-    this.indoors = this.cast(world, position);
+    this.indoors = this.isEnclosed(world, position);
     return this.indoors;
   }
 
-  private cast(world: RAPIER.World, position: Vector3): boolean {
+  /** Check an arbitrary point without the player sampling cache. */
+  public isEnclosed(world: RAPIER.World, position: Vector3): boolean {
     const ray = this.ray;
     ray.origin.x = position.x;
     ray.origin.y = position.y;
