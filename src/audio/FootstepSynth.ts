@@ -44,12 +44,14 @@ export const VOICES = 12;
 export const OTHER_VOICES = 6;
 export const OTHER_RANGE = 28;
 
-export type Kind = FootSurface | 'wet' | 'stroke' | 'lap' | 'splash' | 'under' | 'exhale';
+export type Kind = FootSurface | 'wet' | 'stroke' | 'lap' | 'splash' | 'under' | 'exhale'
+  | 'skateGlide' | 'skatePush' | 'skateBrake';
 /** Pre-render order: what the player hears first comes first. */
 export const WARM_ORDER: Kind[] = [
   'grass', 'dirt', 'wood', 'sand', 'stone', 'water', 'wet',
   'cobble', 'concretePavers', 'clinker', 'graniteSetts', 'sandstone', 'limestone',
   'asphalt', 'tile', 'carpet', 'snow', 'leaves', 'gravel', 'ice', 'mud',
+  'skateGlide', 'skatePush', 'skateBrake',
   'stroke', 'lap', 'splash', 'under', 'exhale',
 ];
 
@@ -575,6 +577,42 @@ export function renderUnderBed(sr: number): Float32Array {
   return o.subarray(0, len - fade);
 }
 
+/** A continuous blade hiss with a little fine ice chatter and a crossfaded loop seam. */
+function renderSkateGlide(sr: number): Float32Array {
+  const length = Math.floor(sr * 1.6);
+  const fade = Math.floor(sr * 0.07);
+  const raw = new Float32Array(length + fade);
+  let roughness = 0;
+  for (let i = 0; i < raw.length; i++) {
+    roughness = roughness * 0.997 + R() * 0.003;
+    raw[i] = (R() * 2 - 1) * (0.42 + roughness * 0.55);
+  }
+  biquad(raw, sr, 'hp', 790);
+  biquad(raw, sr, 'lp', 5500, 0.85);
+  const loop = raw.subarray(fade);
+  for (let i = 0; i < fade; i++) {
+    const angle = i / fade * Math.PI / 2;
+    const end = length - fade + i;
+    loop[end] = loop[end] * Math.cos(angle) + raw[i] * Math.sin(angle);
+  }
+  return loop;
+}
+
+function renderSkateContact(sr: number, braking: boolean): Float32Array {
+  const out = new Float32Array(Math.floor(sr * (braking ? 0.36 : 0.2)));
+  const pitch = rr(0.9, 1.12);
+  if (braking) {
+    const g = grf(0.017, 0.09, 0.09, 0.55, 0.008, 0.065);
+    phisem(out, sr, g, 2900, 0.94, [res(1300 * pitch, 0.5), res(3200 * pitch, 0.58, 0.65)], 0.85);
+    swish(out, sr, 0.006, 0.018, 0.095, 1950 * pitch, 0.72, 0.8);
+  } else {
+    const g = grf(0.004, 0.019, 0.052, 0.36, 0.01, 0.023);
+    impact(out, sr, g, 0.85, [[2550 * pitch, 0.014, 0.23], [3850 * pitch, 0.01, 0.15]], 0.035);
+    swish(out, sr, 0.017, 0.013, 0.047, 3650 * pitch, 0.63, 0.64);
+  }
+  return finish(out, sr, 520, 6700, 0.78);
+}
+
 export function render(kind: Kind, sr: number): Float32Array {
   switch (kind) {
     case 'wet': return renderWet(sr);
@@ -583,6 +621,9 @@ export function render(kind: Kind, sr: number): Float32Array {
     case 'splash': return renderSplash(sr);
     case 'under': return renderUnderStroke(sr);
     case 'exhale': return renderExhale(sr);
+    case 'skateGlide': return renderSkateGlide(sr);
+    case 'skatePush': return renderSkateContact(sr, false);
+    case 'skateBrake': return renderSkateContact(sr, true);
     default: return renderStep(sr, kind);
   }
 }

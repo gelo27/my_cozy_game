@@ -4,6 +4,8 @@ import { CHARACTER_CONFIG } from '../../config/constants';
 
 /** m/s pushed into the ground on ice, where gravity is off (keeps the capsule in contact). */
 const ICE_STICK = 0.8;
+const SKATE_PIVOT_SPEED = 0.65;
+const SKATE_START_PHASE = 0.9;
 
 export class MovementAbility implements IAbility {
   public name = 'Movement';
@@ -19,9 +21,21 @@ export class MovementAbility implements IAbility {
   private readonly hTarget = new THREE.Vector2();
   private readonly hDelta = new THREE.Vector2();
   private readonly imp = { x: 0, y: 0, z: 0 };
+  private skatePhase = SKATE_START_PHASE;
+  private wasSkating = false;
+  private shoreStepTime = 0;
+
+  public resetSkating(): void {
+    this.skatePhase = SKATE_START_PHASE;
+    this.wasSkating = false;
+    this.shoreStepTime = 0;
+  }
 
   public update(dt: number, context: CharacterContext): void {
-    if (!this.enabled || context.isClimbing || context.isSwimming) return;
+    if (!this.enabled || context.isClimbing || context.isSwimming) {
+      this.resetSkating();
+      return;
+    }
 
     const { input, ground, cameraForward, cameraRight, currentVelocity, body } = context;
 
@@ -52,11 +66,21 @@ export class MovementAbility implements IAbility {
 
     // 3. Grounded vs Airborne movement
     const isJumping = context.isJumping;
+    const walkingSurface = ground.isGrounded && ground.isWalkableSlope && !isJumping;
+    const skating = walkingSurface && context.isOnIce && !context.isDashing;
+    if (this.wasSkating && walkingSurface && !context.isOnIce && Math.hypot(currentVelocity.x, currentVelocity.z) > 3.4) {
+      this.shoreStepTime = CHARACTER_CONFIG.SKATE_SHORE_STEP_TIME;
+    } else if (!walkingSurface || context.isOnIce || context.isDashing) {
+      this.shoreStepTime = 0;
+    }
+    this.wasSkating = skating;
+    context.skateShoreStep = this.shoreStepTime / CHARACTER_CONFIG.SKATE_SHORE_STEP_TIME;
+    this.shoreStepTime = Math.max(0, this.shoreStepTime - dt);
 
-    const slippery = context.groundGrip < 0.999;
-    if (ground.isGrounded && ground.isWalkableSlope && !isJumping && slippery) {
-      this.updateOnIce(dt, context, hasInput, targetSpeed);
-    } else if (ground.isGrounded && ground.isWalkableSlope && !isJumping) {
+    if (walkingSurface && context.isOnIce) {
+      // Dash already wrote its impulse into the body. Resume skating after the dash finishes.
+      if (skating) this.updateOnIce(dt, context, hasInput, targetSpeed);
+    } else if (walkingSurface) {
       // --- GROUNDED ON WALKABLE SURFACE (AND NOT CURRENTLY JUMPING UPWARD) ---
       if (hasInput) {
         body.setGravityScale(1.0, true);
@@ -98,7 +122,7 @@ export class MovementAbility implements IAbility {
 
         const deltaVel = this.vDelta.subVectors(context.targetVelocity, currentVel);
         // Limit max velocity change per frame
-        const maxDelta = accelRate * dt;
+        const maxDelta = THREE.MathUtils.lerp(accelRate, 12, context.skateShoreStep) * dt;
         const dLen = deltaVel.length();
         if (dLen > maxDelta) {
           if (dLen > 0.0001) {
@@ -123,7 +147,8 @@ export class MovementAbility implements IAbility {
         body.setGravityScale(0.0, true);
 
         if (currentSpeed > CHARACTER_CONFIG.SLOPE_MIN_VELOCITY_THRESHOLD) {
-          const decel = Math.min(currentSpeed, CHARACTER_CONFIG.GROUND_DECELERATION * 1.5 * dt);
+          const rate = THREE.MathUtils.lerp(CHARACTER_CONFIG.GROUND_DECELERATION * 1.5, 18, context.skateShoreStep);
+          const decel = Math.min(currentSpeed, rate * dt);
           const deltaV = this.vDelta.copy(currentVel).multiplyScalar(-decel / currentSpeed);
 
           const mass = body.mass();
@@ -163,7 +188,8 @@ export class MovementAbility implements IAbility {
       if (hasInput) {
         // Air control: steer horizontal velocity towards target direction
         const currentHVel = this.hCur.set(currentVelocity.x, currentVelocity.z);
-        const targetHVel = this.hTarget.set(this.tempDir.x * targetSpeed, this.tempDir.z * targetSpeed);
+        const trickSpeed = context.skateJumpDirection ? currentHVel.length() : targetSpeed;
+        const targetHVel = this.hTarget.set(this.tempDir.x * trickSpeed, this.tempDir.z * trickSpeed);
 
         const deltaH = this.hDelta.subVectors(targetHVel, currentHVel);
         const maxAirDelta = CHARACTER_CONFIG.AIR_ACCELERATION * context.airControl * dt;
@@ -186,7 +212,7 @@ export class MovementAbility implements IAbility {
         const currentHVel = this.hCur.set(currentVelocity.x, currentVelocity.z);
         const chLen = currentHVel.length();
         if (chLen > 0.1) {
-          const airDecel = Math.min(chLen, CHARACTER_CONFIG.AIR_DECELERATION * dt);
+          const airDecel = Math.min(chLen, (context.skateJumpDirection ? 0.45 : CHARACTER_CONFIG.AIR_DECELERATION) * dt);
           currentHVel.multiplyScalar(-airDecel / chLen);
           const mass = body.mass();
           if (Number.isFinite(currentHVel.x) && Number.isFinite(currentHVel.y)) {
@@ -198,52 +224,64 @@ export class MovementAbility implements IAbility {
     }
   }
 
-  /**
-   * On ice: the velocity lives in the surface plane and keeps going. The feet only nudge it
-   * (grip x the usual acceleration) toward where the player wants to go, a little kinetic
-   * friction slows a glide, and the slope pulls the player downhill whether a key is held or not
-   * (gravity stays on and the capsule has no friction here, so the physics does the sliding).
-   * The velocity is written straight (no impulses fighting the contact solver).
-   */
+  /** Carve along the surface, losing more speed as the turn approaches a reversal. */
   private updateOnIce(dt: number, context: CharacterContext, hasInput: boolean, targetSpeed: number): void {
     const { ground, body, currentVelocity } = context;
-    // Gravity is integrated here, not by the physics: a capsule resting on the heightfield gets
-    // its pull cancelled by the contact (it would never start sliding from a standstill)
+    context.isSkating = true;
+    // Integrate only the component of gravity along the surface.
     body.setGravityScale(0.0, true);
     const n = ground.normal;
-    // Velocity along the surface (drop the part into / out of the ground)
-    const v = this.vCur.copy(currentVelocity);
-    v.addScaledVector(n, -v.dot(n));
+    const velocity = this.vCur.copy(currentVelocity).projectOnPlane(n);
+    const slopePull = Math.abs(context.gravity) * CHARACTER_CONFIG.SKATE_SLOPE_PULL;
+    velocity.addScaledVector(this.tempTangent.set(0, -1, 0).addScaledVector(n, n.y), slopePull * dt);
+    const speed = velocity.length();
+    const direction = this.vH.copy(this.tempDir).projectOnPlane(n).normalize();
+    const angle = hasInput && speed > SKATE_PIVOT_SPEED
+      ? Math.atan2(this.vDelta.crossVectors(velocity, direction).dot(n), velocity.dot(direction))
+      : 0;
+    const brakeHeld = context.input.crouch || context.isCrouching;
+    const turnAngle = Math.abs(angle);
+    const brake = brakeHeld ? 1 : THREE.MathUtils.smoothstep(turnAngle, 1.05, 2.8)
+      * THREE.MathUtils.smoothstep(speed, SKATE_PIVOT_SPEED, 2.3);
+    const reversal = THREE.MathUtils.smoothstep(turnAngle, 2.1, 2.8);
+    const traction = (1 - brake) * (1 - reversal);
+    const strength = Math.min(1, Math.hypot(context.input.forward, context.input.right));
+    const drive = hasInput ? strength * traction : 0;
+    const cruise = targetSpeed * CHARACTER_CONFIG.SKATE_SPEED_MULTIPLIER * strength;
+    const deceleration = CHARACTER_CONFIG.SKATE_GLIDE_DECELERATION;
+    let nextSpeed = speed + THREE.MathUtils.clamp((drive > 0 ? cruise : 0) - speed,
+      -deceleration * dt, CHARACTER_CONFIG.SKATE_ACCELERATION * traction * dt);
+    nextSpeed = Math.max(0, nextSpeed - CHARACTER_CONFIG.SKATE_BRAKE_DECELERATION * brake * dt);
 
-    // Downhill pull: gravity's share along the slope, g * sin(slope)
-    const g = Math.abs(context.gravity) * CHARACTER_CONFIG.ICE_SLOPE_PULL;
-    const down = this.tempTangent.set(0, -1, 0).addScaledVector(n, n.y); // -Y on the plane, |sin(slope)| long
-    if (down.lengthSq() > 1e-6) v.addScaledVector(down, g * dt);
-
-    if (hasInput) {
-      // Push toward the wanted velocity (in the surface plane), but weakly
-      const dir = this.vH.copy(this.tempDir).addScaledVector(n, -this.tempDir.dot(n));
-      if (dir.lengthSq() > 1e-6) dir.normalize();
-      context.targetVelocity.copy(dir).multiplyScalar(targetSpeed);
-      const accel = (v.lengthSq() < 0.25 ? CHARACTER_CONFIG.INITIAL_ACCELERATION : CHARACTER_CONFIG.GROUND_ACCELERATION) * context.groundGrip;
-      const dv = this.vDelta.subVectors(context.targetVelocity, v);
-      const max = accel * dt;
-      const len = dv.length();
-      if (len > max) dv.multiplyScalar(max / len);
-      v.add(dv);
+    if (drive > 0.12) {
+      const cadence = THREE.MathUtils.clamp(1.8 + speed * 0.11, 1.8, 2.85);
+      const phase = this.skatePhase + cadence * dt;
+      if (Math.floor(phase) > Math.floor(this.skatePhase)) {
+        context.skatePush = drive;
+        if (nextSpeed < cruise + CHARACTER_CONFIG.SKATE_PUSH_SPEED) {
+          nextSpeed = Math.min(cruise + CHARACTER_CONFIG.SKATE_PUSH_SPEED, nextSpeed + drive * CHARACTER_CONFIG.SKATE_PUSH_SPEED);
+        }
+      }
+      this.skatePhase = phase % 2;
     } else {
-      context.targetVelocity.set(0, 0, 0);
-      // Kinetic friction: a glide slows down (on a slope the pull outweighs it)
-      const s = v.length();
-      if (s > 1e-4) v.multiplyScalar(Math.max(0, s - CHARACTER_CONFIG.ICE_GLIDE_DECELERATION * dt) / s);
+      this.skatePhase = SKATE_START_PHASE;
+    }
+    context.skatePhase = this.skatePhase;
+    context.skateDrive = drive;
+    context.skateBrake = brake;
+    context.targetVelocity.copy(direction).multiplyScalar(cruise * traction);
+
+    if (hasInput && drive > 0 && speed <= SKATE_PIVOT_SPEED) {
+      velocity.copy(direction).multiplyScalar(nextSpeed);
+    } else if (speed > 0) {
+      const turn = CHARACTER_CONFIG.SKATE_TURN_RATE * dt * THREE.MathUtils.clamp(6 / speed, 0.65, 1.6)
+        * (1 - Math.max(brake, reversal) * 0.94);
+      velocity.applyAxisAngle(n, THREE.MathUtils.clamp(angle, -turn, turn)).multiplyScalar(nextSpeed / speed);
     }
 
-    if (Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z)) {
-      const mass = body.mass();
-      context.appliedImpulse.addScaledVector(this.vDelta.subVectors(v, currentVelocity), mass);
-      // A little velocity into the ground keeps the capsule pressed on it (the contact absorbs it)
-      v.addScaledVector(n, -ICE_STICK);
-      body.setLinvel(v, true);
+    if (Number.isFinite(velocity.x) && Number.isFinite(velocity.y) && Number.isFinite(velocity.z)) {
+      context.appliedImpulse.addScaledVector(this.vDelta.subVectors(velocity, currentVelocity), body.mass());
+      body.setLinvel(velocity.addScaledVector(n, -ICE_STICK), true);
     }
   }
 }

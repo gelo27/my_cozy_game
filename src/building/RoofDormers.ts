@@ -47,6 +47,8 @@ export interface DormerGeometry {
   creases: Array<[THREE.Vector3, THREE.Vector3]>;
   /** Crease ends at an eave corner (the cap runs on past them) */
   eaves: Set<THREE.Vector3>;
+  /** Only external rake and eave boards, without internal peaks or valleys. */
+  fascia: DormerPart[];
   parts: DormerPart[];
 }
 
@@ -290,9 +292,14 @@ function buildDormer(d: RoofDormer, sl: Slope, surf: Surface): Built | null {
   const top: THREE.Vector3[][] = [];
   const creases: Array<[THREE.Vector3, THREE.Vector3]> = [];
   const eaves = new Set<THREE.Vector3>();
+  const fascia: DormerPart[] = [];
   const parts: DormerPart[] = [];
   const sub = (p: THREE.Vector3) => p.clone().add(V(0, -SLAB, 0));
-  const board = (p: THREE.Vector3, q: THREE.Vector3, out: THREE.Vector3) => parts.push({ pts: [p, q, sub(q), sub(p)], mat: 1, out });
+  const board = (p: THREE.Vector3, q: THREE.Vector3, out: THREE.Vector3) => {
+    const part: DormerPart = { pts: [p, q, sub(q), sub(p)], mat: 1, out };
+    fascia.push(part);
+    parts.push(part);
+  };
   const roofFace = (poly: THREE.Vector3[]) => {
     for (const tri of triangulatePlanar(poly)) {
       top.push(tri);
@@ -428,7 +435,7 @@ function buildDormer(d: RoofDormer, sl: Slope, surf: Surface): Built | null {
   const depth = Math.max(...backs.map((p) => (F.x - p.x) * o.x + (F.z - p.z) * o.z));
   const plan2 = (lat: number, dep: number) => new THREE.Vector2(F.x + a.x * lat - o.x * dep, F.z + a.z * lat - o.z * dep);
   return {
-    geo: { top, creases, eaves, parts },
+    geo: { top, creases, eaves, fascia, parts },
     plan: [plan2(-ho, -OVER), plan2(ho, -OVER), plan2(ho, depth), plan2(-ho, depth)],
   };
 }
@@ -458,7 +465,7 @@ function triangulatePlanar(poly: THREE.Vector3[]): THREE.Vector3[][] {
  * on the roof and must not overlap an earlier one. Returns their geometry and where each one went.
  */
 export function layOutDormers(top: THREE.Vector3[][], dormers: RoofDormer[]): { geo: DormerGeometry; layout: DormerLayout[] } {
-  const geo: DormerGeometry = { top: [], creases: [], eaves: new Set(), parts: [] };
+  const geo: DormerGeometry = { top: [], creases: [], eaves: new Set(), fascia: [], parts: [] };
   const layout: DormerLayout[] = [];
   const placed: THREE.Vector2[][] = [];
   const surf = dormers.length ? new Surface(top) : null;
@@ -479,6 +486,7 @@ export function layOutDormers(top: THREE.Vector3[][], dormers: RoofDormer[]): { 
     geo.top.push(...b.geo.top);
     geo.creases.push(...b.geo.creases);
     b.geo.eaves.forEach((p) => geo.eaves.add(p));
+    geo.fascia.push(...b.geo.fascia);
     geo.parts.push(...b.geo.parts);
     layout.push({ id: d.id, ok: true, plan: b.plan });
   }

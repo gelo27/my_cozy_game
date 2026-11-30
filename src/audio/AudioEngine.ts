@@ -7,7 +7,7 @@ import { userSettings, onUserSettingsChange } from '../config/userSettings';
 
 /** Mixer channels, each with its own volume in the pause menu. */
 /** `sfxDry`: effects heard inside the water (after the underwater muffle), e.g. bubbles. */
-export type AudioChannel = 'sfx' | 'ambient' | 'music' | 'sfxDry';
+export type AudioChannel = 'sfx' | 'ambient' | 'music' | 'sfxDry' | 'voice';
 
 export interface SoundPos {
   x: number;
@@ -75,7 +75,7 @@ class AudioEngine {
       this.muffle.Q.value = 0.5;
       this.volume = this.ctx.createGain();
       this.master.connect(this.muffle).connect(this.volume).connect(this.ctx.destination);
-      for (const ch of ['sfx', 'ambient', 'music', 'sfxDry'] as AudioChannel[]) {
+      for (const ch of ['sfx', 'ambient', 'music', 'sfxDry', 'voice'] as const) {
         const g = this.ctx.createGain();
         // Music is not part of the world: it skips the underwater muffle (the director turns it down instead)
         g.connect(ch === 'sfxDry' || ch === 'music' ? this.volume : this.master);
@@ -106,6 +106,7 @@ class AudioEngine {
     set(this.channels.ambient, sfx);
     set(this.channels.sfxDry, sfx);
     set(this.channels.music, u.musicOn ? u.music * u.music : 0);
+    set(this.channels.voice, u.voiceOn ? u.voice * u.voice : 0);
   }
 
   /** Pause mutes every channel (quick fade, no click); resuming fades them back in. */
@@ -138,6 +139,11 @@ class AudioEngine {
   /** The running audio context, or null before the first user gesture. */
   public get context(): AudioContext | null {
     return this.ctx && this.ctx.state === 'running' ? this.ctx : null;
+  }
+
+  public get canPlayVoice(): boolean {
+    return !!this.context && !this.paused && !document.hidden && userSettings.voiceOn &&
+      userSettings.voice > 0 && userSettings.master > 0;
   }
 
   /**
@@ -523,7 +529,7 @@ class AudioEngine {
 
   private foley: FoleySoundBank | null = null;
 
-  /** Door, watering, shovel and thunder buffers (null before the first user gesture). */
+  /** Cached foley buffers (null before the first user gesture). */
   public foleyBank(): FoleySoundBank | null {
     if (!this.ctx) return null;
     if (!this.foley) this.foley = new FoleySoundBank(this.ctx);
@@ -537,14 +543,14 @@ class AudioEngine {
   }
 
   /** One pre-rendered foley sound: a single buffer source and gain. */
-  private playFoley(kind: FoleySoundKind, gain: number, pitchJitter: number, delay = 0): void {
+  private playFoley(kind: FoleySoundKind, gain: number, pitchJitter: number, delay = 0, playbackRate = 1): void {
     const s = this.begin();
     if (!s) return;
     const { ctx, out, t } = s;
     const bank = this.foleyBank()!;
     const src = ctx.createBufferSource();
     src.buffer = bank.get(kind);
-    src.playbackRate.value = 1 + (Math.random() * 2 - 1) * pitchJitter;
+    src.playbackRate.value = playbackRate + (Math.random() * 2 - 1) * pitchJitter;
     const g = ctx.createGain();
     g.gain.value = gain * (0.85 + Math.random() * 0.15);
     src.connect(g).connect(out);
@@ -604,6 +610,10 @@ class AudioEngine {
    */
   public playDoorToggle(isOpen: boolean = true) {
     this.playFoley(isOpen ? 'doorOpen' : 'doorClose', isOpen ? 0.3 : 0.75, 0.05);
+  }
+
+  public playLightSwitch(on: boolean): void {
+    this.playFoley('lightSwitch', on ? 0.25 : 0.2, 0.025, 0, on ? 1 : 0.92);
   }
 
   /**
@@ -1057,6 +1067,26 @@ class AudioEngine {
     gain.connect(out);
     osc.start(t);
     osc.stop(t + 0.15);
+  }
+
+  /** A short swell of frying/bubbling using the shared effects mixer and cached noise. */
+  public playCookingSizzle(strength: number): void {
+    const sound = this.begin();
+    if (!sound) return;
+    const { ctx, out, t } = sound;
+    const noise = ctx.createBufferSource();
+    const filter = ctx.createBiquadFilter();
+    const envelope = ctx.createGain();
+    noise.buffer = this.noiseBuffer(0.65);
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(2200, t);
+    filter.frequency.exponentialRampToValueAtTime(1100, t + 0.6);
+    filter.Q.value = 0.65;
+    envelope.gain.setValueAtTime(0.0001, t);
+    envelope.gain.linearRampToValueAtTime(0.19 * strength, t + 0.035);
+    envelope.gain.exponentialRampToValueAtTime(0.0001, t + 0.62);
+    noise.connect(filter).connect(envelope).connect(out);
+    noise.start(t);
   }
 
   public playHarvest() {

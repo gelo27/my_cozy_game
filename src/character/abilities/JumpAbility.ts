@@ -8,6 +8,7 @@ export class JumpAbility implements IAbility {
   private coyoteTimer: number = 0;
   private jumpBufferTimer: number = 0;
   public isJumping: boolean = false;
+  public skateJumpDirection = 0;
   private jumpCooldownTimer: number = 0;
 
   // Callback hook for particles
@@ -15,8 +16,17 @@ export class JumpAbility implements IAbility {
 
   public allowSteepSlopeJump: boolean = CHARACTER_CONFIG.ALLOW_STEEP_SLOPE_JUMP;
 
+  public reset(): void {
+    this.coyoteTimer = this.jumpBufferTimer = this.jumpCooldownTimer = 0;
+    this.isJumping = false;
+    this.skateJumpDirection = 0;
+  }
+
   public update(dt: number, context: CharacterContext): void {
-    if (!this.enabled || context.isClimbing || context.isSwimming) return;
+    if (!this.enabled || context.isClimbing || context.isSwimming) {
+      this.skateJumpDirection = context.skateJumpDirection = 0;
+      return;
+    }
 
     const { input, ground, body } = context;
 
@@ -43,7 +53,7 @@ export class JumpAbility implements IAbility {
     // 3. Jump Cut Force (Variable Jump Height):
     // If player releases jump button while still ascending, rapidly damp upward velocity
     const linvel = body.linvel();
-    if (this.isJumping && !input.jump && linvel.y > 0) {
+    if (this.isJumping && !this.skateJumpDirection && !input.jump && linvel.y > 0) {
       const cutDamping = Math.exp(-context.jumpCutMultiplier * dt);
       const newY = linvel.y * cutDamping;
       if (Number.isFinite(linvel.x) && Number.isFinite(newY) && Number.isFinite(linvel.z)) {
@@ -54,6 +64,7 @@ export class JumpAbility implements IAbility {
     // Reset jumping state when apex is reached and moving downward or grounded
     if (this.isJumping && linvel.y <= 0 && ground.isGrounded && this.jumpCooldownTimer <= 0) {
       this.isJumping = false;
+      this.skateJumpDirection = 0;
     }
 
     // 4. Execute Jump when conditions are met
@@ -64,6 +75,7 @@ export class JumpAbility implements IAbility {
     }
 
     context.isJumping = this.isJumping;
+    context.skateJumpDirection = this.skateJumpDirection;
   }
 
   private executeJump(context: CharacterContext): void {
@@ -80,6 +92,9 @@ export class JumpAbility implements IAbility {
 
     // Set clean, responsive vertical & steep-slope launch velocity
     const currentVel = body.linvel();
+    const canSpin = context.isSkating && context.skateBrake < 0.45 && !context.isHoldingObject && !context.isBuildModeActive
+      && !context.input.aim && Math.hypot(currentVel.x, currentVel.z) >= 5;
+    this.skateJumpDirection = canSpin ? Math.sign(context.input.right) || 1 : 0;
     let launchY = context.jumpForce;
     let pushX = 0;
     let pushZ = 0;

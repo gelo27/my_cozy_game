@@ -67,8 +67,6 @@ export class WindowGlow {
 
   private seenRevision = -1;
   private timer = 0;
-  /** Current level per pane piece id (0 = unlit) */
-  private readonly levels = new Map<string, number>();
   /** Piece types whose meshes hold window glass */
   private readonly glazed = new Map<string, boolean>();
   private lit: LitOpening[] = [];
@@ -127,7 +125,6 @@ export class WindowGlow {
 
     const centre = new THREE.Vector3();
     const size = new THREE.Vector3();
-    const alive = new Set<string>();
     const lit: LitOpening[] = [];
     let panes = 0;
     let litPanes = 0;
@@ -151,13 +148,12 @@ export class WindowGlow {
       const level = sum >= BRIGHT_AT ? 2 : sum >= DIM_AT ? 1 : 0;
       if (glazed) {
         panes++;
-        alive.add(p.id);
         if (level) litPanes++;
         // Applied every time (cheap, a no-op when right): a rebuilt mesh starts with the plain glass
         // The building batch draws a copy of the piece's meshes: rebuild its chunk when the glass changed
-        if ((level !== (this.levels.get(p.id) ?? 0) || level) && this.apply(p, level)) this.buildings.markPieceVisualChanged(p);
-        if (level) this.levels.set(p.id, level);
-        else this.levels.delete(p.id);
+        const previous = p.windowGlowLevel ?? 0;
+        if ((level !== previous || level) && this.apply(p, level)) this.buildings.markPieceVisualChanged(p);
+        if (level !== previous) this.buildings.setWindowGlowLevel(p, level);
       }
       if (!level || !best) continue;
       // Out of the house: across the opening's thin side, away from the lit room's centre
@@ -169,7 +165,6 @@ export class WindowGlow {
       else nz = centre.z >= room.z ? 1 : -1;
       lit.push({ piece: p, level, x: centre.x, y: centre.y, z: centre.z, nx, nz, door, glazed });
     }
-    for (const id of Array.from(this.levels.keys())) if (!alive.has(id)) this.levels.delete(id);
     this.lit = lit;
     this.stats.panes = panes;
     this.stats.lit = litPanes;

@@ -3,6 +3,7 @@ import { WALL_THICKNESS } from './config/BuildingConstants';
 import type { ProceduralRoofConfig } from './ProceduralRoofSystem';
 import { normalizeFootprint, solveHouseRoofShape } from './HouseRoofGeometry';
 import { withDormers, type DormerGeometry, type DormerLayout } from './RoofDormers';
+import { RoofSnowAttributes, RoofSnowEdges } from './RoofSnow';
 
 /**
  * Shape of a procedural roof in its local space (y = 0 is the top of the walls it sits on;
@@ -340,13 +341,14 @@ export function roofFootprint(cfg: Pick<ProceduralRoofConfig, 'minX' | 'maxX' | 
 /** Per-material triangle soup with flat normals and face-planar metre UVs */
 class RoofBuilder {
   readonly buckets = [0, 1, 2, 3].map(() => ({ p: [] as number[], n: [] as number[], u: [] as number[] }));
+  readonly snow = new RoofSnowAttributes();
   private readonly t = new THREE.Vector3();
   private readonly b = new THREE.Vector3();
 
   /** Height the shingle courses are counted from (the eave), so the first course starts there */
   vBase = 0;
 
-  constructor(private readonly uvScale: number) {}
+  constructor(private readonly uvScale: number, public snowEdges: RoofSnowEdges) {}
 
   /** Triangle fan of a planar polygon, wound so its normal points along `hint` */
   polygon(pts: THREE.Vector3[], mat: 0 | 1 | 2 | 3, hint: THREE.Vector3, uvOf?: (q: THREE.Vector3, k: number) => [number, number]): void {
@@ -367,12 +369,23 @@ class RoofBuilder {
       ? ordered.flatMap((q, i) => uvOf(q, flipped ? pts.length - 1 - i : i))
       : this.planarUV(n, ordered, mat === 0 ? this.vBase : 0);
     const { p, n: nb, u } = this.buckets[mat];
+    const append = (q: THREE.Vector3, x: number, y: number) => {
+      p.push(q.x, q.y, q.z);
+      nb.push(n.x, n.y, n.z);
+      u.push(x, y);
+    };
     for (let i = 1; i < ordered.length - 1; i++) {
-      for (const k of [0, i, i + 1]) {
-        const q = ordered[k];
-        p.push(q.x, q.y, q.z);
-        nb.push(n.x, n.y, n.z);
-        u.push(uv[k * 2], uv[k * 2 + 1]);
+      const corners = [0, i, i + 1];
+      if (mat === 0) {
+        this.snowEdges.triangle(corners.map((k) => ({ point: ordered[k], uv: new THREE.Vector2(uv[k * 2], uv[k * 2 + 1]) })),
+          (vertices, data) => {
+            for (const [i, { point, uv }] of vertices.entries()) {
+              append(point, uv.x, uv.y);
+              this.snow.push(data[i]);
+            }
+          });
+      } else {
+        for (const k of corners) append(ordered[k], uv[k * 2], uv[k * 2 + 1]);
       }
     }
   }
@@ -453,7 +466,7 @@ function segmentDistance(a: THREE.Vector3, b: THREE.Vector3, c: THREE.Vector3, d
  * 2: frontons / attic walls (the outer wall finish below); 3: dormer window glass.
  */
 export function emitRoof(shape: RoofShape, uvScale: number) {
-  const b = new RoofBuilder(uvScale);
+  const b = new RoofBuilder(uvScale, RoofSnowEdges.outline(shape.outline));
   const UP = V(0, 1, 0);
   const DOWN = V(0, -1, 0);
   const down = V(0, -shape.drop, 0);
@@ -633,6 +646,7 @@ export function emitRoof(shape: RoofShape, uvScale: number) {
   if (shape.dormers) {
     const d = shape.dormers;
     const dormerBands = bandsOf(d.creases, d.top);
+    b.snowEdges = new RoofSnowEdges(d.fascia.map(({ pts }) => [pts[0], pts[1]]));
     for (const poly of d.top) banded(poly, dormerBands);
     for (const part of d.parts) b.polygon(part.pts, part.mat, part.out);
   }
@@ -642,7 +656,7 @@ export function emitRoof(shape: RoofShape, uvScale: number) {
   for (const t of ceilingTris) b.polygon(t.map((i) => shape.ceiling[i]), 1, DOWN);
   for (const wall of shape.attic) b.polygon(wall.pts, 2, wall.out);
 
-  return b.buckets;
+  return { buckets: b.buckets, snow: b.snow };
 }
 
 /** Collision soup: the top surface the player walks on, plus frontons / attic walls */

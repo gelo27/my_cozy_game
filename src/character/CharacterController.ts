@@ -155,24 +155,22 @@ export class CharacterController {
   public jumpForce: number = CHARACTER_CONFIG.JUMP_IMPULSE;
   public jumpCutMultiplier: number = CHARACTER_CONFIG.JUMP_CUT_MULTIPLIER;
   public airControl: number = CHARACTER_CONFIG.AIR_CONTROL_FACTOR;
-  private grip = 1;
+  private onIce = false;
+  /** Brake pressure on the ice, or null when neither skate is in use. */
+  public skateContact: number | null = null;
+  public skatePush = 0;
+  private skateSpinTime = 0;
+  private readonly movementAbility = new MovementAbility();
+  /** The engine samples the terrain using the current ground probe. */
+  public sampleGround?: (point: THREE.Vector3 | null, collider: RAPIER.Collider | null) => void;
   /** Share of the usual speed on the ground underfoot (set by the engine: mud, puddles). */
   public groundSpeed = 1;
-  /**
-   * Traction of the ground underfoot (set by the engine from the tile): 1 normally, low on ice.
-   * On slippery ground the capsule's physics friction is dropped too (its 0 is otherwise averaged
-   * with the ground's 0.9, and that friction alone outweighs the weak push of feet on ice).
-   */
-  public get groundGrip(): number {
-    return this.grip;
-  }
-  public set groundGrip(v: number) {
-    const slippery = v < 0.999;
-    if (slippery !== this.grip < 0.999 && this.collider) {
+  public setIceContact(onIce: boolean): void {
+    if (onIce !== this.onIce) {
       const R = this.physics.rapier.CoefficientCombineRule;
-      this.collider.setFrictionCombineRule(slippery ? R.Min : R.Average);
+      this.collider.setFrictionCombineRule(onIce ? R.Min : R.Average);
     }
-    this.grip = v;
+    this.onIce = onIce;
   }
   public maxWalkableSlope: number = CHARACTER_CONFIG.MAX_WALKABLE_SLOPE_DEG;
 
@@ -302,7 +300,7 @@ export class CharacterController {
     this.abilities.push(new SprintAbility());
     this.abilities.push(new CrouchAbility());
     this.abilities.push(new DashAbility());
-    this.abilities.push(new MovementAbility());
+    this.abilities.push(this.movementAbility);
 
     this.carryAbility = new CarryAbility();
     this.carryAbility.getFacingDirection = () => this.getFacingDirection();
@@ -315,7 +313,7 @@ export class CharacterController {
     this.jumpAbility = new JumpAbility();
     this.jumpAbility.onJumpTriggered = () => {
       this.model.triggerJumpLaunch();
-      if (this.particleManager && CHARACTER_CONFIG.FOOT_DUST_ENABLED) {
+      if (!this.onIce && this.particleManager && CHARACTER_CONFIG.FOOT_DUST_ENABLED) {
         this.particleManager.emitJumpDust(this.getFeetPosition());
       }
     };
@@ -518,7 +516,8 @@ export class CharacterController {
       const slopeAngleRad = Math.acos(dotUp);
       const slopeAngleDeg = THREE.MathUtils.radToDeg(slopeAngleRad);
 
-      const isWalkable = slopeAngleDeg <= this.maxWalkableSlope;
+      // Rapier's float32 normals can round a slope at the limit slightly above it.
+      const isWalkable = slopeAngleDeg <= this.maxWalkableSlope + 1e-4;
 
       this.setGroundInfo(true, minDistance, avgNormal.x, avgNormal.y, avgNormal.z, slopeAngleDeg, isWalkable, closestPoint.x, closestPoint.y, closestPoint.z);
       this.groundCollider = closestCollider;
@@ -581,6 +580,8 @@ export class CharacterController {
   }
 
   public update(dt: number, input: InputManager, camera: ThirdPersonCamera): void {
+    this.skateContact = null;
+    this.skatePush = 0;
     if (!this.body || !this.body.isValid() || !this.physics.isInitialized()) return;
 
     // Limp: the parts move on their own; the (parked) capsule follows the torso for the camera
@@ -603,6 +604,9 @@ export class CharacterController {
 
       // 2. Perform ground raycasts
       this.updateGroundDetection();
+      const hasGround = this.groundInfo.isGrounded;
+      this.sampleGround?.(hasGround ? this.groundInfo.surfaceHitPoint : null, hasGround ? this.groundCollider : null);
+      const landingFromSkateJump = !this.wasGrounded && hasGround && this.onIce && this.jumpAbility.skateJumpDirection !== 0;
 
       // 3. Read current velocity from Rapier body
       const linvel = this.body.linvel();
@@ -612,13 +616,14 @@ export class CharacterController {
 
       // Check for landing impact to trigger particles and Squash & Stretch
       if (!this.wasGrounded && this.groundInfo.isGrounded) {
-        this.model.triggerLandingSquash(this.previousYVelocity);
+        this.model.triggerLandingSquash(this.previousYVelocity * (landingFromSkateJump ? 0.55 : 1));
         this.model.triggerLand(this.previousYVelocity, Math.hypot(linvel.x, linvel.z));
         // Landing thud on the surface: harder falls are louder
         if (this.previousYVelocity < -2.5) {
-          this.onFootstep?.(Math.min(1.6, 0.7 + -this.previousYVelocity * 0.08), this.groundInfo.surfaceHitPoint, this.groundCollider);
+          const intensity = Math.min(1.6, 0.7 + -this.previousYVelocity * 0.08) * (landingFromSkateJump ? 0.7 : 1);
+          this.onFootstep?.(intensity, this.groundInfo.surfaceHitPoint, this.groundCollider);
         }
-        if (Math.abs(this.previousYVelocity) > 1.2 && this.particleManager && CHARACTER_CONFIG.FOOT_DUST_ENABLED) {
+        if (!this.onIce && Math.abs(this.previousYVelocity) > 1.2 && this.particleManager && CHARACTER_CONFIG.FOOT_DUST_ENABLED) {
           this.particleManager.emitLandDust(this.getFeetPosition(), this.previousYVelocity);
         }
         // Fall damage: both the drop and the impact speed must say it was a real fall, so a
@@ -713,7 +718,14 @@ export class CharacterController {
         jumpForce: this.jumpForce,
         jumpCutMultiplier: this.jumpCutMultiplier,
         airControl: this.airControl,
-        groundGrip: this.groundGrip,
+        isOnIce: this.onIce,
+        isSkating: false,
+        skateDrive: 0,
+        skateBrake: 0,
+        skatePhase: 0,
+        skatePush: 0,
+        skateShoreStep: 0,
+        skateJumpDirection: this.jumpAbility.skateJumpDirection,
         groundSpeed: this.groundSpeed,
         gravity: this.physics.getGravity(),
       };
@@ -739,7 +751,7 @@ export class CharacterController {
           dt,
           this.getFeetPosition(),
           this.tempVelocity,
-          this.groundInfo.isGrounded,
+          this.groundInfo.isGrounded && !this.onIce,
           context.isSprinting
         );
       }
@@ -753,6 +765,13 @@ export class CharacterController {
       // Compute target facing rotation angle based on movement or input
       let targetFacingAngle: number | null = null;
       const isMovingInput = Math.abs(move.forward) > 0.01 || Math.abs(move.right) > 0.01;
+      const skating = context.isSkating && !context.isJumping && !context.isClimbing && !context.isSwimming;
+      const skateJump = context.skateJumpDirection !== 0;
+      this.skateSpinTime = skateJump ? this.skateSpinTime + dt : 0;
+      const spinDuration = THREE.MathUtils.clamp(1.55 * this.jumpForce / Math.abs(context.gravity), 0.16, 0.6);
+      const skateSpin = context.skateJumpDirection * 2 * Math.PI * THREE.MathUtils.smoothstep(this.skateSpinTime, 0, spinDuration);
+      const visualVelocity = skating || skateJump ? this.body.linvel() : linvel;
+      const horizontalSpeed = Math.hypot(visualVelocity.x, visualVelocity.z);
 
       if (context.isAiming && this.model.activeWeapon === 15) {
         // Aiming the slingshot: the body turns with the view, so the shot leaves where the crosshair is.
@@ -766,6 +785,8 @@ export class CharacterController {
       } else if (this.gatheringAbility?.swingFacing != null && !isMovingInput) {
         // Chopping / mining: keep facing the tree or rock being struck (like the pickaxe always did)
         targetFacingAngle = this.gatheringAbility.swingFacing;
+      } else if ((skating || skateJump || context.skateShoreStep > 0) && horizontalSpeed > 0.2) {
+        targetFacingAngle = Math.atan2(visualVelocity.x, visualVelocity.z);
       } else if (this.lockFacing !== null && !isMovingInput && !context.isSwimming && !context.isHoldingObject) {
         // Locked onto an enemy: standing still the player turns to face it (moving, they face where
         // they run; an axe swing still turns them to the enemy, since the camera looks at it)
@@ -783,20 +804,25 @@ export class CharacterController {
         targetFacingAngle = Math.atan2(linvel.x, linvel.z);
       }
 
-      const horizontalSpeed = Math.sqrt(linvel.x * linvel.x + linvel.z * linvel.z);
       const isClimbingMoving = context.isClimbing && (Math.abs(move.forward) > 0.05 || Math.abs(move.right) > 0.05);
 
       camera.isAiming = context.isAiming;
       camera.isBuilding = this.buildAbility ? this.buildAbility.isBuildModeActive : false;
 
       const animState: AnimationState = {
-        isGrounded: this.groundInfo.isGrounded,
+        isGrounded: this.groundInfo.isGrounded && !skateJump,
         isMoving: context.isSwimming
           ? (horizontalSpeed > 0.15 || Math.abs(linvel.y) > 0.15)
           : horizontalSpeed > 0.25,
         isSprinting: context.isSprinting,
         isCrouching: context.isCrouching,
         isDashing: context.isDashing,
+        isSkating: skating || (landingFromSkateJump && !skateJump && !context.isClimbing && !context.isSwimming),
+        skateDrive: skating ? context.skateDrive : 0,
+        skateBrake: skating ? context.skateBrake : 0,
+        skatePhase: context.skatePhase,
+        skateShoreStep: context.isJumping ? 0 : context.skateShoreStep,
+        skateSpin: skateJump ? skateSpin : undefined,
         isClimbing: context.isClimbing,
         isClimbingMoving: isClimbingMoving,
         isHoldingObject: this.carryAbility.isHolding,
@@ -810,10 +836,14 @@ export class CharacterController {
       };
 
       this.model.updateAnimation(dt, animState, targetFacingAngle);
+      if (skating && horizontalSpeed > 0.4) {
+        this.skateContact = context.skateBrake;
+        this.skatePush = context.skatePush;
+      }
 
       // 7. Update Telemetry
       this.telemetry.position.set(trans.x, trans.y, trans.z);
-      this.telemetry.velocity.copy(this.tempVelocity);
+      this.telemetry.velocity.set(visualVelocity.x, visualVelocity.y, visualVelocity.z);
       this.telemetry.speed = horizontalSpeed;
       this.telemetry.appliedImpulse.copy(this.tempImpulse);
       this.telemetry.targetVelocity.copy(this.tempTargetVelocity);
@@ -862,6 +892,8 @@ export class CharacterController {
   }
 
   public respawn(customPos?: THREE.Vector3): void {
+    this.clearSkating();
+    this.jumpAbility?.reset();
     if (!this.body || !this.physics.isInitialized()) return;
     try {
       this.stopRagdoll();
@@ -886,6 +918,13 @@ export class CharacterController {
     } catch (err) {
       console.warn('[CharacterController] respawn error:', err);
     }
+  }
+
+  public clearSkating(): void {
+    this.skateContact = null;
+    this.skatePush = this.skateSpinTime = 0;
+    this.movementAbility.resetSkating();
+    if (this.jumpAbility) this.jumpAbility.skateJumpDirection = 0;
   }
 
   /** Keep the visible player attached to Rapier while gameplay input/animation is paused in the editor. */

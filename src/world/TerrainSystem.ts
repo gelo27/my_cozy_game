@@ -1,16 +1,27 @@
 import { injectNightLights } from './NightLighting';
+import { withVertexLightingQuality } from './VertexLightingQuality';
 import { updateSnowMask } from './SnowCover';
+import { SNOW_GLINT_GLSL } from './SnowGlints';
 import * as THREE from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { PhysicsWorld } from '../physics/PhysicsWorld';
 import { COLLISION_GROUPS } from '../config/constants';
-import { TerrainTileType, TILE_DEFINITIONS, sanitizeTile } from '../terrain/types/TerrainTypes';
-import { SEA_BED_TOP, SEA_FLOOR_Y, WORLD_HALF, WORLD_LIMIT, WORLD_SIZE, isMobileDevice, worldSettings } from './WorldSettings';
+import { GRASSY_TILES, TerrainTileType, TILE_DEFINITIONS, isIceTile, sanitizeTile } from '../terrain/types/TerrainTypes';
+import { paintCurbTexture, paintPavingTexture } from '../terrain/PavingTextures';
+import { bakeIceSurface, ICE_SURFACE_GLSL } from '../terrain/IceSurface';
+import { PAVING_FLAG, PAVING_TYPES, writeTerrainTileRules } from '../terrain/PavingRules';
+import { stripDistanceSq } from '../terrain/TerrainStrip';
+import { MAX_SEA_FLOOR_DEPTH, MIN_SEA_FLOOR_DEPTH, SEA_BED_COLLIDER_OFFSET, SEA_FLOOR_Y, WORLD_HALF, WORLD_LIMIT, WORLD_SIZE, isMobileDevice, worldSettings } from './WorldSettings';
 import { coastRadius, islandHeight } from './IslandGenerator';
-import { riverWorld, GridRect } from './rivers/RiverWorld';
+import { riverWorld, unionRect, GridRect } from './rivers/RiverWorld';
 import { causticsUniforms, CAUSTICS_GLSL } from '../scene/WaterEffects';
 import { rippleSimUniforms } from '../scene/WaterRippleSim';
 import { TRAIL_HALF, TRAIL_SIZE } from './GrassTrail';
+import { paintGroundSurface } from './TerrainSurfaceTextures';
+import { getRockSurfaceTexture, ROCK_SURFACE_TONE_GLSL } from './RockSurfaceTexture';
+import { ROCK_PALETTES } from './GeneratedRocks';
+import { periodicNoise } from './SurfacePatterns';
+import type { RockContactMaps } from './GeneratedRockMaterial';
 
 const N = WORLD_SIZE; // cells per side (1 m cells)
 const V = N + 1; // vertices per side
@@ -18,6 +29,8 @@ const CHUNK = 64; // metres per render + physics chunk -> 8x8; fits the 512 m ma
 const CHUNKS = N / CHUNK;
 export const TERRAIN_CHUNK = CHUNK;
 export const TERRAIN_CHUNKS = CHUNKS;
+/** Ground this close to a water surface belongs to the shoreline, not a rain puddle (m). */
+export const PUDDLE_SHORE_CLEARANCE = 0.04;
 /** Vertex step per LOD level (1 m, 2 m, 4 m, 8 m). */
 const LOD_STEPS = [1, 2, 4, 8];
 /**
@@ -26,6 +39,9 @@ const LOD_STEPS = [1, 2, 4, 8];
  */
 const LOD_DIST_PC = [100, 190, 300];
 const LOD_DIST_MOBILE = [60, 120, 190];
+/** Keep vertices touching the sea and the bilinear border of the sea's estuary mask. */
+const SEA_CLIP_CLEARANCE = 0.02;
+const ESTUARY_MASK_GUARD = 1;
 
 /**
  * Index buffer for one chunk at vertex step `s`: an s-spaced grid inside, and a border ring whose
@@ -94,6 +110,7 @@ export interface TerrainSaveData {
   heights: string;
   tiles: string;
   enc?: 'd1' | 'd2';
+  seaFloorDepth?: number;
 }
 
 /**
@@ -101,7 +118,7 @@ export interface TerrainSaveData {
  *
  * - Heights: (N+1)^2 grid, 1 m spacing, rendered as 64 m chunk meshes sharing one index buffer;
  *   chunks outside the camera frustum (and beyond the far plane) are skipped by three.js.
- * - Surface types: one byte per cell (`tiles`), uploaded as is to an R8 id texture (N x N). The
+ * - Surface types: one byte per cell (`tiles`), packed with curb rules into an RG8 texture. The
  *   shader reads the 4 cells around each pixel, weights them bilinearly itself (soft borders) and
  *   samples each surface from one texture array (one layer per type, one texture unit for all),
  *   so any number of surface types costs the same: a pixel fetches only the 1-4 surfaces it
@@ -114,6 +131,9 @@ export interface TerrainSaveData {
 export class TerrainSystem {
   public readonly group = new THREE.Group();
   public readonly heights = new Float32Array(V * V);
+  // Store fitted cuts separately so refits, removal and saves retain the terrain underneath.
+  private readonly riverCuts = new Float32Array(V * V);
+  public onTerrainRiversRebuilt: (() => void) | null = null;
   public readonly tiles = new Uint8Array(N * N);
 
   private readonly material: THREE.MeshLambertMaterial;
@@ -121,11 +141,15 @@ export class TerrainSystem {
   /** Per chunk, one geometry per LOD level sharing the position / normal buffers. */
   private readonly chunkLods: THREE.BufferGeometry[][] = [];
   private readonly lodDist = isMobileDevice() ? LOD_DIST_MOBILE : LOD_DIST_PC;
-  /** Triangles in the chunk meshes' current LODs (all chunks, before frustum culling). */
+  /** Triangles in the visible chunk meshes' current LODs, before frustum culling. */
   public lodTriangles = 0;
+  private seaMaskRevision = -1;
+  private readonly seaMaskHoles: GridRect[] = [];
   private readonly dirtyChunks = new Set<number>();
-  /** Surface type per cell: `tiles` itself as an R8 texture (nearest; the shader blends). */
+  private readonly tileData = new Uint8Array(N * N * 2);
   private readonly tileTex: THREE.DataTexture;
+  private rockHeightMap?: { texture: THREE.DataTexture; data: Uint16Array };
+  private tileFullPending = true;
   private readonly splatB: THREE.DataTexture;
   /** CPU-built basin mask (R8, one texel per terrain cell); refreshed only when heights change. */
   private readonly puddleMaskData = new Uint8Array(N * N);
@@ -145,6 +169,15 @@ export class TerrainSystem {
   private physicsTimer = 0;
   private readonly chunkColliders: (RAPIER.Collider | null)[] = new Array(CHUNKS * CHUNKS).fill(null);
   private body: RAPIER.RigidBody | null = null;
+
+  public ownsGroundCollider(collider: RAPIER.Collider | null): boolean {
+    return this.body !== null && collider?.parent()?.handle === this.body.handle;
+  }
+  private readonly seaBedBodies: RAPIER.RigidBody[] = [];
+  private seaFloorDepth = MAX_SEA_FLOOR_DEPTH;
+
+  public get seaFloorY(): number { return -this.seaFloorDepth; }
+
   private readonly uniforms = { uWaterLevel: { value: worldSettings.waterLevel }, uRainWet: { value: 0 },
     // Rain falling right now (ripples in puddles), puddle water level (0 dried out .. 1 brimming)
     uRainFall: { value: 0 },
@@ -164,12 +197,16 @@ export class TerrainSystem {
   };
   /** Bumped on every height edit so dependants (props, water) can re-snap lazily. */
   public revision = 0;
+  public lastHeightChange: GridRect | null = null;
+  private waterHeightChanges: GridRect | null = null;
+  private pendingColliderBounds: GridRect | null = null;
   /** Bumped whenever a tile changes (grass density follows it). */
   public tileRevision = 0;
   /** Told which cells' tiles changed (inclusive cell rect), e.g. so the 3D grass redoes only them. */
   public onTilesDirty: ((x0: number, z0: number, x1: number, z1: number) => void) | null = null;
   /** Told which vertices' heights changed (inclusive vertex rect). */
   public onHeightsDirty: ((x0: number, z0: number, x1: number, z1: number) => void) | null = null;
+  public onNavigationDirty: ((kind: 'tiles' | 'heights', x0: number, z0: number, x1: number, z1: number) => void) | null = null;
   /** The grass surface texture (3D grass takes its colour from it). */
   public grassLayer!: THREE.Texture;
   /** The sand surface texture (the open-sea bed continues it past the map edge). */
@@ -179,11 +216,12 @@ export class TerrainSystem {
     this.group.name = 'Terrain';
     scene.add(this.group);
 
-    this.tileTex = new THREE.DataTexture(this.tiles, N, N, THREE.RedFormat, THREE.UnsignedByteType);
+    this.tileTex = new THREE.DataTexture(this.tileData, N, N, THREE.RGFormat, THREE.UnsignedByteType);
     this.tileTex.magFilter = THREE.NearestFilter;
     this.tileTex.minFilter = THREE.NearestFilter;
     this.tileTex.generateMipmaps = false;
     this.tileTex.unpackAlignment = 1;
+    this.tileTex.onUpdate = () => { this.tileFullPending = false; };
     this.splatB = new THREE.DataTexture(new Uint8Array(N * N * 4), N, N, THREE.RGBAFormat);
     this.splatB.magFilter = THREE.LinearFilter;
     this.splatB.minFilter = THREE.LinearFilter;
@@ -198,6 +236,8 @@ export class TerrainSystem {
 
     this.material = this.createMaterial();
     this.generateDefaultWorld();
+    riverWorld.setPlacementGround((x, z) => this.getPlacementHeight(x, z));
+    this.recutTerrainRivers();
     this.rebuildPuddleMask(0, 0, N - 1, N - 1);
     this.puddleMaskFullPending = true;
     this.buildChunks();
@@ -207,6 +247,46 @@ export class TerrainSystem {
   // ---------------------------------------------------------------- queries
 
   public getHeight(x: number, z: number): number {
+    return this.sampleHeight(x, z, false);
+  }
+
+  /** Height on the full-resolution terrain triangles, for marks that sit on the mesh. */
+  public getMeshHeight(x: number, z: number): number {
+    return this.sampleHeight(x, z, false, true);
+  }
+
+  public getRockContactMaps(): RockContactMaps {
+    if (!this.rockHeightMap) {
+      const data = new Uint16Array(V * V);
+      const texture = new THREE.DataTexture(data, V, V, THREE.RedFormat, THREE.HalfFloatType);
+      texture.name = 'Rock contact terrain heights';
+      texture.minFilter = texture.magFilter = THREE.LinearFilter;
+      this.rockHeightMap = { texture, data };
+      this.updateRockHeights(0, 0, N, N);
+    }
+    return { heights: this.rockHeightMap.texture, tiles: this.tileTex, waterLevel: this.uniforms.uWaterLevel };
+  }
+
+  public disposeRockContactMaps(): void {
+    this.rockHeightMap?.texture.dispose();
+    this.rockHeightMap = undefined;
+  }
+
+  private updateRockHeights(x0: number, z0: number, x1: number, z1: number): void {
+    const map = this.rockHeightMap;
+    if (!map) return;
+    for (let z = z0; z <= z1; z++) {
+      const row = z * V;
+      for (let x = x0; x <= x1; x++) map.data[row + x] = THREE.DataUtils.toHalfFloat(this.heights[row + x]);
+    }
+    map.texture.needsUpdate = true;
+  }
+
+  public getPlacementHeight(x: number, z: number): number {
+    return this.sampleHeight(x, z, true);
+  }
+
+  private sampleHeight(x: number, z: number, uncarved: boolean, triangulated = false): number {
     const fx = THREE.MathUtils.clamp(x + WORLD_HALF, 0, N);
     const fz = THREE.MathUtils.clamp(z + WORLD_HALF, 0, N);
     const ix = Math.min(Math.floor(fx), N - 1);
@@ -214,10 +294,17 @@ export class TerrainSystem {
     const tx = fx - ix;
     const tz = fz - iz;
     const h = this.heights;
-    const a = h[iz * V + ix];
-    const b = h[iz * V + ix + 1];
-    const c = h[(iz + 1) * V + ix];
-    const d = h[(iz + 1) * V + ix + 1];
+    const row = iz * V + ix;
+    const cut = this.riverCuts;
+    const a = h[row] - (uncarved ? cut[row] : 0);
+    const b = h[row + 1] - (uncarved ? cut[row + 1] : 0);
+    const c = h[row + V] - (uncarved ? cut[row + V] : 0);
+    const d = h[row + V + 1] - (uncarved ? cut[row + V + 1] : 0);
+    if (triangulated) {
+      return tx + tz <= 1
+        ? a + (b - a) * tx + (c - a) * tz
+        : d + (c - d) * (1 - tx) + (b - d) * (1 - tz);
+    }
     return (a * (1 - tx) + b * tx) * (1 - tz) + (c * (1 - tx) + d * tx) * tz;
   }
 
@@ -261,12 +348,19 @@ export class TerrainSystem {
     return this.tiles[iz * N + ix];
   }
 
-  /** 0..1 natural basin likelihood at world position (used by visuals and footsteps). */
-  public puddlePotentialAt(x: number, z: number): number {
+  /** 0..1 natural basin likelihood before checking for flooding. */
+  private puddlePotentialAt(x: number, z: number): number {
     const ix = Math.floor(x + WORLD_HALF);
     const iz = Math.floor(z + WORLD_HALF);
     if (ix < 0 || iz < 0 || ix >= N || iz >= N) return 0;
     return this.puddleMaskData[iz * N + ix] / 255;
+  }
+
+  /** Painted and natural puddles can hold rain only above the local surface water. */
+  public hasPuddleAt(x: number, z: number, tile: TerrainTileType, minFill = 0.25): boolean {
+    return this.puddleFill > minFill &&
+      (tile === TerrainTileType.PUDDLE || this.puddlePotentialAt(x, z) > 0.4) &&
+      this.getHeight(x, z) > riverWorld.waterLevelAt(x, z) + PUDDLE_SHORE_CLEARANCE;
   }
 
   /** Texture shared with terrain / grass shaders; no per-frame copies. */
@@ -296,6 +390,32 @@ export class TerrainSystem {
     }
   }
 
+  /** Exposes dirt in the blade's footprint. One terrain texture update for the changed tiles. */
+  public paintGradedStrip(ax: number, az: number, bx: number, bz: number, halfWidth: number): void {
+    const dx = bx - ax, dz = bz - az;
+    const inverseLengthSq = 1 / (dx * dx + dz * dz);
+    if (!Number.isFinite(inverseLengthSq)) return;
+    const radiusSq = halfWidth * halfWidth;
+    const x0 = Math.max(0, Math.ceil(Math.min(ax, bx) + WORLD_HALF - halfWidth - 0.5));
+    const z0 = Math.max(0, Math.ceil(Math.min(az, bz) + WORLD_HALF - halfWidth - 0.5));
+    const x1 = Math.min(N - 1, Math.floor(Math.max(ax, bx) + WORLD_HALF + halfWidth - 0.5));
+    const z1 = Math.min(N - 1, Math.floor(Math.max(az, bz) + WORLD_HALF + halfWidth - 0.5));
+    let minX = N, minZ = N, maxX = -1, maxZ = -1;
+    for (let iz = z0; iz <= z1; iz++) {
+      for (let ix = x0; ix <= x1; ix++) {
+        const i = iz * N + ix;
+        if (!GRASSY_TILES.has(this.tiles[i])) continue;
+        const x = ix - WORLD_HALF + 0.5, z = iz - WORLD_HALF + 0.5;
+        if (stripDistanceSq(x, z, ax, az, dx, dz, inverseLengthSq) >= radiusSq ||
+            this.getHeight(x, z) <= riverWorld.waterLevelAt(x, z) + 0.15) continue;
+        this.tiles[i] = TerrainTileType.DIRT_ROAD;
+        minX = Math.min(minX, ix); maxX = Math.max(maxX, ix);
+        minZ = Math.min(minZ, iz); maxZ = Math.max(maxZ, iz);
+      }
+    }
+    if (maxX >= 0) this.markSplatDirty(minX, minZ, maxX, maxZ);
+  }
+
   /** Flood fill of connected same-type cells (capped). */
   public fillTiles(x: number, z: number, type: TerrainTileType, maxCells = 6000): void {
     const sx = Math.floor(x) + WORLD_HALF;
@@ -305,6 +425,7 @@ export class TerrainSystem {
     if (from === type) return;
     const stack = [sz * N + sx];
     let count = 0;
+    let x0 = sx, x1 = sx, z0 = sz, z1 = sz;
     while (stack.length && count < maxCells) {
       const i = stack.pop()!;
       if (this.tiles[i] !== from) continue;
@@ -312,12 +433,14 @@ export class TerrainSystem {
       count++;
       const cx = i % N;
       const cz = (i - cx) / N;
+      x0 = Math.min(x0, cx); x1 = Math.max(x1, cx);
+      z0 = Math.min(z0, cz); z1 = Math.max(z1, cz);
       if (cx > 0) stack.push(i - 1);
       if (cx < N - 1) stack.push(i + 1);
       if (cz > 0) stack.push(i - N);
       if (cz < N - 1) stack.push(i + N);
     }
-    this.markSplatDirty(0, 0, N - 1, N - 1);
+    this.markSplatDirty(x0, z0, x1, z1);
   }
 
   private markSplatDirty(x0: number, z0: number, x1: number, z1: number): void {
@@ -337,6 +460,7 @@ export class TerrainSystem {
     this.splatDirty = true;
     this.tileRevision++;
     this.onTilesDirty?.(x0, z0, x1, z1);
+    this.onNavigationDirty?.('tiles', x0, z0, x1, z1);
   }
 
   /**
@@ -384,7 +508,53 @@ export class TerrainSystem {
     this.markHeightsDirty(minX, minZ, maxX, maxZ);
   }
 
+  /** Grade the ground swept by a blade, in world metres. One dirty rectangle per pass segment. */
+  public gradeStrip(ax: number, az: number, bx: number, bz: number, halfWidth: number, level: number, rapid = false): boolean {
+    const dx = bx - ax, dz = bz - az;
+    const lengthSq = dx * dx + dz * dz;
+    if (lengthSq < 1e-6) return false;
+    const inverseLengthSq = 1 / lengthSq;
+    const x0 = Math.max(0, Math.ceil(Math.min(ax, bx) + WORLD_HALF - halfWidth));
+    const x1 = Math.min(N, Math.floor(Math.max(ax, bx) + WORLD_HALF + halfWidth));
+    const z0 = Math.max(0, Math.ceil(Math.min(az, bz) + WORLD_HALF - halfWidth));
+    const z1 = Math.min(N, Math.floor(Math.max(az, bz) + WORLD_HALF + halfWidth));
+    const core = Math.max(0, halfWidth - 0.95);
+    let minX = N + 1, minZ = N + 1, maxX = -1, maxZ = -1;
+
+    for (let iz = z0; iz <= z1; iz++) {
+      for (let ix = x0; ix <= x1; ix++) {
+        const x = ix - WORLD_HALF, z = iz - WORLD_HALF;
+        const distance = Math.sqrt(stripDistanceSq(x, z, ax, az, dx, dz, inverseLengthSq));
+        if (distance >= halfWidth) continue;
+        const i = iz * V + ix;
+        const old = this.heights[i];
+        // Preserve the existing waterline.
+        const bank = riverWorld.waterLevelAt(x, z) + 0.15;
+        if (old <= bank) continue;
+        const target = Math.max(level, bank);
+        const edge = 1 - THREE.MathUtils.smoothstep(distance, core, halfWidth);
+        const change = THREE.MathUtils.clamp(target - old, rapid ? -4 : -1.8, rapid ? 4 : 1.5) * edge;
+        if (Math.abs(change) < 0.005) continue;
+        this.heights[i] = old + change;
+        minX = Math.min(minX, ix);
+        minZ = Math.min(minZ, iz);
+        maxX = Math.max(maxX, ix);
+        maxZ = Math.max(maxZ, iz);
+      }
+    }
+    if (maxX < 0) return false;
+    this.markHeightsDirty(minX, minZ, maxX, maxZ);
+    return true;
+  }
+
+  public takeWaterHeightChanges(): GridRect | null {
+    const changes = this.waterHeightChanges;
+    this.waterHeightChanges = null;
+    return changes;
+  }
+
   private markHeightsDirty(minX: number, minZ: number, maxX: number, maxZ: number): void {
+    this.updateRockHeights(minX, minZ, maxX, maxZ);
     this.rebuildPuddleMask(minX - 6, minZ - 6, maxX + 6, maxZ + 6);
     // A vertex on a chunk edge belongs to both neighbours; normals also read one cell further out
     const c0x = Math.max(0, Math.floor((minX - 1) / CHUNK));
@@ -397,9 +567,13 @@ export class TerrainSystem {
         this.physicsDirtyChunks.add(cz * CHUNKS + cx);
       }
     }
+    this.lastHeightChange = { x0: minX, z0: minZ, x1: maxX, z1: maxZ };
+    this.waterHeightChanges = unionRect(this.waterHeightChanges, this.lastHeightChange);
+    this.pendingColliderBounds = unionRect(this.pendingColliderBounds, this.lastHeightChange);
     this.revision++;
     this.saveEdits++;
     this.onHeightsDirty?.(minX, minZ, maxX, maxZ);
+    this.onNavigationDirty?.('heights', minX, minZ, maxX, maxZ);
   }
 
   /** Call once per frame: uploads changed chunks / weights; physics rebuilds at most 4x per second. */
@@ -463,6 +637,43 @@ export class TerrainSystem {
     r.x0 = N; r.z0 = N; r.x1 = -1; r.z1 = -1;
   }
 
+  /** Change the open-sea bed and blend the height change into the offshore terrain. */
+  public setSeaFloorDepth(depth: number): void {
+    if (!Number.isFinite(depth)) return;
+    depth = THREE.MathUtils.clamp(depth, MIN_SEA_FLOOR_DEPTH, MAX_SEA_FLOOR_DEPTH);
+    const rise = this.seaFloorDepth - depth;
+    if (rise === 0) return;
+
+    for (let z = 0; z <= N; z++) for (let x = 0; x <= N; x++) {
+      const wx = x - WORLD_HALF;
+      const wz = z - WORLD_HALF;
+      const axisDistance = Math.max(Math.abs(wx), Math.abs(wz));
+      if (axisDistance === WORLD_HALF) {
+        this.heights[z * V + x] += rise;
+        continue;
+      }
+      const distance = Math.hypot(wx, wz);
+      if (distance < 160) continue;
+      const start = coastRadius(wx, wz) + 4;
+      const edge = WORLD_HALF * distance / axisDistance;
+      this.heights[z * V + x] += rise * THREE.MathUtils.smoothstep(distance, start, edge);
+    }
+    this.updateSeaFloorDepth(depth);
+    this.recutTerrainRivers();
+    this.markHeightsDirty(0, 0, N, N);
+    this.commit();
+  }
+
+  private updateSeaFloorDepth(depth: number): void {
+    this.seaFloorDepth = depth;
+    const y = this.seaFloorY - SEA_BED_COLLIDER_OFFSET - 0.5;
+    for (const body of this.seaBedBodies) {
+      const { x, z } = body.translation();
+      body.setTranslation({ x, y, z }, false);
+    }
+    this.physics.world.propagateModifiedBodyPositionsToColliders();
+  }
+
   /** Forces the physics heightfield to match immediately (e.g. on brush release). */
   public commit(): void {
     if (this.physicsDirtyChunks.size) this.rebuildDirtyColliders();
@@ -515,11 +726,55 @@ export class TerrainSystem {
       for (let ix = rect.x0; ix <= rect.x1; ix++) {
         const i = iz * V + ix;
         const cm = Math.round(carved[(iz - rect.z0) * w + ix - rect.x0] * 100);
-        if (applyToLive) this.heights[i] += (cm - base.heights[i]) / 100;
+        if (applyToLive) {
+          this.heights[i] += (cm - base.heights[i]) / 100 - this.riverCuts[i];
+          this.riverCuts[i] = 0;
+        }
         base.heights[i] = cm;
       }
     }
+    if (applyToLive && riverWorld.defs.some(d => d.fitTerrain)) {
+      riverWorld.invalidateTerrainProfiles(riverWorld.lastChanged);
+      this.carveTerrainRivers(rect);
+    }
     this.markHeightsDirty(rect.x0, rect.z0, rect.x1, rect.z1);
+  }
+
+  private carveTerrainRivers(rect: GridRect): void {
+    const w = rect.x1 - rect.x0 + 1;
+    const carved = new Float32Array(w * (rect.z1 - rect.z0 + 1));
+    for (let z = rect.z0; z <= rect.z1; z++) {
+      const row = z * V + rect.x0;
+      carved.set(this.heights.subarray(row, row + w), (z - rect.z0) * w);
+    }
+    riverWorld.carveTerrainRegion(rect, carved);
+    for (let z = rect.z0; z <= rect.z1; z++) for (let x = rect.x0; x <= rect.x1; x++) {
+      const i = z * V + x;
+      const y = carved[(z - rect.z0) * w + x - rect.x0];
+      this.riverCuts[i] = y - this.heights[i];
+      this.heights[i] = y;
+    }
+  }
+
+  private recutTerrainRivers(): void {
+    const previous = riverWorld.terrainRiverRegion();
+    riverWorld.invalidateTerrainProfiles();
+    const rect = unionRect(previous, riverWorld.terrainRiverRegion());
+    if (!rect) return;
+    this.refreshRivers(rect);
+    this.onTerrainRiversRebuilt?.();
+  }
+
+  public captureUncarvedHeights(): Float32Array {
+    return this.heights.map((y, i) => y - this.riverCuts[i]);
+  }
+
+  public restoreUncarvedHeights(heights: Float32Array, seaFloorDepth: number): void {
+    this.updateSeaFloorDepth(seaFloorDepth);
+    this.heights.set(heights);
+    this.riverCuts.fill(0);
+    this.updateRockHeights(0, 0, N, N);
+    this.invalidateSaveCache();
   }
 
   private generateDefaultWorld(): void {
@@ -531,7 +786,10 @@ export class TerrainSystem {
   }
 
   public resetFlat(): void {
+    this.updateSeaFloorDepth(MAX_SEA_FLOOR_DEPTH);
     this.heights.fill(0);
+    this.riverCuts.fill(0);
+    this.recutTerrainRivers();
     this.tiles.fill(TerrainTileType.GRASS);
     this.markHeightsDirty(0, 0, N, N);
     this.markSplatDirty(0, 0, N - 1, N - 1);
@@ -627,9 +885,20 @@ export class TerrainSystem {
     attr.needsUpdate = true;
   }
 
-  public updateLod(camera: THREE.Vector3): void {
+  public updateLod(camera: THREE.Vector3, seaLevel: number | null = null): void {
+    if (seaLevel !== null && this.seaMaskRevision !== riverWorld.revision) {
+      this.seaMaskRevision = riverWorld.revision;
+      this.seaMaskHoles.length = 0;
+      for (const river of riverWorld.all()) {
+        const rect = riverWorld.rectOf(river);
+        if (rect) this.seaMaskHoles.push(rect);
+      }
+    }
     let tris = 0;
     for (let c = 0; c < this.chunkMeshes.length; c++) {
+      const mesh = this.chunkMeshes[c];
+      mesh.visible = seaLevel === null || !this.seaOccludesChunk(camera, seaLevel, mesh.geometry.boundingBox!);
+      if (!mesh.visible) continue;
       const cx = c % CHUNKS, cz = (c - cx) / CHUNKS;
       const x0 = cx * CHUNK - WORLD_HALF, z0 = cz * CHUNK - WORLD_HALF;
       const dx = Math.max(x0 - camera.x, 0, camera.x - (x0 + CHUNK));
@@ -638,32 +907,57 @@ export class TerrainSystem {
       let level = 0;
       while (level < this.lodDist.length && d > this.lodDist[level]) level++;
       const geo = this.chunkLods[c][level];
-      const mesh = this.chunkMeshes[c];
       if (mesh.geometry !== geo) mesh.geometry = geo;
       tris += geo.index!.count / 3;
     }
     this.lodTriangles = tris;
   }
 
+  private seaOccludesChunk(camera: THREE.Vector3, level: number, bounds: THREE.Box3): boolean {
+    const above = camera.y > level;
+    if (above ? bounds.max.y >= level - SEA_CLIP_CLEARANCE : bounds.min.y <= level + SEA_CLIP_CLEARANCE) return false;
+    if (this.seaMaskHoles.length === 0) return true;
+
+    // Project the chunk's bounds from the camera onto the sea plane. A river can punch a hole
+    // in the surface between the camera and the chunk, even when the chunk itself is well offshore.
+    const t0 = (level - camera.y) / (bounds.min.y - camera.y);
+    const t1 = (level - camera.y) / (bounds.max.y - camera.y);
+    const near = Math.min(t0, t1), far = Math.max(t0, t1);
+    const minX = bounds.min.x - camera.x, maxX = bounds.max.x - camera.x;
+    const minZ = bounds.min.z - camera.z, maxZ = bounds.max.z - camera.z;
+    const x0 = camera.x + minX * (minX < 0 ? far : near) + WORLD_HALF - ESTUARY_MASK_GUARD;
+    const x1 = camera.x + maxX * (maxX > 0 ? far : near) + WORLD_HALF + ESTUARY_MASK_GUARD;
+    const z0 = camera.z + minZ * (minZ < 0 ? far : near) + WORLD_HALF - ESTUARY_MASK_GUARD;
+    const z1 = camera.z + maxZ * (maxZ > 0 ? far : near) + WORLD_HALF + ESTUARY_MASK_GUARD;
+    for (const hole of this.seaMaskHoles) {
+      if (x0 <= hole.x1 && x1 >= hole.x0 && z0 <= hole.z1 && z1 >= hole.z0) return false;
+    }
+    return true;
+  }
+
   private uploadSplat(): void {
-    // The id texture's data *is* `tiles`: only the changed rows go to the GPU (a brush stroke is a
-    // few rows, not the whole 256 KB); a big rectangle (load, world reset) goes in one full upload
     const r = this.splatRect;
     // Snow-tile mask for the snow caps on trees, bushes and rocks (SnowCover)
     updateSnowMask(this.tiles, r.x0, r.z0, r.x1, r.z1);
-    const rows = r.z1 - r.z0 + 1;
-    if (this.splatFullPending || rows * (r.x1 - r.x0 + 1) > (N * N) / 4) {
-      this.tileTex.clearUpdateRanges();
+    // A changed tile can alter the curb of any of its eight neighbours.
+    const x0 = Math.max(0, r.x0 - 1), z0 = Math.max(0, r.z0 - 1);
+    const x1 = Math.min(N - 1, r.x1 + 1), z1 = Math.min(N - 1, r.z1 + 1);
+    writeTerrainTileRules(this.tileData, this.tiles, N, x0, z0, x1, z1);
+    if (this.splatFullPending || (r.z1 - r.z0 + 1) * (r.x1 - r.x0 + 1) > (N * N) / 4) {
       if (!this.splatFullPending) {
         this.splatB.clearUpdateRanges();
         this.splatB.needsUpdate = true;
       }
       this.splatFullPending = true;
+    }
+    if (this.tileFullPending || (z1 - z0 + 1) * (x1 - x0 + 1) > (N * N) / 4) {
+      this.tileTex.clearUpdateRanges();
+      this.tileFullPending = true;
     } else {
       // three.js reads update ranges as RGBA components (stride hard-coded to 4) even for this
-      // one-byte R8 texture: ranges are given x4 so they map back to texels
-      const count = (r.x1 - r.x0 + 1) * 4;
-      for (let z = r.z0; z <= r.z1; z++) this.tileTex.addUpdateRange((z * N + r.x0) * 4, count);
+      // RG8 texture: ranges are given x4 so they map back to texels.
+      const count = (x1 - x0 + 1) * 4;
+      for (let z = z0; z <= z1; z++) this.tileTex.addUpdateRange((z * N + x0) * 4, count);
     }
     this.tileTex.needsUpdate = true;
   }
@@ -780,26 +1074,29 @@ export class TerrainSystem {
 
   private createMaterial(): THREE.MeshLambertMaterial {
     const mat = new THREE.MeshLambertMaterial({ color: 0xffffff });
-    // Phones get a lighter fragment path: 2-3 fewer texture fetches and no snow glints
+    // Phones already use the cheaper surface shader at standard quality.
     const lite = isMobileDevice();
     if (lite) mat.defines = { TERRAIN_LITE: '' };
     mat.customProgramCacheKey = () => (lite ? 'terrain-lite' : 'terrain');
     const layers = {
       tGrass: createLayerTexture(TerrainTileType.GRASS),
       tLayers: createSurfaceArray(),
-      tRock: createRockTexture(),
+      tRock: getRockSurfaceTexture(),
     };
     this.grassLayer = layers.tGrass;
     // The sea bed past the map edge continues the sand (WaterSystem): its own 2D texture
     this.sandLayer = createLayerTexture(TerrainTileType.SAND_BEACH);
+    const [graniteShade, graniteBase] = ROCK_PALETTES.granite.colors;
+    const cliffTint = new THREE.Color(graniteShade).lerp(new THREE.Color(graniteBase), 0.55);
     mat.onBeforeCompile = (shader) => {
-      injectNightLights(shader, { perVertex: lite, ground: true });
+      injectNightLights(shader, { perVertex: lite, ground: true, playerShadow: true });
       Object.assign(shader.uniforms, this.uniforms, causticsUniforms, rippleSimUniforms, {
         tRiver: { value: riverWorld.texture },
         tTiles: { value: this.tileTex },
         tSplatB: { value: this.splatB },
         tPuddleMask: { value: this.puddleMaskTex },
         uWorldSize: { value: WORLD_SIZE },
+        uCliffTint: { value: cliffTint },
       });
       for (const [k, v] of Object.entries(layers)) shader.uniforms[k] = { value: v };
 
@@ -813,11 +1110,16 @@ export class TerrainSystem {
         .replace(
           '#include <common>',
           `#include <common>
+#if defined(QUALITY_VERTEX_LIGHTING) && !defined(TERRAIN_LITE)
+  #define TERRAIN_LITE
+#endif
 varying vec3 vTerrWorld;
 varying float vTerrUpY;
 varying vec3 vTerrN;
 varying float vShade;
 uniform sampler2D tGrass, tRock, tTiles, tSplatB, tRiver;
+uniform vec3 uCliffTint;
+${ROCK_SURFACE_TONE_GLSL}
 uniform highp sampler2DArray tLayers;
 ${SURFACE_GLSL}
 uniform float uWorldSize;
@@ -840,29 +1142,106 @@ float terrWaterY;
 ${CAUSTICS_GLSL}
 // Rock on steep slopes: triplanar, so it never smears down a cliff the way a top-down (XZ)
 // projection does. Side projections only fetch where they actually show.
-vec3 rockTriplanar(float scale) {
+vec3 rockCliffSample(vec2 uv, vec2 dx, vec2 dy, float variantMix) {
+  // Blend orientations of the same stone grain to soften repeats over broad cliffs.
+  const mat2 turn = mat2(0.85, 0.53, -0.53, 0.85) * 0.91;
+  if (variantMix >= 0.4) return textureGrad(tRock, turn * uv + vec2(0.57, 0.27), turn * dx, turn * dy).rgb;
+  vec3 a = textureGrad(tRock, uv, dx, dy).rgb;
+  if (variantMix <= -0.4) return a;
+  vec3 b = textureGrad(tRock, turn * uv + vec2(0.57, 0.27), turn * dx, turn * dy).rgb;
+  return mix(a, b, smoothstep(-0.4, 0.4, variantMix));
+}
+vec3 rockTriplanar(vec3 worldDX, vec3 worldDY) {
   vec3 w = abs(normalize(vTerrN));
   w = w * w * w * w;
   w /= w.x + w.y + w.z;
+  const float scale = 0.52;
   vec3 p = vTerrWorld * scale;
+  p += sin(vTerrWorld.zxy * 0.23 + vTerrWorld.yzx * 0.13 + sin(vTerrWorld.yzx * 0.091)) * vec3(0.13, 0.11, 0.15);
+  p += sin(vTerrWorld.yzx * 0.57 + vTerrWorld.zxy * 0.19) * 0.038;
+  float variantMix = sin(dot(vTerrWorld, vec3(0.21, 0.35, 0.17)) + sin(dot(vTerrWorld, vec3(0.09, -0.16, 0.27))))
+              + sin(dot(vTerrWorld, vec3(-0.35, 0.12, 0.23))) * 0.51;
+  vec3 dx = worldDX * scale;
+  vec3 dy = worldDY * scale;
   vec3 c = vec3(0.0);
-  if (w.y > 0.01) c += texture2D(tRock, p.xz).rgb * w.y;
-  if (w.x > 0.01) c += texture2D(tRock, p.zy + 0.37).rgb * w.x;
-  if (w.z > 0.01) c += texture2D(tRock, p.xy + 0.71).rgb * w.z;
-  return c;
+  float weight = 0.0;
+  if (w.y > 0.01) { c += rockCliffSample(p.xz, dx.xz, dy.xz, variantMix) * w.y; weight += w.y; }
+  if (w.x > 0.01) { c += rockCliffSample(p.zy + 0.37, dx.zy, dy.zy, variantMix) * w.x; weight += w.x; }
+  if (w.z > 0.01) { c += rockCliffSample(p.xy + 0.71, dx.xy, dy.xy, variantMix) * w.z; weight += w.z; }
+  return uCliffTint * rockSurfaceTone(c / weight);
 }
+#ifndef TERRAIN_LITE
+// Three neighbouring hex centres form a triangle. Each centre has a fixed transform:
+// both sides of a triangle edge use the same two samples there, so no seam can appear.
+vec3 terrHexColor(vec2 uv, vec2 dx, vec2 dy, int layer) {
+  vec2 skew = vec2(uv.x - uv.y * 0.5773503, uv.y * 1.1547005) * 0.81;
+  ivec2 cell = ivec2(floor(skew));
+  vec2 f = fract(skew);
+  bool upper = f.x + f.y > 1.0;
+  ivec2 corner = upper ? cell + ivec2(1) : cell;
+  vec3 w = upper ? vec3(f.x + f.y - 1.0, 1.0 - f.y, 1.0 - f.x)
+                 : vec3(1.0 - f.x - f.y, f.x, f.y);
+  // Emphasise the closest sample to keep the texture crisp inside each tile.
+  w *= w * w;
+  w /= w.x + w.y + w.z;
+  vec3 color = vec3(0.0);
+  for (int i = 0; i < 3; i++) {
+    ivec2 tile = i == 0 ? corner : cell + (i == 1 ? ivec2(1, 0) : ivec2(0, 1));
+    uint seed = uint(tile.x) * 0x8da6b343u ^ uint(tile.y) * 0xd8163841u ^ 0xcb1ab31fu;
+    seed = (seed ^ (seed >> 16u)) * 0x7feb352du;
+    seed = (seed ^ (seed >> 15u)) * 0x846ca68bu;
+    seed ^= seed >> 16u;
+    vec2 offset = vec2(float(seed & 1023u), float((seed >> 10u) & 1023u)) / 1024.0;
+    vec2 axis = (seed & 0x100000u) == 0u ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
+    axis *= (seed & 0x200000u) == 0u ? 1.0 : -1.0;
+    mat2 rotation = mat2(axis, vec2(-axis.y, axis.x));
+    vec2 p = rotation * uv + offset;
+    // Gradients follow the rotation, never the discontinuous tile ID or random offset.
+    vec2 gx = rotation * dx, gy = rotation * dy;
+    vec3 sampleColor = layer < 0 ? textureGrad(tGrass, p, gx, gy).rgb
+      : textureGrad(tLayers, vec3(p, float(layer)), gx, gy).rgb;
+    color += sampleColor * w[i];
+  }
+  return color;
+}
+#endif
+// Reflect into the procedural sky shared by ice and rain puddles.
+vec3 terrSkyReflection(vec3 ray, bool polished) {
+  float skyH = clamp(ray.y, 0.0, 1.0);
+  vec3 sky = mix(uPuddleSkyH, uPuddleSkyZ, sqrt(skyH));
+  vec2 cloudUv = ray.xz / (abs(ray.y) + 0.18);
+  float cloudN = sin(cloudUv.x * 3.1 + cloudUv.y * 1.7) * sin(cloudUv.y * 2.6 - cloudUv.x * 1.2);
+  float cloudEdge = polished ? 0.075 : 0.20;
+  float cloudMask = smoothstep(0.02 - cloudEdge, 0.02 + cloudEdge, cloudN + (uPuddleCloudCover - 0.5) * 0.45);
+  sky = mix(sky, mix(uPuddleCloudShade, uPuddleCloud, smoothstep(0.3, 0.9, skyH)), cloudMask * uPuddleCloudCover);
+  float sunReflection = pow(max(dot(ray, normalize(uPuddleSunDir)), 0.0), polished ? 192.0 : 96.0);
+  return sky + uPuddleSunColor * sunReflection * (polished ? 2.25 : 0.75);
+}
+${ICE_SURFACE_GLSL}
+vec3 terrSurfaceColor(vec2 uv, vec2 dx, vec2 dy, int id) {
+  bool lakeIce = id == ${TerrainTileType.LAKE_ICE};
+  if (lakeIce || id == ${TerrainTileType.ICE}) return terrIceColor(uv, dx, dy, float(T_LAYER[id]), lakeIce);
+#ifndef TERRAIN_LITE
+  if (T_HEX[id] > 0.5) return terrHexColor(uv, dx, dy, T_LAYER[id]);
+#endif
+  return textureGrad(tLayers, vec3(uv, float(T_LAYER[id])), dx, dy).rgb;
+}
+#ifndef TERRAIN_LITE
+${SNOW_GLINT_GLSL}
+#endif
 vec3 terrainColor() {
   vec2 suv = (vTerrWorld.xz + uWorldSize * 0.5) / uWorldSize;
   vec2 uv = vTerrWorld.xz * 0.5;
+  vec2 duvX = dFdx(uv), duvY = dFdy(uv);
+  vec3 worldDX = dFdx(vTerrWorld), worldDY = dFdy(vTerrWorld);
   // Local water: the sea, or a river's surface near its channel
   vec2 riverUv = (vTerrWorld.xz + uWorldSize * 0.5 + 0.5) / (uWorldSize + 1.0);
   vec3 river = texture2D(tRiver, riverUv).rgb;
   float estuarySand = river.b;
   float waterY = river.g > 0.5 ? max(uWaterLevel, river.r) : uWaterLevel;
   terrWaterY = waterY;
-  vec4 g = texture2D(tGrass, uv);
 #ifdef TERRAIN_LITE
-  // Phones: analytic border noise instead of a second grass fetch
+  // Analytic border noise instead of a second grass fetch
   float n = (sin(vTerrWorld.x * 0.37 + sin(vTerrWorld.z * 0.23) * 2.0) * sin(vTerrWorld.z * 0.41 + vTerrWorld.x * 0.11)) * 0.3;
 #else
   float n = texture2D(tGrass, vTerrWorld.xz * 0.061).a - 0.5;
@@ -883,15 +1262,32 @@ vec3 terrainColor() {
   ivec4 sIds = ivec4(0);
   vec4 sW = vec4(0.0);
   int sN = 0;
-  terrAddTile(terrTileAt(t0, tMax), (1.0 - tf.x) * (1.0 - tf.y), sIds, sW, sN);
-  terrAddTile(terrTileAt(t0 + ivec2(1, 0), tMax), tf.x * (1.0 - tf.y), sIds, sW, sN);
-  terrAddTile(terrTileAt(t0 + ivec2(0, 1), tMax), (1.0 - tf.x) * tf.y, sIds, sW, sN);
-  terrAddTile(terrTileAt(t0 + ivec2(1, 1), tMax), tf.x * tf.y, sIds, sW, sN);
-  vec3 c = g.rgb;
+  ivec2 a = terrTileAt(t0, tMax);
+  ivec2 b = terrTileAt(t0 + ivec2(1, 0), tMax);
+  ivec2 cTile = terrTileAt(t0 + ivec2(0, 1), tMax);
+  ivec2 d = terrTileAt(t0 + ivec2(1, 1), tMax);
+  ivec2 cell = tf.y < 0.5 ? (tf.x < 0.5 ? a : b) : (tf.x < 0.5 ? cTile : d);
+  int cellId = cell.x & ${PAVING_FLAG - 1};
+  bool paving = terrIsPaving(cell.x);
+  if (paving) {
+    // The curb and paving meet the cell boundary exactly.
+    sIds.x = cellId;
+    sW.x = 1.0;
+    sN = 1;
+  } else {
+    // Give the nearest unpaved surface any paving weight crossing its edge.
+    terrAddTile(terrIsPaving(a.x) ? cellId : a.x, (1.0 - tf.x) * (1.0 - tf.y), sIds, sW, sN);
+    terrAddTile(terrIsPaving(b.x) ? cellId : b.x, tf.x * (1.0 - tf.y), sIds, sW, sN);
+    terrAddTile(terrIsPaving(cTile.x) ? cellId : cTile.x, (1.0 - tf.x) * tf.y, sIds, sW, sN);
+    terrAddTile(terrIsPaving(d.x) ? cellId : d.x, tf.x * tf.y, sIds, sW, sN);
+  }
+  vec3 paintedColor = vec3(0.0);
+  float paintedCover = 0.0;
+  vec3 sandColor = vec3(0.0);
+  bool hasSandColor = false;
   // Weights of bare earth (rain darkens it, fallen snow melts on it) and of painted snow tiles
   float earthW = 0.0;
   float snowTileW = 0.0;
-  float iceW = 0.0;
   float mudW = 0.0;
   float puddleW = 0.0;
   if (sN > 0) {
@@ -912,8 +1308,6 @@ vec3 terrainColor() {
     // ground ones are renormalised among themselves: a snow / asphalt seam shows asphalt under the
     // thinning snow, never grass
     vec4 wt = sp * (cover / max(pSum, 1e-4));
-    vec2 duvX = dFdx(uv);
-    vec2 duvY = dFdy(uv);
     vec3 surf = vec3(0.0);
     float other = 0.0;
     for (int i = 0; i < 4; i++) {
@@ -922,17 +1316,27 @@ vec3 terrainColor() {
       if (w < 0.001) continue;
       int id = sIds[i];
       earthW += w * T_EARTH[id];
-      iceW += w * T_ICE[id];
       mudW += w * T_MUD[id];
       puddleW += w * T_PUDDLE[id];
       if (T_OVERLAY[id] > 0.5) {
         snowTileW += w;
         continue;
       }
-      surf += textureGrad(tLayers, vec3(uv, float(T_LAYER[id])), duvX, duvY).rgb * w;
+      vec3 layerColor = terrSurfaceColor(uv, duvX, duvY, id);
+      if (cell.y != 0) {
+        layerColor = terrCurb(layerColor, id, cell.y, fract(tp + 0.5), uv, duvX, duvY);
+      }
+      if (id == ${TerrainTileType.SAND_BEACH}) {
+        sandColor = layerColor;
+        hasSandColor = true;
+      }
+      surf += layerColor * w;
       other += w;
     }
-    if (other > 0.001) c = mix(c, surf / other, cover);
+    if (other > 0.001) {
+      paintedColor = surf / other;
+      paintedCover = cover;
+    }
   }
   // Sandy shore by the sea and in estuaries, a narrow gravel strip along rivers upstream
   float riverBank = smoothstep(0.35, 0.75, river.g) * smoothstep(0.12, 0.45, waterY - uWaterLevel) * (1.0 - estuarySand);
@@ -940,16 +1344,24 @@ vec3 terrainColor() {
   // floodplains that happen to sit just above the water stay grass
   float beach = mix(1.0 - smoothstep(waterY + 0.15, waterY + 0.55, vTerrWorld.y),
     (1.0 - smoothstep(waterY + 0.08, waterY + 0.32, vTerrWorld.y)) * smoothstep(0.8, 0.97, river.g), riverBank);
-  // Painted sand is already part of the surface blend above; the shore adds sand on top
-  if (beach > 0.001) c = mix(c, texture(tLayers, vec3(uv, ${SAND_LAYER}.0)).rgb, beach);
-  float rock = smoothstep(0.8, 0.62, vTerrUpY);
-  if (rock > 0.001) c = mix(c, rockTriplanar(0.5), rock);
-  // Ice: a cold sky sheen, strongest at grazing angles (a cheap Fresnel instead of a reflection)
-  if (iceW > 0.001) {
-    float iceFres = 1.0 - max(dot(normalize(cameraPosition - vTerrWorld), normalize(vTerrN)), 0.0);
-    iceFres *= iceFres * iceFres;
-    c = mix(c, vec3(0.78, 0.88, 1.0), iceW * (1.0 - rock) * (0.1 + iceFres * 0.6));
+  float bedSand = smoothstep(0.0, 0.08, waterY - vTerrWorld.y) * smoothstep(0.0, 0.8, river.g);
+  if (!hasSandColor && (beach > 0.001 || bedSand > 0.0)) {
+    sandColor = terrSurfaceColor(uv, duvX, duvY, ${TerrainTileType.SAND_BEACH});
   }
+  // Skip the grass fetches where it is fully covered by a painted surface or shore sand.
+  vec3 c = paintedColor;
+  if (paintedCover < 1.0 && beach < 1.0) {
+#ifdef TERRAIN_LITE
+    vec3 grassColor = textureGrad(tGrass, uv, duvX, duvY).rgb;
+#else
+    vec3 grassColor = terrHexColor(uv, duvX, duvY, -1);
+#endif
+    c = mix(grassColor, paintedColor, paintedCover);
+  }
+  // Painted sand is already part of the surface blend above; the shore adds sand on top
+  if (beach > 0.001) c = mix(c, sandColor, beach);
+  float rock = 1.0 - smoothstep(0.62, 0.8, vTerrUpY);
+  if (rock > 0.001) c = mix(c, rockTriplanar(worldDX, worldDY), rock);
   // Damp soil: watered fields, and in the rain every patch of bare earth (the dirt layer) as one
   // surface; dark wet earth, a little mottled, under the snow
   // splatB.a: ground under a roof (greenhouse, house) stays dry in the rain and gets no snow
@@ -957,10 +1369,14 @@ vec3 terrainColor() {
   float roofed = wetDry.y;
   float wet = max(wetDry.x, uRainWet * earthW * (1.0 - roofed));
   if (wet > 0.004) c = mix(c, vec3(0.0123, 0.0052, 0.003), wet * (0.82 + 0.36 * n));
-  // The CPU-built mask marks concave basins from terrain heights; read it only while wet.
-  float autoPool = 0.0;
-  if (uPuddleFill > 0.01) autoPool = texture2D(tPuddleMask, suv).r * (1.0 - roofed) * smoothstep(0.02, 0.18, uPuddleFill);
-  puddleW = max(puddleW, autoPool);
+  // Clip both painted and natural pools at the local shoreline, including blended tile edges.
+  if (vTerrWorld.y <= waterY + ${PUDDLE_SHORE_CLEARANCE}) {
+    puddleW = 0.0;
+  } else if (uPuddleFill > 0.01) {
+    // The CPU-built mask marks concave basins from terrain heights; read it only while wet.
+    float autoPool = texture2D(tPuddleMask, suv).r * (1.0 - roofed) * smoothstep(0.02, 0.18, uPuddleFill);
+    puddleW = max(puddleW, autoPool);
+  }
   // Mud and puddle beds: footprints pressed in (dark, wet hollows), and a wet sheen of the sky,
   // brighter at grazing angles and in the rain
   float soft = (mudW + puddleW) * (1.0 - rock);
@@ -1005,17 +1421,7 @@ vec3 terrainColor() {
       vec3 viewW = normalize(cameraPosition - vTerrWorld);
       float fresW = 1.0 - max(dot(viewW, nW), 0.0);
       fresW *= fresW;
-      // Reflect the view ray into the procedural sky. Two broad hashed cloud bands mimic the
-      // sky dome at almost no cost; no screen-space reflection or extra render target is needed.
-      vec3 reflectW = reflect(-viewW, nW);
-      float skyH = clamp(reflectW.y, 0.0, 1.0);
-      vec3 skyW = mix(uPuddleSkyH, uPuddleSkyZ, pow(skyH, 0.5));
-      vec2 cloudUv = reflectW.xz / max(0.18, abs(reflectW.y) + 0.18);
-      float cloudN = sin(cloudUv.x * 3.1 + cloudUv.y * 1.7) * sin(cloudUv.y * 2.6 - cloudUv.x * 1.2);
-      float cloudMask = smoothstep(-0.18, 0.22, cloudN + (uPuddleCloudCover - 0.5) * 0.45);
-      skyW = mix(skyW, mix(uPuddleCloudShade, uPuddleCloud, smoothstep(0.3, 0.9, skyH)), cloudMask * uPuddleCloudCover);
-      float sunReflection = pow(max(dot(reflectW, normalize(uPuddleSunDir)), 0.0), 96.0);
-      skyW += uPuddleSunColor * sunReflection * 0.75;
+      vec3 sky = terrSkyReflection(reflect(-viewW, nW), false);
       float ripple = 0.0;
       // Drawn rain rings only where the simulation isn't running (it drops its own)
       if (uRainFall > 0.02 && simOn < 0.999) {
@@ -1034,7 +1440,6 @@ vec3 terrainColor() {
       }
       float simShade = clamp(dot(simG, vec2(0.55, 0.45)) * 0.6, -0.35, 0.35);
       // (linear colours: the sky's reflection is dimmer than it looks in sRGB)
-      vec3 sky = skyW;
       vec3 waterC = mix(c * 0.72, sky, 0.16 + fresW * 0.34) + sky * (ripple * 0.28 + simShade * 0.3);
       waterC = max(waterC, vec3(0.0));
       // Keep the ground clearly visible through shallow water; reflection stays a soft highlight.
@@ -1047,7 +1452,11 @@ vec3 terrainColor() {
   // Fallen snow from the weather: the drift noise decides where it settles first, so a light
   // dusting shows as patches that join up as it deepens (no extra texture fetches)
   // Bare earth (fields, dirt paths) stays dark: the snow melts on tilled soil and trodden tracks
-  float snowW = uSnowCover > 0.001 ? max(snowTileW, smoothstep(0.0, 0.3, uSnowCover * 1.6 - 0.55 + n * 1.2) * (1.0 - earthW) * (1.0 - roofed)) : snowTileW;
+  // Paving and asphalt stay clear up to the cell edge, including overlap from painted snow.
+  float snowW = 0.0;
+  if (!paving && cellId != ${TerrainTileType.ASPHALT_ROAD}) {
+    snowW = uSnowCover > 0.001 ? max(snowTileW, smoothstep(0.0, 0.3, uSnowCover * 1.6 - 0.55 + n * 1.2) * (1.0 - earthW) * (1.0 - roofed)) : snowTileW;
+  }
   if (snowW > 0.001) {
     float sw = snowW * (1.0 - rock) * smoothstep(waterY + 0.05, waterY + 0.35, vTerrWorld.y);
     float drift = clamp(n * 2.2 + 0.5, 0.0, 1.0);
@@ -1058,16 +1467,7 @@ vec3 terrainColor() {
     vec3 sTex = texture(tLayers, vec3(uv * 0.5, ${SNOW_LAYER}.0)).rgb;
     vec3 snow = mix(vec3(0.74, 0.82, 0.93), vec3(1.0, 1.0, 1.02), drift) * mix(0.93, 1.04, sTex.g);
     snow = mix(snow, vec3(0.70, 0.78, 0.90), smoothstep(0.97, 0.75, vTerrUpY) * 0.5);
-    // Fine crystal grid (~3.5cm cells); each glint is a small round dot, not the whole cell
-    vec2 gp = vTerrWorld.xz * 28.0;
-    vec2 cell = floor(gp);
-    float h = fract(sin(dot(cell, vec2(127.1, 311.7))) * 43758.5453);
-    vec2 off = vec2(h, fract(h * 17.31)) * 0.5 + 0.25;
-    float dotM = smoothstep(0.3, 0.1, length(fract(gp) - off));
-    vec3 toCam = cameraPosition - vTerrWorld;
-    float tw = fract(sin(dot(cell + floor(toCam.xz * 2.5 + toCam.y), vec2(269.5, 183.3))) * 17853.13);
-    float glint = step(0.9, h) * step(0.6, tw) * dotM * smoothstep(28.0, 5.0, length(toCam));
-    snow += glint * 1.1;
+    snow += snowCrystalGlint(vTerrWorld);
 #endif
     // Footprints: trodden snow is packed down and sits in shadow (one fetch, only near the player)
     vec2 stD = abs(vTerrWorld.xz - uSnowTrailC);
@@ -1078,9 +1478,8 @@ vec3 terrainColor() {
     }
     c = mix(c, snow, sw);
   }
-  // Use the sea's sand layer and world-space scale for submerged channels and lakes.
-  float bedSand = smoothstep(0.0, 0.08, waterY - vTerrWorld.y) * smoothstep(0.0, 0.8, river.g);
-  if (bedSand > 0.0) c = mix(c, texture(tLayers, vec3(uv, ${SAND_LAYER}.0)).rgb, bedSand);
+  // Submerged channels and lakes use the same sand sample as the shore and painted sand.
+  if (bedSand > 0.0) c = mix(c, sandColor, bedSand);
   c *= mix(1.0, 0.62, smoothstep(waterY, waterY - 1.5, vTerrWorld.y));
   return c;
 }`
@@ -1094,7 +1493,7 @@ vec3 terrainColor() {
             'reflectedLight.directDiffuse *= causticsSun(vTerrWorld, terrWaterY, vTerrUpY);'
         );
     };
-    return mat;
+    return withVertexLightingQuality(mat);
   }
 
   // ---------------------------------------------------------------- physics
@@ -1123,12 +1522,28 @@ vec3 terrainColor() {
       );
     }
     this.physicsDirtyChunks.clear();
+    const bounds = this.pendingColliderBounds;
+    this.pendingColliderBounds = null;
+    if (bounds) {
+      this.physics.onStaticGeometryChanged?.(
+        bounds.x0 - WORLD_HALF - 1, bounds.z0 - WORLD_HALF - 1,
+        bounds.x1 - WORLD_HALF + 1, bounds.z1 - WORLD_HALF + 1,
+      );
+    }
   }
 
   /** Sea bed under the open sea, and invisible walls far out in it so nothing leaves the world. */
   private createWorldBounds(): void {
     const s = WORLD_LIMIT * 2;
-    this.physics.createStaticBox(new THREE.Vector3(0, SEA_BED_TOP - 0.5, 0), new THREE.Vector3(s, 1, s));
+    const width = WORLD_LIMIT - WORLD_HALF;
+    const center = WORLD_HALF + width / 2;
+    const bedY = this.seaFloorY - SEA_BED_COLLIDER_OFFSET - 0.5;
+    for (const side of [-1, 1]) {
+      this.seaBedBodies.push(
+        this.physics.createStaticBox(new THREE.Vector3(0, bedY, side * center), new THREE.Vector3(s, 1, width)).body,
+        this.physics.createStaticBox(new THREE.Vector3(side * center, bedY, 0), new THREE.Vector3(width, 1, WORLD_SIZE)).body,
+      );
+    }
     const h = 60;
     const t = 1;
     const walls: [number, number, number, number][] = [
@@ -1165,10 +1580,10 @@ vec3 terrainColor() {
   private encode(): TerrainSaveData {
     const base = TerrainSystem.base();
     const dh = new Int16Array(V * V);
-    for (let i = 0; i < dh.length; i++) dh[i] = Math.round(this.heights[i] * 100) - base.heights[i];
+    for (let i = 0; i < dh.length; i++) dh[i] = Math.round((this.heights[i] - this.riverCuts[i]) * 100) - base.heights[i];
     const dt = new Int16Array(N * N);
     for (let i = 0; i < dt.length; i++) dt[i] = this.tiles[i];
-    return { size: N, enc: 'd2', heights: rleEncode(dh), tiles: rleEncode(dt) };
+    return { size: N, enc: 'd2', heights: rleEncode(dh), tiles: rleEncode(dt), seaFloorDepth: this.seaFloorDepth };
   }
 
   /** True when the last load placed an older, smaller world in the island's centre. */
@@ -1211,6 +1626,9 @@ vec3 terrainColor() {
     } else {
       return;
     }
+    this.updateSeaFloorDepth(data.seaFloorDepth ?? MAX_SEA_FLOOR_DEPTH);
+    this.riverCuts.fill(0);
+    this.recutTerrainRivers();
     this.markHeightsDirty(0, 0, N, N);
     this.markSplatDirty(0, 0, N - 1, N - 1);
     this.commit();
@@ -1323,12 +1741,12 @@ const SURFACE_TILES = (Object.keys(TILE_DEFINITIONS).map(Number) as TerrainTileT
  * Shader traits per surface type. `jitter`: how the border noise pushes this layer's share
  * (neighbouring types with opposite signs make the seam between them ragged; defaults cycle
  * through +-0.45 / +-0.3). `earth`: bare soil, darkened by rain, fallen snow melts on it.
- * `overlay`: laid over the other surfaces afterwards with its own look (snow). `ice`: a glossy sheen. `mud`: wet sheen and footprints. `puddle`: like mud, plus water that
+ * `overlay`: laid over the other surfaces afterwards with its own look (snow). `mud`: wet sheen and footprints. `puddle`: like mud, plus water that
  * fills and dries with the rain. A new type needs
  * only a TerrainTileType + TILE_DEFINITIONS entry (+ a pattern in createLayerTexture); add it here
  * only if it needs one of these traits.
  */
-const SURFACE_TRAITS: Partial<Record<TerrainTileType, { jitter?: number; earth?: boolean; overlay?: boolean; ice?: boolean; mud?: boolean; puddle?: boolean }>> = {
+const SURFACE_TRAITS: Partial<Record<TerrainTileType, { jitter?: number; earth?: boolean; overlay?: boolean; mud?: boolean; puddle?: boolean }>> = {
   [TerrainTileType.DIRT_ROAD]: { jitter: 0.45, earth: true },
   [TerrainTileType.ASPHALT_ROAD]: { jitter: -0.45 },
   [TerrainTileType.STONE_COBBLE]: { jitter: 0.3 },
@@ -1339,13 +1757,12 @@ const SURFACE_TRAITS: Partial<Record<TerrainTileType, { jitter?: number; earth?:
   [TerrainTileType.LIMESTONE_PAVERS]: { jitter: 0.12 },
   [TerrainTileType.SAND_BEACH]: { jitter: -0.3 },
   [TerrainTileType.SNOW]: { jitter: 0, overlay: true },
-  [TerrainTileType.ICE]: { ice: true },
   [TerrainTileType.MUD]: { earth: true, mud: true },
   [TerrainTileType.PUDDLE]: { earth: true, puddle: true },
 };
 
-const SAND_LAYER = SURFACE_TILES.indexOf(TerrainTileType.SAND_BEACH);
 const SNOW_LAYER = SURFACE_TILES.indexOf(TerrainTileType.SNOW);
+const CURB_LAYER = SURFACE_TILES.length;
 
 /** GLSL lookup tables indexed by tile id (layer, jitter, traits) and the tile fetch helpers. */
 const SURFACE_GLSL = (() => {
@@ -1354,9 +1771,11 @@ const SURFACE_GLSL = (() => {
   const jitter: number[] = new Array(count).fill(0);
   const earth: number[] = new Array(count).fill(0);
   const overlay: number[] = new Array(count).fill(0);
-  const ice: number[] = new Array(count).fill(0);
   const mud: number[] = new Array(count).fill(0);
   const puddle: number[] = new Array(count).fill(0);
+  const hex: number[] = new Array(count).fill(0);
+  const curbLayer: number[] = new Array(count).fill(-1);
+  PAVING_TYPES.forEach((type, i) => { curbLayer[type] = CURB_LAYER + i; });
   const cycle = [0.45, -0.45, 0.3, -0.3];
   SURFACE_TILES.forEach((t, i) => {
     const tr = SURFACE_TRAITS[t] ?? {};
@@ -1364,9 +1783,9 @@ const SURFACE_GLSL = (() => {
     jitter[t] = tr.jitter ?? cycle[i % cycle.length];
     earth[t] = tr.earth ? 1 : 0;
     overlay[t] = tr.overlay ? 1 : 0;
-    ice[t] = tr.ice ? 1 : 0;
     mud[t] = tr.mud ? 1 : 0;
     puddle[t] = tr.puddle ? 1 : 0;
+    hex[t] = GRASSY_TILES.has(t) || tr.earth || t === TerrainTileType.SAND_BEACH ? 1 : 0;
   });
   const f = (v: number[]) => v.map((x) => x.toFixed(3)).join(', ');
   return `
@@ -1375,11 +1794,60 @@ const int T_LAYER[${count}] = int[${count}](${layer.join(', ')});
 const float T_JITTER[${count}] = float[${count}](${f(jitter)});
 const float T_EARTH[${count}] = float[${count}](${f(earth)});
 const float T_OVERLAY[${count}] = float[${count}](${f(overlay)});
-const float T_ICE[${count}] = float[${count}](${f(ice)});
 const float T_MUD[${count}] = float[${count}](${f(mud)});
 const float T_PUDDLE[${count}] = float[${count}](${f(puddle)});
-int terrTileAt(ivec2 p, ivec2 tMax) {
-  return int(texelFetch(tTiles, clamp(p, ivec2(0), tMax), 0).r * 255.0 + 0.5);
+const int T_CURB_LAYER[${count}] = int[${count}](${curbLayer.join(', ')});
+#ifndef TERRAIN_LITE
+const float T_HEX[${count}] = float[${count}](${f(hex)});
+#endif
+ivec2 terrTileAt(ivec2 p, ivec2 tMax) {
+  return ivec2(texelFetch(tTiles, clamp(p, ivec2(0), tMax), 0).rg * 255.0 + 0.5);
+}
+bool terrIsPaving(int tileCode) {
+  return (tileCode & ${PAVING_FLAG}) != 0;
+}
+vec3 terrCurb(vec3 base, int id, int mask, vec2 p, vec2 stoneUv, vec2 dx, vec2 dy) {
+  const float width = 0.17;
+  const float shadowReach = 0.055;
+  bool west = p.x < 0.5;
+  bool north = p.y < 0.5;
+  vec2 q = vec2(west ? p.x : 1.0 - p.x, north ? p.y : 1.0 - p.y);
+  bool sideX = (mask & (west ? 8 : 2)) != 0;
+  bool sideZ = (mask & (north ? 1 : 4)) != 0;
+  int insideCorner = north ? (west ? 16 : 32) : (west ? 128 : 64);
+  bool concave = (mask & insideCorner) != 0;
+  float ex = sideX ? q.x : 1.0;
+  float ez = sideZ ? q.y : 1.0;
+  float faceDist = concave ? length(q) : min(ex, ez);
+  float dist = faceDist;
+  // The texture repeats every two metres; convert its gradients back to cell units for AA.
+  float aa = clamp(max(length(dx), length(dy)) * 1.10, 0.002, width * 0.45);
+
+  bool convex = sideX && sideZ;
+  const float block = 1.0 / 3.0;
+  if (convex && max(q.x, q.y) < block) {
+    // A single rounded corner block, tangent to the two straight runs.
+    dist = block - length(max(vec2(block) - q, vec2(0.0)));
+  }
+  if (dist >= width + max(aa, shadowReach)) return base;
+  // Reuse the curb contour so the falloff follows both kinds of corner.
+  float contactShade = 1.0 - smoothstep(0.0, shadowReach, dist - width);
+  base *= 1.0 - 0.24 * contactShade;
+  if (dist >= width + aa) return base;
+  float alpha = 1.0 - smoothstep(width - aa, width + aa, dist);
+  float along = sideX ? p.y : p.x;
+  float jointDist = abs(fract(along * 3.0 + 0.5) - 0.5) * block;
+  if (convex) jointDist = abs(max(q.x, q.y) - block);
+  if (concave) jointDist = min(q.x, q.y);
+  float joint = 1.0 - smoothstep(0.003, 0.010 + aa * 0.45, jointDist);
+  joint *= 1.0 - smoothstep(0.030, 0.095, aa);
+  float outerShade = 1.0 - smoothstep(0.0, 0.023, faceDist);
+  float innerShade = smoothstep(width - 0.032, width, dist);
+  float rim = smoothstep(0.008, 0.030, faceDist) * (1.0 - smoothstep(0.030, 0.062, faceDist));
+  // World-space UVs never flip or rotate on the corner diagonal.
+  vec3 stone = textureGrad(tLayers, vec3(stoneUv, float(T_CURB_LAYER[id])), dx, dy).rgb;
+  stone *= 1.0 + 0.11 * rim - 0.13 * outerShade - 0.17 * innerShade - 0.30 * joint;
+  return mix(base, stone, alpha);
 }
 // Accumulates a cell's bilinear weight per distinct surface (grass and unknown ids are skipped)
 void terrAddTile(int id, float w, inout ivec4 ids, inout vec4 ws, inout int cnt) {
@@ -1404,14 +1872,26 @@ void terrAddTile(int id, float w, inout ivec4 ids, inout vec4 ws, inout int cnt)
 function createSurfaceArray(): THREE.DataArrayTexture {
   const size = 128;
   const layerBytes = size * size * 4;
-  const data = new Uint8Array(layerBytes * SURFACE_TILES.length);
+  const layerCount = CURB_LAYER + PAVING_TYPES.length;
+  const data = new Uint8Array(layerBytes * layerCount);
+  const detailCanvas = document.createElement('canvas');
+  detailCanvas.width = detailCanvas.height = size;
+  const detail = detailCanvas.getContext('2d')!;
   SURFACE_TILES.forEach((t, i) => {
+    if (isIceTile(t)) {
+      data.set(bakeIceSurface(size, t === TerrainTileType.LAKE_ICE), i * layerBytes);
+      return;
+    }
     const tex = createLayerTexture(t);
     const canvas = tex.image as HTMLCanvasElement;
     data.set(canvas.getContext('2d')!.getImageData(0, 0, size, size).data, i * layerBytes);
     tex.dispose();
   });
-  const arr = new THREE.DataArrayTexture(data, size, size, SURFACE_TILES.length);
+  PAVING_TYPES.forEach((type, i) => {
+    paintCurbTexture(detail, size, type);
+    data.set(detail.getImageData(0, 0, size, size).data, (CURB_LAYER + i) * layerBytes);
+  });
+  const arr = new THREE.DataArrayTexture(data, size, size, layerCount);
   arr.format = THREE.RGBAFormat;
   arr.type = THREE.UnsignedByteType;
   arr.colorSpace = THREE.SRGBColorSpace;
@@ -1453,42 +1933,11 @@ function createLayerTexture(type: TerrainTileType): THREE.CanvasTexture {
     ctx.ellipse(x, y, rx, ry, rot, 0, Math.PI * 2);
     ctx.fill();
   };
-  /** Small reusable beveled paver. Shapes are repeated over texture borders for seamless tiling. */
-  const drawPaver = (x: number, y: number, w: number, h: number, tone: string, angle = 0) => {
-    wrapShape(x, y, () => {
-      ctx.rotate(angle);
-      ctx.globalAlpha = 1;
-      ctx.fillStyle = def.borderColor;
-      ctx.fillRect(-w / 2, -h / 2, w, h);
-      const pad = Math.max(1.5, Math.min(w, h) * 0.08);
-      const grad = ctx.createLinearGradient(0, -h / 2, 0, h / 2);
-      grad.addColorStop(0, def.accentColor);
-      grad.addColorStop(0.16, tone);
-      grad.addColorStop(0.86, tone);
-      grad.addColorStop(1, def.secondaryColor);
-      ctx.fillStyle = grad;
-      ctx.fillRect(-w / 2 + pad, -h / 2 + pad, w - pad * 2, h - pad * 2);
-      ctx.globalAlpha = 0.22;
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(-w / 2 + pad + 1, -h / 2 + pad + 1);
-      ctx.lineTo(w / 2 - pad - 1, -h / 2 + pad + 1);
-      ctx.stroke();
-    });
-  };
-
   switch (type) {
     case TerrainTileType.GRASS:
     case TerrainTileType.FLOWER_GRASS: {
-      // The flowered meadow repeats the base's blades stroke for stroke (same seed and colours),
-      // so its border against plain grass never shows: only the flowers differ
-      seed = TerrainTileType.GRASS * 9973 + 17;
-      for (let i = 0; i < 2200; i++) {
-        ctx.fillStyle = rnd() < 0.5 ? def.secondaryColor : def.accentColor;
-        ctx.globalAlpha = 0.35 + rnd() * 0.4;
-        wrapRect(rnd() * size, rnd() * size, 2, 4 + rnd() * 4);
-      }
+      // The flowered meadow uses the same base as grass so only the flowers differ.
+      paintGroundSurface(ctx, size, 'grass');
       if (type === TerrainTileType.FLOWER_GRASS) {
         // Small white five-petal flowers with a yellow eye, a few alone, most in loose clusters
         seed = type * 9973 + 17;
@@ -1517,204 +1966,21 @@ function createLayerTexture(type: TerrainTileType): THREE.CanvasTexture {
       }
       break;
     }
+    case TerrainTileType.SAND_BEACH:
+      paintGroundSurface(ctx, size, 'sand');
+      break;
+    case TerrainTileType.DIRT_ROAD:
+      paintGroundSurface(ctx, size, 'dirt');
+      break;
     case TerrainTileType.STONE_COBBLE:
-      for (let y = 0; y < 8; y++) {
-        for (let x = 0; x < 8; x++) {
-          ctx.fillStyle = rnd() < 0.5 ? def.secondaryColor : def.accentColor;
-          ctx.globalAlpha = 1;
-          const off = y % 2 ? 16 : 0;
-          wrapRect(x * 32 + off + 2, y * 32 + 2, 28, 28);
-        }
-      }
+    case TerrainTileType.SIDEWALK_PAVERS:
+    case TerrainTileType.CLINKER_HERRINGBONE:
+    case TerrainTileType.GRANITE_SETTS:
+    case TerrainTileType.SANDSTONE_FLAGSTONE:
+    case TerrainTileType.LIMESTONE_PAVERS:
+      paintPavingTexture(ctx, size, type);
       break;
 
-    case TerrainTileType.SIDEWALK_PAVERS: {
-      // Mid-sized rectangular concrete slabs in a staggered running bond.
-      const tones = ['#92989e', '#7d848b', '#a1a7ad', '#858c93', '#737b82'];
-      for (let row = -1; row < 9; row++) {
-        const y = row * 32 + 16;
-        const offset = (row & 1) ? 32 : 0;
-        for (let col = -1; col < 6; col++) {
-          const x = col * 64 + offset + 32;
-          drawPaver(x, y, 61, 29, tones[(((row & 7) * 3 + (col & 3) * 2) % tones.length)]);
-        }
-      }
-      break;
-    }
-
-    case TerrainTileType.CLINKER_HERRINGBONE: {
-      // True 90-degree herringbone: 2:1 bricks occupy pairs of 16 px cells.
-      // This 4x4 domino motif repeats every 64 px in both axes.
-      const tones = ['#bd674b', '#a95139', '#c87859', '#91422f', '#b45a40', '#d0805e'];
-      const motif: { x: number; y: number; vertical: boolean }[] = [
-        { x: 16, y: 8, vertical: false },
-        { x: 40, y: 16, vertical: true },
-        { x: 56, y: 16, vertical: true },
-        { x: 8, y: 32, vertical: true },
-        { x: 24, y: 32, vertical: true },
-        { x: 48, y: 40, vertical: false },
-        { x: 16, y: 56, vertical: false },
-        { x: 48, y: 56, vertical: false },
-      ];
-      for (let row = -1; row < 5; row++) {
-        for (let col = -1; col < 5; col++) {
-          motif.forEach((brick, i) => {
-            const x = col * 64 + brick.x;
-            const y = row * 64 + brick.y;
-            const tone = tones[(((row & 3) * 5 + (col & 3) * 3 + i) % tones.length)];
-            drawPaver(x, y, brick.vertical ? 13 : 29, brick.vertical ? 29 : 13, tone);
-          });
-        }
-      }
-      // Fine clay flecks keep large painted areas from reading as a flat checkerboard.
-      for (let i = 0; i < 240; i++) {
-        ctx.globalAlpha = 0.12 + rnd() * 0.18;
-        ctx.fillStyle = rnd() < 0.5 ? '#f0ad86' : '#4d281f';
-        wrapRect(rnd() * size, rnd() * size, 1 + rnd() * 2, 1);
-      }
-      break;
-    }
-
-    case TerrainTileType.GRANITE_SETTS: {
-      // Dense, slightly irregular split-granite setts with dark joints and chipped corners.
-      const tones = ['#70767c', '#555b62', '#858b91', '#646a71', '#4f555c', '#777d83'];
-      ctx.fillStyle = def.borderColor;
-      ctx.fillRect(0, 0, size, size);
-      for (let row = 0; row < 8; row++) {
-        for (let col = 0; col < 8; col++) {
-          // Stones on the repeat seam are duplicated by wrapShape for perfect tiling.
-          const cx = col * 32;
-          const cy = row * 32;
-          const w = 27 + rnd() * 3;
-          const h = 27 + rnd() * 3;
-          const cut = 3 + rnd() * 3;
-          const tone = tones[(rnd() * tones.length) | 0];
-          wrapShape(cx, cy, () => {
-            ctx.globalAlpha = 1;
-            ctx.fillStyle = '#24282d';
-            ctx.beginPath();
-            ctx.moveTo(-w / 2 + cut, -h / 2);
-            ctx.lineTo(w / 2 - cut * 0.7, -h / 2 + 1);
-            ctx.lineTo(w / 2, -h / 2 + cut);
-            ctx.lineTo(w / 2 - 1, h / 2 - cut);
-            ctx.lineTo(w / 2 - cut, h / 2);
-            ctx.lineTo(-w / 2 + cut * 0.5, h / 2 - 1);
-            ctx.lineTo(-w / 2, h / 2 - cut);
-            ctx.lineTo(-w / 2 + 1, -h / 2 + cut);
-            ctx.closePath();
-            ctx.fill();
-            ctx.fillStyle = tone;
-            ctx.globalAlpha = 0.96;
-            ctx.beginPath();
-            ctx.moveTo(-w / 2 + cut + 1, -h / 2 + 2);
-            ctx.lineTo(w / 2 - cut, -h / 2 + 2);
-            ctx.lineTo(w / 2 - 2, -h / 2 + cut + 1);
-            ctx.lineTo(w / 2 - 2, h / 2 - cut);
-            ctx.lineTo(w / 2 - cut, h / 2 - 2);
-            ctx.lineTo(-w / 2 + cut + 1, h / 2 - 2);
-            ctx.lineTo(-w / 2 + 2, h / 2 - cut);
-            ctx.lineTo(-w / 2 + 2, -h / 2 + cut + 1);
-            ctx.closePath();
-            ctx.fill();
-            ctx.globalAlpha = 0.25;
-            ctx.strokeStyle = '#e0e4e7';
-            ctx.lineWidth = 1;
-            ctx.beginPath();
-            ctx.moveTo(-w / 2 + cut + 4, -h / 2 + 3);
-            ctx.lineTo(w / 2 - cut - 3, -h / 2 + 3);
-            ctx.stroke();
-          });
-        }
-      }
-      break;
-    }
-
-    case TerrainTileType.SANDSTONE_FLAGSTONE: {
-      // Large organic sandstone slabs with softly fractured edges and sandy joints.
-      const tones = ['#c0a77e', '#aa906a', '#d0b68d', '#9e8663', '#b79c73', '#d7c198'];
-      ctx.fillStyle = '#746047';
-      ctx.fillRect(0, 0, size, size);
-      for (let row = 0; row < 4; row++) {
-        for (let col = 0; col < 4; col++) {
-          const cx = col * 64;
-          const cy = row * 64;
-          const tone = tones[(rnd() * tones.length) | 0];
-          const points: [number, number][] = [];
-          const radius = 27 + rnd() * 3;
-          for (let i = 0; i < 8; i++) {
-            const angle = (i / 8) * Math.PI * 2 + (rnd() - 0.5) * 0.22;
-            const r = radius * (0.86 + rnd() * 0.14);
-            points.push([Math.cos(angle) * r, Math.sin(angle) * r]);
-          }
-          wrapShape(cx, cy, () => {
-            ctx.globalAlpha = 1;
-            ctx.fillStyle = '#5c4a36';
-            ctx.beginPath();
-            points.forEach(([x, y], i) => i ? ctx.lineTo(x + 1, y + 1) : ctx.moveTo(x + 1, y + 1));
-            ctx.closePath();
-            ctx.fill();
-            const grad = ctx.createLinearGradient(-30, -28, 28, 28);
-            grad.addColorStop(0, def.accentColor);
-            grad.addColorStop(0.38, tone);
-            grad.addColorStop(1, def.secondaryColor);
-            ctx.fillStyle = grad;
-            ctx.beginPath();
-            points.forEach(([x, y]) => ctx.lineTo(x, y));
-            ctx.closePath();
-            ctx.fill();
-            ctx.globalAlpha = 0.2;
-            ctx.strokeStyle = '#fff0d6';
-            ctx.lineWidth = 1;
-            ctx.beginPath();
-            ctx.moveTo(-14, -15);
-            ctx.lineTo(-4, -20);
-            ctx.stroke();
-          });
-        }
-      }
-      break;
-    }
-
-    case TerrainTileType.LIMESTONE_PAVERS: {
-      // Clean large square slabs for patios, with restrained stone grain and light bevels.
-      const tones = ['#ded5c4', '#cfc5b2', '#e7decd', '#d4c9b5', '#c7bda9'];
-      for (let row = 0; row < 4; row++) {
-        for (let col = 0; col < 4; col++) {
-          const cx = col * 64 + 32;
-          const cy = row * 64 + 32;
-          const tone = tones[(rnd() * tones.length) | 0];
-          wrapShape(cx, cy, () => {
-            ctx.globalAlpha = 1;
-            ctx.fillStyle = def.borderColor;
-            ctx.fillRect(-31, -31, 62, 62);
-            const grad = ctx.createLinearGradient(-28, -28, 28, 28);
-            grad.addColorStop(0, def.accentColor);
-            grad.addColorStop(0.42, tone);
-            grad.addColorStop(1, def.secondaryColor);
-            ctx.fillStyle = grad;
-            ctx.fillRect(-28, -28, 56, 56);
-            ctx.globalAlpha = 0.22;
-            ctx.strokeStyle = '#fffdf5';
-            ctx.lineWidth = 1.2;
-            ctx.strokeRect(-27, -27, 54, 54);
-            ctx.globalAlpha = 0.12;
-            ctx.strokeStyle = '#8a806e';
-            ctx.lineWidth = 1;
-            ctx.beginPath();
-            ctx.moveTo(-18, -5 + rnd() * 7);
-            ctx.bezierCurveTo(-4, -10, 5, 8, 18, 4);
-            ctx.stroke();
-          });
-        }
-      }
-      // Low-contrast mineral specks, sparse enough to keep the slabs calm.
-      for (let i = 0; i < 150; i++) {
-        ctx.globalAlpha = 0.1 + rnd() * 0.1;
-        ctx.fillStyle = rnd() < 0.5 ? '#ffffff' : '#827866';
-        wrapRect(rnd() * size, rnd() * size, 1 + rnd() * 2, 1 + rnd() * 2);
-      }
-      break;
-    }
     case TerrainTileType.SNOW:
       // Soft wind-blown ripples and fine crystals; the shader adds drifts, blue shade and glints
       for (let i = 0; i < 90; i++) {
@@ -1730,13 +1996,8 @@ function createLayerTexture(type: TerrainTileType): THREE.CanvasTexture {
       break;
     case TerrainTileType.DRY_GRASS:
     case TerrainTileType.BIRCH_GRASS: {
-      // Blade strokes like the grass base (dry: a few pale straws and bare patches between)
       const dry = type === TerrainTileType.DRY_GRASS;
-      for (let i = 0; i < 2400; i++) {
-        ctx.fillStyle = rnd() < 0.5 ? def.secondaryColor : def.accentColor;
-        ctx.globalAlpha = 0.35 + rnd() * 0.4;
-        wrapRect(rnd() * size, rnd() * size, 2, 4 + rnd() * 5);
-      }
+      paintGroundSurface(ctx, size, dry ? 'dry' : 'birch');
       if (dry) {
         for (let i = 0; i < 40; i++) {
           ctx.fillStyle = '#7d6a3c';
@@ -1789,43 +2050,6 @@ function createLayerTexture(type: TerrainTileType): THREE.CanvasTexture {
       }
       break;
     }
-    case TerrainTileType.ICE: {
-      // Clear ice: soft deep and pale patches, frozen bubbles, long white cracks
-      for (let i = 0; i < 30; i++) {
-        ctx.fillStyle = rnd() < 0.5 ? def.secondaryColor : def.accentColor;
-        ctx.globalAlpha = 0.15 + rnd() * 0.2;
-        wrapShape(rnd() * size, rnd() * size, () => ellipse(0, 0, 20 + rnd() * 50, 12 + rnd() * 30, rnd() * Math.PI));
-      }
-      for (let i = 0; i < 120; i++) {
-        ctx.fillStyle = '#f2f9fd';
-        ctx.globalAlpha = 0.3 + rnd() * 0.4;
-        const r = 0.6 + rnd() * 1.4;
-        wrapShape(rnd() * size, rnd() * size, () => ellipse(0, 0, r, r, 0));
-      }
-      ctx.strokeStyle = '#f4fbff';
-      for (let i = 0; i < 14; i++) {
-        const x = rnd() * size, y = rnd() * size;
-        let a = rnd() * Math.PI * 2;
-        ctx.globalAlpha = 0.35 + rnd() * 0.35;
-        ctx.lineWidth = 0.6 + rnd() * 0.8;
-        const pts: [number, number][] = [[0, 0]];
-        let px = 0, py = 0;
-        for (let k = 0; k < 6; k++) {
-          a += (rnd() - 0.5) * 1.1;
-          const step = 6 + rnd() * 14;
-          px += Math.cos(a) * step;
-          py += Math.sin(a) * step;
-          pts.push([px, py]);
-        }
-        wrapShape(x, y, () => {
-          ctx.beginPath();
-          ctx.moveTo(0, 0);
-          for (const [qx, qy] of pts) ctx.lineTo(qx, qy);
-          ctx.stroke();
-        });
-      }
-      break;
-    }
     case TerrainTileType.MUD:
     case TerrainTileType.PUDDLE: {
       // Churned wet earth: soft lumps with a lit rim, darker wet hollows, a few small stones
@@ -1869,19 +2093,13 @@ function createLayerTexture(type: TerrainTileType): THREE.CanvasTexture {
   ctx.globalAlpha = 1;
 
   if (type === TerrainTileType.GRASS) {
-    // Macro variation noise in alpha: soft blobs, used to break up blend edges and tint
+    // Macro variation noise in alpha for irregular surface edges and weather effects.
+    // Canvas storage premultiplies RGBA, so zero alpha would also erase the grass RGB.
     const img = ctx.getImageData(0, 0, size, size);
-    const blobs = Array.from({ length: 40 }, () => [rnd() * size, rnd() * size, 20 + rnd() * 50, rnd()]);
     for (let y = 0; y < size; y++) {
       for (let x = 0; x < size; x++) {
-        let v = 0.5;
-        for (const [bx, by, br, bv] of blobs) {
-          const dx = Math.min(Math.abs(x - bx), size - Math.abs(x - bx));
-          const dy = Math.min(Math.abs(y - by), size - Math.abs(y - by));
-          const d = Math.sqrt(dx * dx + dy * dy) / br;
-          if (d < 1) v += (bv - 0.5) * (1 - d) * 0.8;
-        }
-        img.data[(y * size + x) * 4 + 3] = Math.max(0, Math.min(255, v * 255));
+        const u = (x + 0.5) / size, v = (y + 0.5) / size;
+        img.data[(y * size + x) * 4 + 3] = Math.round((0.34 + 0.32 * periodicNoise(u, v, 5, 127)) * 255);
       }
     }
     ctx.putImageData(img, 0, 0);
@@ -1892,23 +2110,5 @@ function createLayerTexture(type: TerrainTileType): THREE.CanvasTexture {
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 4;
   if (type === TerrainTileType.GRASS) tex.premultiplyAlpha = false;
-  return tex;
-}
-
-function createRockTexture(): THREE.CanvasTexture {
-  const size = 128;
-  const canvas = document.createElement('canvas');
-  canvas.width = canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = '#7b756c';
-  ctx.fillRect(0, 0, size, size);
-  for (let i = 0; i < 500; i++) {
-    ctx.fillStyle = Math.random() < 0.5 ? '#6a645b' : '#8d877d';
-    ctx.globalAlpha = 0.5;
-    ctx.fillRect(Math.random() * size, Math.random() * size, 3 + Math.random() * 6, 2 + Math.random() * 3);
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }

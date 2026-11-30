@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { TEX_LAYER_ATTRIBUTE, textureArraySlot } from '../TextureArrayMaterials';
+import { garlandFacadeMaterial } from '../GarlandFacadeLight';
 
 /**
  * Growable vertex/index buffers for the merged building meshes, plus the bookkeeping that lets a
@@ -19,7 +20,7 @@ export interface FaceGroup {
   vCount: number;
   /** Painted face this group belongs to, or null for fixed trim (edges, jambs, caps) */
   key: string | null;
-  /** UVs follow the wallpaper's tile size (walls); floors keep their fixed checker UVs */
+  /** UVs follow the wallpaper's tile size on walls and floor tops. */
   tiled: boolean;
   materialIndex: number;
 }
@@ -122,7 +123,8 @@ export class PaintableMesh {
   /** Face keys present in this mesh */
   readonly keys = new Set<string>();
 
-  constructor(buffers: MeshBuffers, materials: THREE.Material | THREE.Material[], name: string, resolve: FaceStyleResolver | null) {
+  constructor(buffers: MeshBuffers, materials: THREE.Material | THREE.Material[], name: string, resolve: FaceStyleResolver | null,
+              private readonly facade = false) {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(buffers.positions, 3));
     geo.setAttribute('normal', new THREE.Float32BufferAttribute(buffers.normals, 3));
@@ -222,6 +224,12 @@ export class PaintableMesh {
     }
     colorAttr.needsUpdate = true;
     layerAttr.needsUpdate = true;
+    if (this.facade) {
+      for (const index of byMaterial.keys()) {
+        const material = drawMaterials[index];
+        if (material) drawMaterials[index] = garlandFacadeMaterial(material);
+      }
+    }
     this.mesh.material = drawMaterials;
     const total = this.groups.reduce((n, g) => n + g.count, 0);
     const merged = new Uint32Array(total);

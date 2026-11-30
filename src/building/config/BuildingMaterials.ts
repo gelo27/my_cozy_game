@@ -1,7 +1,10 @@
 import * as THREE from 'three';
-import { createNorseWoodTexture, createChiseledStoneTexture, createThatchRoofTexture, createCheckerWallTexture, createCheckerFloorTexture, createCheckerWindowTexture, createCheckerPillarTexture, createRusticatedQuoinTexture, createWhitePaintedWoodTexture, createMahoganyWoodTexture, createCharcoalWoodTexture, createCreamWoodTexture } from './BuildingTextures';
+import { createNorseWoodTexture, createChiseledStoneTexture, createCheckerWallTexture, createCheckerWindowTexture, createCheckerPillarTexture, createRusticatedQuoinTexture, createWhitePaintedWoodTexture, createMahoganyWoodTexture, createCharcoalWoodTexture, createCreamWoodTexture } from './BuildingTextures';
 import { createGlassMaterial } from '../../scene/GlassMatcap';
-import { PROCEDURAL_ROOF_MATERIALS } from '../ProceduralRoofSystem';
+import { createRoofSurfaceMaterial, getRoofShingleMaterial, PROCEDURAL_ROOF_MATERIALS } from '../ProceduralRoofSystem';
+
+const thatchPanelTexture = getRoofShingleMaterial('thatch').map!.clone();
+thatchPanelTexture.repeat.set(2, 2);
 
 // Cached shared materials
 export const BUILDING_MATERIALS = {
@@ -44,14 +47,11 @@ export const BUILDING_MATERIALS = {
   wallChecker: new THREE.MeshLambertMaterial({
     map: createCheckerWallTexture(),
     }),
-  floorChecker: new THREE.MeshLambertMaterial({
-    map: createCheckerFloorTexture(),
-    }),
   windowChecker: new THREE.MeshLambertMaterial({
     map: createCheckerWindowTexture(),
     }),
   // Glass is matcap-shaded (no per-light work): see createGlassMatcap / setGlassLight
-  windowGlass: createGlassMaterial({ color: 0xa9cff5, opacity: 0.5, dither: 'near' }),
+  windowGlass: createGlassMaterial({ color: 0xa9cff5, opacity: 0.5, dither: 'near', rain: true, frost: 'pane' }),
   wood: new THREE.MeshLambertMaterial({
     map: createNorseWoodTexture(),
     }),
@@ -61,14 +61,15 @@ export const BUILDING_MATERIALS = {
   stone: new THREE.MeshLambertMaterial({
     map: createChiseledStoneTexture(),
     }),
-  roof: new THREE.MeshLambertMaterial({
-    map: createThatchRoofTexture(),
+  roof: createRoofSurfaceMaterial({
+    map: thatchPanelTexture,
     }),
+  thatchRoofTrim: createRoofSurfaceMaterial({ color: 0x4a2e18 }),
   // Greenhouse: oak glazing frame + clear glass (double-sided so it reads from inside)
   greenhouseFrame: new THREE.MeshLambertMaterial({
     color: 0x9a6a3e, // warm oak: the greenhouse is timber-framed
   }),
-  greenhouseGlass: createGlassMaterial({ color: 0xe4f5f6, opacity: 0.32, side: THREE.DoubleSide, dither: 'near' }),
+  greenhouseGlass: createGlassMaterial({ color: 0xe4f5f6, opacity: 0.32, side: THREE.DoubleSide, dither: 'near', rain: true, frost: 'greenhouse' }),
   roofHeartopia: PROCEDURAL_ROOF_MATERIALS.heartopiaShingle,
   roofTrim: PROCEDURAL_ROOF_MATERIALS.woodTrim,
   roofGableWall: PROCEDURAL_ROOF_MATERIALS.gableWall,
@@ -117,14 +118,15 @@ export const BUILDING_MATERIALS = {
  * material discards everything: distant glass costs no blending/overdraw and sorts correctly.
  */
 /** Greenhouse glass from afar: the reflection over the green interior, opaque. */
-export const GREENHOUSE_GLASS_FAR = createGlassMaterial({ color: 0xc4dcd8, side: THREE.DoubleSide, dither: 'far' });
+export const GREENHOUSE_GLASS_FAR = createGlassMaterial({ color: 0xc4dcd8, side: THREE.DoubleSide, dither: 'far', frost: 'distant' });
 /** Window / door glass seen from afar: the blue-grey the tinted pane reads as over a dark room. */
-export const WINDOW_GLASS_FAR = createGlassMaterial({ color: 0x93b4cc, dither: 'far' });
+export const WINDOW_GLASS_FAR = createGlassMaterial({ color: 0x93b4cc, dither: 'far', frost: 'distant' });
 /** Dormer window panes: the far window glass at every distance (opaque, no dither hand-over). */
-export const DORMER_GLASS = createGlassMaterial({ color: 0x93b4cc });
+export const DORMER_GLASS = createGlassMaterial({ color: 0x93b4cc, frost: 'distant' });
 
 /** Warm lamp light seen through a pane at night, full strength (the levels scale it). */
-const ROOM_GLOW = new THREE.Color(1.0, 0.62, 0.26);
+export const WINDOW_GLOW_COLOR = new THREE.Color(1.0, 0.62, 0.26);
+export const WINDOW_GLOW_STEP = 0.3;
 
 /**
  * Window / door glass by how lit the room behind it is: [unlit, dim, bright]. The lit ones differ
@@ -134,13 +136,13 @@ const ROOM_GLOW = new THREE.Color(1.0, 0.62, 0.26);
 export const WINDOW_GLASS_LEVELS = {
   near: [
     BUILDING_MATERIALS.windowGlass,
-    createGlassMaterial({ color: 0xa9cff5, opacity: 0.5, dither: 'near', glow: ROOM_GLOW.clone().multiplyScalar(0.3) }),
-    createGlassMaterial({ color: 0xa9cff5, opacity: 0.5, dither: 'near', glow: ROOM_GLOW.clone().multiplyScalar(0.6) }),
+    createGlassMaterial({ color: 0xa9cff5, opacity: 0.5, dither: 'near', rain: true, frost: 'pane', glow: WINDOW_GLOW_COLOR.clone().multiplyScalar(WINDOW_GLOW_STEP) }),
+    createGlassMaterial({ color: 0xa9cff5, opacity: 0.5, dither: 'near', rain: true, frost: 'pane', glow: WINDOW_GLOW_COLOR.clone().multiplyScalar(2 * WINDOW_GLOW_STEP) }),
   ],
   far: [
     WINDOW_GLASS_FAR,
-    createGlassMaterial({ color: 0x93b4cc, dither: 'far', glow: ROOM_GLOW.clone().multiplyScalar(0.3) }),
-    createGlassMaterial({ color: 0x93b4cc, dither: 'far', glow: ROOM_GLOW.clone().multiplyScalar(0.6) }),
+    createGlassMaterial({ color: 0x93b4cc, dither: 'far', frost: 'distant', glow: WINDOW_GLOW_COLOR.clone().multiplyScalar(WINDOW_GLOW_STEP) }),
+    createGlassMaterial({ color: 0x93b4cc, dither: 'far', frost: 'distant', glow: WINDOW_GLOW_COLOR.clone().multiplyScalar(2 * WINDOW_GLOW_STEP) }),
   ],
 };
 
@@ -165,6 +167,7 @@ export function glassLodOf(material: THREE.Material): 'near' | 'far' | null {
 
 /** Skips a geometry group (three.js does not draw groups whose material is invisible). */
 const SKIP_GROUP = new THREE.MeshBasicMaterial({ visible: false });
+export const farGlassTwinOf = new WeakMap<THREE.Mesh, THREE.Mesh>();
 
 /**
  * Gives every mesh that uses a near glass material a twin on the same geometry that draws only
@@ -191,6 +194,7 @@ export function addFarGlassTwins(root: THREE.Object3D): void {
     twin.matrixAutoUpdate = m.matrixAutoUpdate;
     twin.updateMatrix();
     m.parent!.add(twin);
+    farGlassTwinOf.set(m, twin);
   }
 }
 

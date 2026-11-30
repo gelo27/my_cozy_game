@@ -44,8 +44,8 @@ export interface FarmStore {
 
 /** Jobs farther than this from the worker are left alone (m). */
 const MAX_TASK_DIST = 90;
-/** Field scan interval (s): crops change slowly. */
-const SCAN_INTERVAL = 1;
+/** Refresh apples, trees and rocks without revisiting the farm's fields. */
+const NON_FIELD_SCAN_INTERVAL = 1;
 /** Trees and rocks are looked for less often (s). */
 const NATURE_SCAN_INTERVAL = 5;
 /** A job a worker could not reach stays off its list this long (s). */
@@ -71,7 +71,9 @@ const APPLE_SEARCH_R = 12;
  * by one worker at a time; doing it re-checks that it is still needed (the player may have done it).
  */
 export class TaskBoard {
-  private tasks = new Map<string, FarmTask>();
+  private readonly nonFieldTasks = new Map<string, FarmTask>();
+  private readonly fieldTasks = new Map<string, FarmTask>();
+  private readonly dirtyFields = new Set<string>();
   /** Job key -> id of the worker on it. */
   private claims = new Map<string, number>();
   /** "workerId|key" -> time until the worker tries that job again. */
@@ -93,10 +95,14 @@ export class TaskBoard {
     private readonly raining: () => boolean,
     /** Middle of the farm (trees near it are left standing). */
     private readonly farmCenter: () => THREE.Vector3
-  ) {}
+  ) {
+    for (const field of this.farming.fields.getAll()) this.dirtyFields.add(field.id);
+    this.farming.fields.onWorkStateChanged = (id) => this.dirtyFields.add(id);
+  }
 
   public update(dt: number): void {
     this.time += dt;
+    this.refreshFields();
     this.natureTimer -= dt;
     if (this.natureTimer <= 0) {
       this.natureTimer = NATURE_SCAN_INTERVAL;
@@ -104,14 +110,14 @@ export class TaskBoard {
     }
     this.scanTimer -= dt;
     if (this.scanTimer > 0) return;
-    this.scanTimer = SCAN_INTERVAL;
-    this.scan();
+    this.scanTimer = NON_FIELD_SCAN_INTERVAL;
+    this.scanNonFieldTasks();
   }
 
   /** Jobs open right now, by kind (for status lines). */
   public counts(): Record<TaskKind, number> {
     const c: Record<TaskKind, number> = { water: 0, harvest: 0, plant: 0, chop: 0, mine: 0 };
-    for (const t of this.tasks.values()) c[t.kind]++;
+    for (const task of this.availableTasks()) c[task.kind]++;
     return c;
   }
 
@@ -120,8 +126,7 @@ export class TaskBoard {
     if (role === 'off') return null;
     let best: FarmTask | null = null;
     let bestScore = Infinity;
-    for (const t of this.tasks.values()) {
-      if (role !== 'all' && t.kind !== role) continue;
+    for (const t of this.availableTasks(role)) {
       if (this.claims.has(t.key)) continue;
       const skip = this.skips.get(`${workerId}|${t.key}`);
       if (skip !== undefined && skip > this.time) continue;
@@ -145,10 +150,14 @@ export class TaskBoard {
   }
 
   /** Still worth doing (checked while walking there). */
-  public isValid(task: FarmTask): boolean {
+  public isValid(task: FarmTask, hasSeeds = false): boolean {
     if (task.apple) return !!this.orchard && this.orchard.knockState(task.targetId!) !== 'done';
     if (task.kind === 'chop') return !!this.trees?.nodeOf(task.targetId!);
     if (task.kind === 'mine') return !!this.rocks?.byId(task.targetId!) && !this.rocks!.byId(task.targetId!)!.isDepleted;
+    if (task.kind === 'plant' && hasSeeds) {
+      const field = this.farming.fields.get(task.fieldId!);
+      return !!field && !field.crop;
+    }
     return this.needed(task.kind, task.fieldId!);
   }
 
@@ -166,7 +175,6 @@ export class TaskBoard {
    */
   public complete(task: FarmTask, workerId: number, seeds: { itemId: string; amount: number } | null, got: Items): boolean {
     this.release(task, workerId);
-    this.tasks.delete(task.key);
     const id = task.fieldId!;
     const f = this.farming.fields.get(id);
     if (!f) return false;
@@ -238,7 +246,7 @@ export class TaskBoard {
   /** A felling / mining job is over (the worker carries the yield away). */
   public finish(task: FarmTask, workerId: number): void {
     this.release(task, workerId);
-    this.tasks.delete(task.key);
+    this.nonFieldTasks.delete(task.key);
     this.natureTasks = this.natureTasks.filter((t) => t.key !== task.key);
   }
 
@@ -266,33 +274,58 @@ export class TaskBoard {
     return best;
   }
 
-  private scan(): void {
-    const live = new Set<string>();
-    for (const f of this.farming.fields.getAll()) {
-      for (const kind of ['harvest', 'water', 'plant'] as const) {
-        if (!this.needed(kind, f.id)) continue;
-        const key = `${kind}:${f.id}`;
-        live.add(key);
-        if (!this.tasks.has(key)) this.tasks.set(key, { key, kind, fieldId: f.id, pos: f.center.clone(), stand: f.center.clone(), reach: 1.3 });
+  private refreshFields(): void {
+    if (!this.dirtyFields.size) return;
+    for (const id of this.dirtyFields) {
+      const field = this.farming.fields.get(id);
+      const crop = field?.crop;
+      const kind = !crop ? 'plant' : crop.stage >= 3 ? 'harvest' : crop.isWatered ? null : 'water';
+      if (!field || !kind) {
+        this.fieldTasks.delete(id);
+      } else if (this.fieldTasks.get(id)?.kind !== kind) {
+        this.fieldTasks.set(id, { key: `${kind}:${id}`, kind, fieldId: id, pos: field.center.clone(), stand: field.center.clone(), reach: 1.3 });
       }
     }
+    this.dirtyFields.clear();
+  }
+
+  private *availableTasks(role: WorkerRole = 'all'): Iterable<FarmTask> {
+    this.refreshFields();
+    const raining = this.raining();
+    let canPlant: boolean | undefined;
+    for (const task of this.fieldTasks.values()) {
+      if (role !== 'all' && task.kind !== role) continue;
+      if (task.kind === 'plant' && !(canPlant ??= this.store.hasChest && this.seedToSow() !== null)) continue;
+      if (task.kind === 'water' && raining) {
+        const field = this.farming.fields.get(task.fieldId!);
+        if (!field || !this.farming.fields.isSheltered(field)) continue;
+      }
+      yield task;
+    }
+    for (const task of this.nonFieldTasks.values()) {
+      if ((role === 'all' || task.kind === role) && this.isValid(task)) yield task;
+    }
+  }
+
+  private scanNonFieldTasks(): void {
+    const live = new Set<string>();
     // Ripe apple trees: harvest jobs too
     this.orchard?.forEachRipe((id, pos, r) => {
       const key = `harvest:apple:${id}`;
       live.add(key);
-      if (this.tasks.has(key)) return;
+      if (this.nonFieldTasks.has(key)) return;
       const c = this.farmCenter();
       const away = new THREE.Vector3(c.x - pos.x, 0, c.z - pos.z);
       if (away.lengthSq() < 1e-4) away.set(1, 0, 0);
       away.normalize();
-      this.tasks.set(key, { key, kind: 'harvest', apple: true, targetId: id, pos: pos.clone(), stand: pos.clone().addScaledVector(away, r + 0.8), reach: r + 1.3 });
+      this.nonFieldTasks.set(key, { key, kind: 'harvest', apple: true, targetId: id, pos: pos.clone(), stand: pos.clone().addScaledVector(away, r + 0.8), reach: r + 1.3 });
     });
     for (const t of this.natureTasks) {
       if (!this.isValid(t)) continue;
       live.add(t.key);
-      if (!this.tasks.has(t.key)) this.tasks.set(t.key, t);
+      if (!this.nonFieldTasks.has(t.key)) this.nonFieldTasks.set(t.key, t);
     }
-    for (const key of this.tasks.keys()) if (!live.has(key)) this.tasks.delete(key);
+    for (const key of this.nonFieldTasks.keys()) if (!live.has(key)) this.nonFieldTasks.delete(key);
     // A claimed job that disappeared stays claimed until its worker notices (isValid) and lets go
     for (const [k, until] of this.skips) if (until <= this.time) this.skips.delete(k);
   }

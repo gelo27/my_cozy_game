@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { createWainscotTexture } from '../textures/WallpaperTextures';
 import { createRoofLapSidingTexture } from '../ProceduralRoofSystem';
+import { garlandFacadeMaterial } from '../GarlandFacadeLight';
 
 /**
  * Default look of an unpainted wall: white lap siding on the outer (+Z, "left") face, like the
@@ -61,7 +62,7 @@ function metricMaterial(mat: THREE.MeshLambertMaterial, tile: { width: number; h
   return out;
 }
 
-const PIECE_SIDING = metricMaterial(LAP_SIDING_MATERIAL, LAP_SIDING_TILE);
+const PIECE_SIDING = garlandFacadeMaterial(metricMaterial(LAP_SIDING_MATERIAL, LAP_SIDING_TILE));
 const PIECE_WAINSCOT = metricMaterial(WHITE_WAINSCOT_MATERIAL, WHITE_WAINSCOT_TILE);
 
 /** Material arrays in BoxGeometry group order (+X, -X, +Y, -Y, +Z, -Z) */
@@ -87,6 +88,28 @@ export function applyDefaultWallFaces(geo: THREE.BoxGeometry, width: number, hei
       uv.setXY(v, uv.getX(v) * width, uv.getY(v) * height);
     }
   }
+  uv.needsUpdate = true;
+  return WALL_FACES_NORMAL;
+}
+
+/** Apply the same finish to the front/back caps of a non-indexed wall extrusion. */
+export function applyExtrudedWallFaces(geo: THREE.ExtrudeGeometry, width: number, height: number): THREE.Material[] {
+  const caps = geo.groups[0];
+  const sides = geo.groups[1];
+  const positions = geo.getAttribute('position');
+  const normals = geo.getAttribute('normal');
+  const uv = geo.getAttribute('uv');
+  geo.clearGroups();
+  for (let i = caps.start; i < caps.start + caps.count;) {
+    const side = normals.getZ(i) > 0 ? 4 : 5;
+    const start = i;
+    do {
+      uv.setXY(i, width / 2 + (side === 4 ? 1 : -1) * positions.getX(i), positions.getY(i) + height / 2);
+      i++;
+    } while (i < caps.start + caps.count && (normals.getZ(i) > 0 ? 4 : 5) === side);
+    geo.addGroup(start, i - start, side);
+  }
+  geo.addGroup(sides.start, sides.count, 0);
   uv.needsUpdate = true;
   return WALL_FACES_NORMAL;
 }

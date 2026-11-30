@@ -5,23 +5,40 @@ import { PropSaveData, MILLSTONE_SPOT, FOREST_VERSION } from './PropSystem';
 import { PetSaveData } from '../gameplay/PetSystem';
 import { WeatherType } from './WeatherSystem';
 import type { WeatherDirectorSave } from './WeatherDirector';
-import { WORLD_SIZE, worldSettings } from './WorldSettings';
+import { MAX_SEA_FLOOR_DEPTH, MIN_SEA_FLOOR_DEPTH, WORLD_SIZE, worldSettings } from './WorldSettings';
 import { duckweed } from './Duckweed';
+import { POND_TINT_RES, pondTint } from './PondTint';
 import { SEASONS, Season, legacySeasonOf } from './Seasons';
 import type { GameWorld } from '../engine/GameEngine';
 import type { FieldSaveData } from '../farming/FieldManager';
 import type { ExplorationSaveData } from '../explore/ExplorationManager';
 import type { OrchardSaveData } from '../gathering/AppleOrchard';
 import type { NurserySaveData } from '../gathering/TreeNursery';
-import type { WorkerSaveData } from '../npc/WorkerManager';
+import { MAX_WORKERS, type WorkerSaveData } from '../npc/WorkerManager';
 import { STORAGE_CHEST, STORAGE_CHEST_SPOT } from '../npc/FarmStorage';
 import { ROCK_TYPES } from '../gathering/GatheringConfig';
 import type { AuthoredRock } from '../gathering/RockField';
 import { PEST_KINDS, type AuthoredPest, type PestKind } from '../gameplay/Pests';
+import { isGeneratedRockSave, isGeneratedRockType, MAX_GENERATED_ROCKS, type GeneratedRockSave } from './GeneratedRocks';
+import { isBridgeSave, type BridgeDef } from './BridgeTypes';
 
-export const SAVE_VERSION = 2;
+export const SAVE_VERSION = 3;
+const LEGACY_SAVE_VERSION = 2;
 const KEY_PREFIX = 'cozyfarm.save.';
 export const AUTOSAVE_SLOT = 'auto';
+
+function migrateOreId(id: string): string {
+  if (id === 'gold_nugget') return 'gold_ore';
+  if (id === 'silver_nugget') return 'silver_ore';
+  return id;
+}
+
+function mergeOreStacks(items: Record<string, number>): Record<string, number> {
+  const { gold_nugget = 0, silver_nugget = 0, ...counts } = items;
+  counts.gold_ore = (counts.gold_ore ?? 0) + gold_nugget;
+  counts.silver_ore = (counts.silver_ore ?? 0) + silver_nugget;
+  return counts;
+}
 
 export interface WorldSaveData {
   version: number;
@@ -35,9 +52,11 @@ export interface WorldSaveData {
   /** Snow lying on the ground 0..1 (missing in older saves: none). */
   snowCover?: number;
   props: PropSaveData[];
+  generatedRocks?: GeneratedRockSave[];
   /** Forest generation the props came from (missing = before the denser forests). */
   forest?: number;
   buildings: BuildingSceneExportData | null;
+  bridges?: BridgeDef[];
   /** Garden-bed crops of old saves (beds were removed): ignored. */
   crops?: unknown;
   /** Shovel-dug fields (their soil tiles are part of the terrain save). */
@@ -51,6 +70,7 @@ export interface WorldSaveData {
   vehicle: { p: [number, number, number]; yaw: number } | null;
   moped?: { p: [number, number, number]; yaw: number };
   boat?: { p: [number, number, number]; yaw: number };
+  bulldozer?: { p: [number, number, number]; yaw: number };
   exploration?: ExplorationSaveData;
   pets: PetSaveData[];
   /** Farmhands (missing in older saves: the starting crew stays). */
@@ -65,6 +85,8 @@ export interface WorldSaveData {
   season?: Season;
   /** Duckweed painted on the water (Duckweed.ts RLE; missing: none). */
   duckweed?: string;
+  /** Painted weight of the pond palette, using the water mask's byte RLE. */
+  pondTint?: string;
   /** Sleep and respawn: the bed slept in last and that night's index. */
   sleep?: { bed: [number, number, number] | null; night: number };
 }
@@ -137,6 +159,8 @@ function isValidRleBase64(value: unknown, expectedValues: number): boolean {
 
 function isTerrainSave(value: unknown): value is TerrainSaveData {
   if (!isRecord(value) || !isIntegerInRange(value.size, 1, WORLD_SIZE)) return false;
+  const depth = value.seaFloorDepth;
+  if (depth !== undefined && (!isFiniteNumber(depth) || depth < MIN_SEA_FLOOR_DEPTH || depth > MAX_SEA_FLOOR_DEPTH)) return false;
   const size = value.size as number;
 
   if (value.enc === 'd1' || value.enc === 'd2') {
@@ -180,7 +204,7 @@ function isBuildingSave(value: unknown): boolean {
   return true;
 }
 
-function isPropSave(value: unknown): boolean {
+function isPropSave(value: unknown): value is PropSaveData {
   return isRecord(value) && typeof value.type === 'string' &&
     isNumberTuple(value.p, 3) && isFiniteNumber(value.r) &&
     isFiniteNumber(value.s) && value.s > 0 && value.s <= 100 &&
@@ -220,7 +244,13 @@ function isExplorationSave(value: unknown): boolean {
   return isRecord(value) && typeof value.explored === 'string' &&
     isStringArray(value.discovered) && isStringArray(value.chests) &&
     isStringArray(value.recipes) && Array.isArray(value.markers) &&
-    value.markers.length <= 100_000 && value.markers.every(isRecord);
+    value.markers.length <= 100_000 && value.markers.every(isRecord) &&
+    (value.caveExcavations === undefined || (Array.isArray(value.caveExcavations) && value.caveExcavations.every(cut =>
+      isRecord(cut) && isFiniteNumber(cut.x) && isFiniteNumber(cut.y) && isFiniteNumber(cut.z) && isFiniteNumber(cut.r) && cut.r > 0))) &&
+    (value.caveNuggets === undefined || (Array.isArray(value.caveNuggets) && value.caveNuggets.every(nugget =>
+      isRecord(nugget) && isFiniteNumber(nugget.x) && isFiniteNumber(nugget.y) && isFiniteNumber(nugget.z) &&
+      (nugget.metal === 'gold' || nugget.metal === 'silver') && typeof nugget.collected === 'boolean' &&
+      Array.isArray(nugget.normal) && nugget.normal.length === 3 && nugget.normal.every(isFiniteNumber))));
 }
 
 function isWeatherDirectorSave(value: unknown): boolean {
@@ -233,13 +263,24 @@ function isWeatherDirectorSave(value: unknown): boolean {
 
 /** Runtime guard for both local saves and user-supplied world files. */
 function isWorldSaveData(value: unknown): value is WorldSaveData {
-  if (!isRecord(value) || value.version !== SAVE_VERSION ||
+  if (!isRecord(value) || (value.version !== SAVE_VERSION && value.version !== LEGACY_SAVE_VERSION) ||
       typeof value.savedAt !== 'string' || !isTerrainSave(value.terrain) ||
       !isFiniteNumber(value.waterLevel) || !isFiniteNumber(value.timeOfDay) ||
       value.timeOfDay < 0 || value.timeOfDay > 24 ||
       !WEATHER_TYPES.includes(String(value.weather)) ||
       !Array.isArray(value.props) || value.props.length > 200_000 ||
       !value.props.every(isPropSave) || !isBuildingSave(value.buildings)) return false;
+  if (value.bridges !== undefined && !isBridgeSave(value.bridges)) return false;
+
+  const rockTypes = new Set<string>();
+  if (value.generatedRocks !== undefined) {
+    if (!Array.isArray(value.generatedRocks) || value.generatedRocks.length > MAX_GENERATED_ROCKS) return false;
+    for (const rock of value.generatedRocks) {
+      if (!isGeneratedRockSave(rock) || rockTypes.has(rock.id)) return false;
+      rockTypes.add(rock.id);
+    }
+  }
+  if (value.props.some(({ type }) => isGeneratedRockType(type) && !rockTypes.has(type))) return false;
 
   if (!isRecord(value.inventory) || !isNumberRecord(value.inventory.items) ||
       !(value.inventory.equipped === null || typeof value.inventory.equipped === 'string') ||
@@ -255,6 +296,7 @@ function isWorldSaveData(value: unknown): value is WorldSaveData {
       (!Array.isArray(value.pets) || value.pets.length > 1000 || !value.pets.every(isPetSave))) return false;
   if (value.moped !== undefined && !isVehicleSave(value.moped)) return false;
   if (value.boat !== undefined && !isVehicleSave(value.boat)) return false;
+  if (value.bulldozer !== undefined && !isVehicleSave(value.bulldozer)) return false;
   if (value.fields !== undefined &&
       (!Array.isArray(value.fields) || value.fields.length > 100_000 ||
         !value.fields.every((field) => isRecord(field) && isFiniteNumber(field.gx) &&
@@ -271,7 +313,7 @@ function isWorldSaveData(value: unknown): value is WorldSaveData {
         row.slice(1).every(isFiniteNumber)))) return false;
   if (value.exploration !== undefined && !isExplorationSave(value.exploration)) return false;
   if (value.workers !== undefined &&
-      (!Array.isArray(value.workers) || value.workers.length > 10 || !value.workers.every(isWorkerSave))) return false;
+      (!Array.isArray(value.workers) || value.workers.length > MAX_WORKERS || !value.workers.every(isWorkerSave))) return false;
   if (value.authoredRocks !== undefined) {
     if (!Array.isArray(value.authoredRocks) || value.authoredRocks.length > 512) return false;
     const ids = new Set<number>();
@@ -303,6 +345,18 @@ function isWorldSaveData(value: unknown): value is WorldSaveData {
   if (value.day !== undefined && (!isFiniteNumber(value.day) || value.day < 0)) return false;
   if (value.season !== undefined && !['spring', 'summer', 'autumn', 'winter'].includes(String(value.season))) return false;
   if (value.duckweed !== undefined && decodeSaveBase64(value.duckweed) === null) return false;
+  if (value.pondTint !== undefined) {
+    const decoded = decodeSaveBase64(value.pondTint);
+    if (!decoded || decoded.length % 3 !== 0 || decoded.length > POND_TINT_RES ** 2 * 3) return false;
+    let cells = 0;
+    for (let i = 0; i < decoded.length; i += 3) {
+      const run = decoded.charCodeAt(i + 1) | (decoded.charCodeAt(i + 2) << 8);
+      if (run === 0) return false;
+      cells += run;
+      if (cells > POND_TINT_RES ** 2) return false;
+    }
+    if (cells !== POND_TINT_RES ** 2) return false;
+  }
   if (value.sleep !== undefined &&
       (!isRecord(value.sleep) ||
         !(value.sleep.bed === null || isNumberTuple(value.sleep.bed, 3)) ||
@@ -316,9 +370,15 @@ function isWorldSaveData(value: unknown): value is WorldSaveData {
  * files can be exported/imported as JSON for sharing levels between developers.
  */
 export class SaveSystem {
+  private recoveryRequired = false;
+
   constructor(private readonly world: GameWorld) {}
 
   public capture(): WorldSaveData {
+    return this.captureWorld();
+  }
+
+  private captureWorld(forRollback = false): WorldSaveData {
     const w = this.world;
     const items: Record<string, number> = {};
     for (const item of w.inventoryManager.getItems()) items[item.id] = item.count;
@@ -326,7 +386,9 @@ export class SaveSystem {
     const ride = w.vehicle.isPlayerInside ? w.vehicle : w.moped.isPlayerInside ? w.moped : null;
     // A save made in the caves resumes outside the nearest cave mouth;
     // a save made at sea resumes on the pier
-    const p = w.boat.isPlayerInside
+    const p = forRollback ? w.character.getPosition() : w.bulldozer.isPlayerInside
+      ? w.bulldozer.getExitPosition()
+      : w.boat.isPlayerInside
       ? w.boat.dock.clone().add(new THREE.Vector3(0, 1.2, 0))
       : ride
       ? ride.getPosition().add(new THREE.Vector3(1.5, 1.2, 0))
@@ -336,19 +398,24 @@ export class SaveSystem {
     const vt = w.vehicle.body.translation();
     const vr = w.vehicle.body.rotation();
     const fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(new THREE.Quaternion(vr.x, vr.y, vr.z, vr.w));
+    const generatedRocks = w.props.serializeGeneratedRocks();
+    const bridges = w.bridges.serialize();
     return {
       version: SAVE_VERSION,
       savedAt: new Date().toISOString(),
       terrain: w.terrain.serialize(),
       waterLevel: worldSettings.waterLevel,
       duckweed: duckweed.serialize(),
+      pondTint: pondTint.serialize(),
       timeOfDay: worldSettings.timeOfDay,
       weather: w.weather.weather,
       weatherDirector: w.weather.director.serialize(),
       snowCover: +w.weather.snowCover.toFixed(3),
       props: w.props.serialize(),
+      generatedRocks: generatedRocks.length ? generatedRocks : undefined,
       forest: w.props.forestVersion,
       buildings: w.character.buildAbility?.buildingManager?.exportScene() ?? null,
+      bridges: bridges.length ? bridges : undefined,
       fields: w.farmingManager.serializeFields(),
       orchard: w.orchard.serialize(),
       nursery: w.nursery.serialize(),
@@ -359,10 +426,11 @@ export class SaveSystem {
         capacity: w.inventoryManager.getCapacity(),
         dynamiteStackGifted: true,
       },
-      player: [+p.x.toFixed(2), +p.y.toFixed(2), +p.z.toFixed(2)],
-      vehicle: { p: [vt.x, vt.y + 0.3, vt.z], yaw: Math.atan2(fwd.x, fwd.z) },
-      moped: { p: w.moped.getPosition().add(new THREE.Vector3(0, 0.2, 0)).toArray() as [number, number, number], yaw: w.moped.getYaw() },
+      player: forRollback ? [p.x, p.y, p.z] : [+p.x.toFixed(2), +p.y.toFixed(2), +p.z.toFixed(2)],
+      vehicle: { p: [vt.x, vt.y + (forRollback ? 0 : 0.3), vt.z], yaw: Math.atan2(fwd.x, fwd.z) },
+      moped: { p: w.moped.getPosition().add(new THREE.Vector3(0, forRollback ? 0 : 0.2, 0)).toArray(), yaw: w.moped.getYaw() },
       boat: { p: w.boat.getPosition().toArray() as [number, number, number], yaw: w.boat.getYaw() },
+      bulldozer: { p: w.bulldozer.getPosition().toArray(), yaw: w.bulldozer.getYaw() },
       pets: w.gameplay.pets.serialize(),
       workers: w.gameplay.workers?.serialize(),
       authoredRocks: w.rocks.serializeAuthored(),
@@ -378,8 +446,7 @@ export class SaveSystem {
     };
   }
 
-  public apply(data: WorldSaveData): void {
-    if (!isWorldSaveData(data)) throw new Error('Invalid or unsupported world save data');
+  private apply(data: WorldSaveData, restoring = false): void {
     const w = this.world;
     worldSettings.waterLevel = data.waterLevel;
     worldSettings.timeOfDay = data.timeOfDay;
@@ -391,12 +458,14 @@ export class SaveSystem {
     w.weather.director.deserialize(data.weather, data.weatherDirector);
     w.weather.snowCover = Math.min(1, Math.max(0, data.snowCover ?? 0));
     w.terrain.deserialize(data.terrain);
+    w.bridges.deserialize(data.bridges);
     duckweed.deserialize(data.duckweed);
-    w.props.deserialize(data.props);
+    pondTint.deserialize(data.pondTint);
+    w.props.deserialize(data.props, data.generatedRocks);
     // Saves from before the millstone existed get one at its usual spot
-    w.props.ensureStation('millstone', MILLSTONE_SPOT.x, MILLSTONE_SPOT.z);
+    if (!restoring) w.props.ensureStation('millstone', MILLSTONE_SPOT.x, MILLSTONE_SPOT.z);
     // ...and a storage chest for the farmhands
-    w.props.ensureStation(STORAGE_CHEST, STORAGE_CHEST_SPOT.x, STORAGE_CHEST_SPOT.z, Math.PI);
+    if (!restoring) w.props.ensureStation(STORAGE_CHEST, STORAGE_CHEST_SPOT.x, STORAGE_CHEST_SPOT.z, Math.PI);
     // A save from the old 128 m world now sits in the island's centre: grow nature around it
     w.props.forestVersion = data.forest ?? 0;
     if (w.terrain.expandedFromLegacy) {
@@ -404,7 +473,7 @@ export class SaveSystem {
       w.props.forestVersion = 0;
     }
     // Worlds from before the denser forests get the extra trees once (after buildings load)
-    if (w.props.forestVersion < FOREST_VERSION) w.props.queueForestUpgrade();
+    if (!restoring && w.props.forestVersion < FOREST_VERSION) w.props.queueForestUpgrade();
     w.exploration.clearSiteProps();
     w.exploration.deserialize(data.exploration);
 
@@ -419,8 +488,9 @@ export class SaveSystem {
     w.nursery.deserialize(data.nursery);
 
     const inv = w.inventoryManager;
+    const inventoryItems = mergeOreStacks(data.inventory.items);
     for (const item of inv.getItems()) {
-      const count = data.inventory.items[item.id];
+      const count = inventoryItems[item.id];
       if (count === undefined) continue;
       if (count > item.count) inv.addItem(item.id, count - item.count);
       else if (count < item.count) inv.removeItem(item.id, item.count - count);
@@ -428,18 +498,19 @@ export class SaveSystem {
     // One-time grant for existing saves: raise the starter dynamite stack to 99 without refilling it on later loads.
     if (!data.inventory.dynamiteStackGifted) {
       inv.addItem('dynamite', Math.max(0, 99 - inv.getItemCount('dynamite')));
-      data.inventory.dynamiteStackGifted = true;
     }
-    if (data.inventory.equipped !== inv.getEquippedItemId()) inv.equipItem(data.inventory.equipped);
+    const equipped = data.inventory.equipped === null ? null : migrateOreId(data.inventory.equipped);
+    if (equipped !== inv.getEquippedItemId()) inv.equipItem(equipped);
     // Saves from before the hotbar keep the default tool row
-    if (data.inventory.hotbar) inv.setHotbar(data.inventory.hotbar);
+    if (data.inventory.hotbar) inv.setHotbar(data.inventory.hotbar.map(id => id === null ? null : migrateOreId(id)));
     // Saves from before the slingshot: it joins the hotbar once (if a slot is free)
     if (data.inventory.items.slingshot === undefined && !inv.isOnHotbar('slingshot')) inv.addToHotbar('slingshot');
     // Saves from before dynamite: the new starter stack joins the hotbar once (if a slot is free)
     if (data.inventory.items.dynamite === undefined && !inv.isOnHotbar('dynamite')) inv.addToHotbar('dynamite');
     if (data.inventory.capacity) inv.setCapacity(data.inventory.capacity);
 
-    w.character.respawn(new THREE.Vector3(...data.player).add(new THREE.Vector3(0, 0.3, 0)));
+    const [px, py, pz] = data.player;
+    w.character.respawn(new THREE.Vector3(px, py + (restoring ? 0 : 0.3), pz));
     if (data.vehicle) {
       const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), data.vehicle.yaw);
       w.vehicle.body.setTranslation({ x: data.vehicle.p[0], y: data.vehicle.p[1], z: data.vehicle.p[2] }, true);
@@ -448,16 +519,66 @@ export class SaveSystem {
     }
     if (data.moped) w.moped.place(new THREE.Vector3(...data.moped.p), data.moped.yaw);
     if (data.boat) w.boat.place(new THREE.Vector3(...data.boat.p), data.boat.yaw);
-    if (data.pets?.length) w.gameplay.pets.deserialize(data.pets);
-    w.gameplay.storage?.deserialize(data.storage);
-    if (data.workers && w.gameplay.workers) w.gameplay.workers.deserialize(data.workers);
+    w.bulldozer.place(data.bulldozer ? new THREE.Vector3(...data.bulldozer.p) : undefined, data.bulldozer?.yaw);
+    if (data.pets?.length || (restoring && data.pets)) w.gameplay.pets.deserialize(data.pets);
+    w.gameplay.storage?.deserialize(data.storage && mergeOreStacks(data.storage));
+    if (data.workers && w.gameplay.workers) {
+      w.gameplay.workers.deserialize(data.workers.map(worker => ({
+        ...worker, carry: worker.carry?.map(item => ({ ...item, itemId: migrateOreId(item.itemId) })),
+      })));
+    }
     w.rocks.restoreAuthored(data.authoredRocks ?? []);
-    w.gameplay.pests.restoreAuthored(data.authoredPests ?? []);
-    this.onApplied?.();
+    // Older worlds still carry enemy placements made before the map was cleared.
+    if (data.version === LEGACY_SAVE_VERSION) w.gameplay.pests.clear();
+    else w.gameplay.pests.restoreAuthored(data.authoredPests ?? []);
   }
 
   /** Called after a save was applied (the engine then uploads the new world to the GPU in one go). */
-  public onApplied: (() => void) | null = null;
+  public onApplied: ((restoring: boolean) => void) | null = null;
+
+  public get needsRecovery(): boolean {
+    return this.recoveryRequired;
+  }
+
+  private restoreWorld(data: WorldSaveData): boolean {
+    const { exploration, gameplay } = this.world;
+    const previousCave = exploration.inCave;
+    const previousAnchor = gameplay.anchorOverride;
+    let previous: WorldSaveData;
+    try {
+      previous = this.captureWorld(true);
+    } catch (error) {
+      console.warn('[SaveSystem] could not snapshot the current world', error);
+      return false;
+    }
+
+    try {
+      this.apply(data);
+      this.recoveryRequired = false;
+    } catch (error) {
+      console.warn('[SaveSystem] load failed; restoring the previous world', error);
+      try {
+        this.apply(previous, true);
+        exploration.inCave = previousCave;
+        gameplay.anchorOverride = previousAnchor;
+        this.notifyApplied(true);
+      } catch (restoreError) {
+        this.recoveryRequired = true;
+        console.error('[SaveSystem] failed to restore the previous world', restoreError);
+      }
+      return false;
+    }
+    this.notifyApplied(false);
+    return true;
+  }
+
+  private notifyApplied(restoring: boolean): void {
+    try {
+      this.onApplied?.(restoring);
+    } catch (error) {
+      console.error('[SaveSystem] post-load notification failed', error);
+    }
+  }
 
   // ---------------------------------------------------------------- slots
 
@@ -486,6 +607,7 @@ export class SaveSystem {
   }
 
   public save(slot: string): boolean {
+    if (this.recoveryRequired) return false;
     try {
       localStorage.setItem(KEY_PREFIX + slot, this.serializeCapture());
       return true;
@@ -497,14 +619,7 @@ export class SaveSystem {
 
   public load(slot: string): boolean {
     const data = SaveSystem.read(slot);
-    if (!data) return false;
-    try {
-      this.apply(data);
-      return true;
-    } catch (err) {
-      console.warn('[SaveSystem] load failed; current world was kept where possible', err);
-      return false;
-    }
+    return data !== null && this.restoreWorld(data);
   }
 
   public static read(slot: string): WorldSaveData | null {
@@ -566,8 +681,7 @@ export class SaveSystem {
       if (!res.ok || signal?.aborted) return false;
       const data: unknown = await res.json();
       if (signal?.aborted || !isWorldSaveData(data)) return false;
-      this.apply(data);
-      return true;
+      return this.restoreWorld(data);
     } catch {
       return false;
     }
@@ -586,27 +700,7 @@ export class SaveSystem {
       }
       if (!isWorldSaveData(parsed)) return false;
 
-      // Keep a rollback snapshot so a runtime failure during rebuild cannot leave a half-imported world.
-      let previous: WorldSaveData;
-      try {
-        previous = this.capture();
-      } catch (err) {
-        console.warn('[SaveSystem] could not snapshot the current world before import', err);
-        return false;
-      }
-
-      try {
-        this.apply(parsed);
-        return true;
-      } catch (err) {
-        console.warn('[SaveSystem] import failed; restoring the previous world', err);
-        try {
-          this.apply(previous);
-        } catch (restoreError) {
-          console.error('[SaveSystem] failed to restore the previous world after import failure', restoreError);
-        }
-        return false;
-      }
+      return this.restoreWorld(parsed);
     }).catch((err) => {
       console.warn('[SaveSystem] could not read import file', err);
       return false;

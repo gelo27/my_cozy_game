@@ -24,9 +24,11 @@ import { COLLISION_GROUPS } from '../config/constants';
 import { BuildingPieceType, BuiltPiece } from '../building/types/BuildingTypes';
 import { worldSettings } from '../world/WorldSettings';
 import { critterSounds } from './CritterSounds';
-import { RECIPES, FISH_IDS, SEA_FISH_IDS, DISH_BUFF, Recipe } from './Recipes';
+import { RECIPES, DISH_BUFF, Recipe, matchesRecipe } from './Recipes';
 import { audioEngine } from '../audio/AudioEngine';
+import { NpcVoice } from '../audio/NpcVoice';
 import { CompanionNPC } from '../npc/CompanionNPC';
+import { NpcAnimationView } from '../npc/NpcAnimationView';
 import { MAX_WORKERS, WORKER_HIRE_COST, WorkerManager } from '../npc/WorkerManager';
 import { CROP_DEFINITIONS, CROP_TYPES } from '../farming/types/FarmingTypes';
 import { DISH_ORDER, WorkerNPC } from '../npc/WorkerNPC';
@@ -83,7 +85,6 @@ export interface GameplayPrompt {
 export interface GameplayHudState {
   fishing: FishingState | null;
   panel: GameplayPanel;
-  cooking: { recipeId: string; progress: number } | null;
   buff: { label: string; secondsLeft: number } | null;
   weather: WeatherType;
   season: Season;
@@ -124,6 +125,10 @@ const FAINT_RAGDOLL_MS = 2800;
  * Owns one-button interaction routing so the E key / touch button always does the obvious thing.
  */
 export class GameplayManager {
+  private readonly npcAnimationView = new NpcAnimationView();
+  public readonly npcVoice = new NpcVoice();
+  private npcGreetingTimer = 0;
+  private npcAudioDriving = false;
   public panel: GameplayPanel = null;
   public prompt: GameplayPrompt | null = null;
   public readonly fishing: FishingSystem;
@@ -154,7 +159,6 @@ export class GameplayManager {
   /** Bumped on any change the HUD should show immediately. */
   public revision = 0;
 
-  private cookingJob: { recipe: Recipe; remaining: number } | null = null;
   private buff: { dishId: string; remaining: number; speed: number } | null = null;
   private baseSpeeds: { walk: number; sprint: number } | null = null;
   private promptTimer = 0;
@@ -352,7 +356,6 @@ export class GameplayManager {
       const seconds = SLEEP_HOURS * Math.max(0, worldSettings.secondsPerHour);
       if (seconds > 0) {
         this.onTimeSkip(seconds);
-        this.updateCooking(seconds);
         this.updateBuff(seconds);
       }
       this.lastSleepNight = s.night;
@@ -452,16 +455,32 @@ export class GameplayManager {
 
   // ---------------------------------------------------------------- frame
 
-  public update(dt: number, input: InputManager, isDriving: boolean, keysG: boolean): void {
+  public update(dt: number, input: InputManager, isDriving: boolean, keysG: boolean, npcCamera: THREE.PerspectiveCamera | null = null, reduceNpcPoses = false): void {
     const pos = this.character.getPosition();
     const moving = pos.distanceToSquared(this.lastPlayerPos) > 0.0004;
     this.lastPlayerPos.copy(pos);
     const anchor = this.anchorOverride ?? pos;
     this.pets.update(dt, anchor, moving && !this.anchorOverride);
-    this.companion?.update(dt, anchor);
-    this.workers?.update(dt, pos);
+    this.npcAnimationView.update(npcCamera, reduceNpcPoses);
+    const animationView = npcCamera ? this.npcAnimationView : null;
+    if (this.companion) {
+      this.companion.animationView = reduceNpcPoses ? animationView : null;
+      this.companion.update(dt, anchor, !this.anchorOverride && !!this.character.swimAbility?.isSwimming);
+    }
+    this.npcAudioDriving = isDriving;
+    this.workers?.update(dt, pos, animationView);
+    this.npcGreetingTimer -= dt;
+    if (this.npcGreetingTimer <= 0) {
+      this.npcGreetingTimer = 1;
+      if (this.npcVoice.ambientReady && this.canHearAmbientNpc) {
+        const { day, timeOfDay } = worldSettings;
+        const worker = this.workers?.nearest(pos, 4, (w) => !w.asleep && this.npcVoice.canGreet(w, day));
+        if (worker) {
+          this.npcVoice.greet(worker, worker.model.group.position, pos, day, timeOfDay);
+        }
+      }
+    }
     this.updateBuff(dt);
-    this.updateCooking(dt);
     this.invulnerable -= dt;
     this.douseInWater(pos);
     if (!this.sleep) playerHealth.update(dt);
@@ -716,7 +735,7 @@ export class GameplayManager {
       this.promptTimer = 0;
     } else if (action === 'npc' && this.companion) {
       const following = this.companion.toggleFollow();
-      audioEngine.at(this.companion.getPosition()).playBuildSelect();
+      this.npcVoice.say(this.companion, following ? 'follow' : 'wait', this.companion.model.group.position, pos, true);
       this.onNotify(t(following ? 'npc.following' : 'npc.waiting', { name: this.companion.name }), 'info');
       this.promptTimer = 0;
     } else if (action === 'worker') {
@@ -728,7 +747,9 @@ export class GameplayManager {
           if (this.menuWorker && this.menuWorker !== w) this.menuWorker.talking = false;
           this.menuWorker = w;
           w.talking = true; // stops working while the menu is open
-          audioEngine.at(w.getPosition()).playBuildSelect();
+          if (!this.npcVoice.greet(w, w.model.group.position, pos, worldSettings.day, worldSettings.timeOfDay, true)) {
+            audioEngine.at(w.getPosition()).playBuildSelect();
+          }
         }
       }
       this.promptTimer = 0;
@@ -907,6 +928,11 @@ export class GameplayManager {
       const have = this.inventory.getItemCount(id);
       if (have > 0) n += this.storeItem(id, have);
     }
+    if (n > 0) {
+      const pos = this.playerPosition;
+      const worker = this.workers?.nearest(pos, 4, (w) => !w.asleep);
+      if (worker) this.npcVoice.say(worker, 'thanks', worker.model.group.position, pos, true);
+    }
     return n;
   }
 
@@ -934,8 +960,10 @@ export class GameplayManager {
   /** A job picked in the radial menu: the worker takes it and the menu closes. */
   public setWorkerRole(w: WorkerNPC, role: WorkerRole): void {
     if (!this.workers) return;
+    const changed = w.role !== role;
     w.setRole(role);
-    audioEngine.at(w.getPosition()).playBuildSelect();
+    if (changed) this.npcVoice.say(w, Math.random() < 0.5 ? 'accept' : 'okay', w.model.group.position, this.playerPosition, true);
+    else audioEngine.at(w.getPosition()).playBuildSelect();
     this.onNotify(t('worker.roleSet', { name: w.name, role: this.workers.roleLabel(role), energy: Math.round(w.energy) }), 'info');
     if (this.panel === 'workerMenu') this.openPanel(null);
   }
@@ -943,6 +971,17 @@ export class GameplayManager {
   /** Player position (the radial menu closes when the player walks away from the worker). */
   public get playerPosition(): THREE.Vector3 {
     return this.character.getPosition();
+  }
+
+  private get canHearAmbientNpc(): boolean {
+    return !this.npcAudioDriving && !this.sleep && !this.anchorOverride && !this.explore?.inCave && !this.explore?.fading &&
+      uiScreens.current === null && !audioEngine.isUnderwater;
+  }
+
+  public onWorkerJobDone(worker: WorkerNPC, listener: THREE.Vector3): void {
+    if (!this.canHearAmbientNpc || !this.npcVoice.ambientReady || Math.random() >= 0.24) return;
+    const roll = Math.random();
+    this.npcVoice.say(worker, roll < 1 / 3 ? 'done' : roll < 2 / 3 ? 'ready' : 'finished', worker.model.group.position, listener);
   }
 
   // ---------------------------------------------------------------- cooking
@@ -954,46 +993,12 @@ export class GameplayManager {
     return !recipe.locked || this.knownRecipes.has(recipe.id);
   }
 
-  public countIngredient(itemId: string): number {
-    if (itemId === 'fish_any') return FISH_IDS.reduce((s, id) => s + this.inventory.getItemCount(id), 0);
-    if (itemId === 'fish_sea_any') return SEA_FISH_IDS.reduce((s, id) => s + this.inventory.getItemCount(id), 0);
-    return this.inventory.getItemCount(itemId);
-  }
-
-  public canCook(recipe: Recipe): boolean {
-    return !this.cookingJob && this.isRecipeKnown(recipe) && recipe.ingredients.every((i) => this.countIngredient(i.itemId) >= i.count);
-  }
-
-  public cook(recipeId: string): void {
-    const recipe = RECIPES.find((r) => r.id === recipeId);
-    if (!recipe || !this.canCook(recipe)) return;
-    for (const ing of recipe.ingredients) {
-      if (ing.itemId === 'fish_any' || ing.itemId === 'fish_sea_any') {
-        let left = ing.count;
-        // Use the cheapest fish first
-        for (const id of ing.itemId === 'fish_any' ? FISH_IDS : SEA_FISH_IDS) {
-          while (left > 0 && this.inventory.removeItem(id, 1)) left--;
-        }
-      } else {
-        this.inventory.removeItem(ing.itemId, ing.count);
-      }
-    }
-    this.cookingJob = { recipe, remaining: recipe.seconds };
-    audioEngine.playBuildSelect();
+  public finishCooking(recipe: Recipe, ingredients: readonly string[]): boolean {
+    if (this.panel !== 'cook' || !RECIPES.includes(recipe) || !this.isRecipeKnown(recipe)) return false;
+    if (!matchesRecipe(recipe, ingredients) || !this.inventory.cookDish(recipe.dishId, ingredients)) return false;
+    audioEngine.playHarvest();
     this.revision++;
-  }
-
-  private updateCooking(dt: number): void {
-    if (!this.cookingJob) return;
-    this.cookingJob.remaining -= dt;
-    if (this.cookingJob.remaining <= 0) {
-      const { recipe } = this.cookingJob;
-      this.cookingJob = null;
-      this.inventory.addItem(recipe.dishId, 1);
-      audioEngine.playHarvest();
-      this.onNotify(t('play.cooked', { name: dataName('recipe', recipe.id, recipe.name) }), 'success');
-    }
-    this.revision++;
+    return true;
   }
 
   // ---------------------------------------------------------------- food buff
@@ -1053,9 +1058,6 @@ export class GameplayManager {
       // No prompt here: it reaches the HUD through promptStore (it changes on every field edge)
       fishing: f.phase === 'idle' ? null : { ...f },
       panel: this.panel,
-      cooking: this.cookingJob
-        ? { recipeId: this.cookingJob.recipe.id, progress: 1 - this.cookingJob.remaining / this.cookingJob.recipe.seconds }
-        : null,
       buff: this.buff
         ? { label: dataName('item', this.buff.dishId, this.inventory.getItem(this.buff.dishId)?.name ?? ''), secondsLeft: Math.ceil(this.buff.remaining) }
         : null,
@@ -1083,6 +1085,7 @@ export class GameplayManager {
   }
 
   public dispose(): void {
+    this.npcVoice.clear();
     this.slingshot.dispose();
     this.lockOn.dispose();
     this.healthBars.dispose();

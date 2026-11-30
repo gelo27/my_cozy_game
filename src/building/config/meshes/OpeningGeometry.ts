@@ -1,10 +1,20 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { MODULE_SIZE, WALL_THICKNESS } from '../BuildingConstants';
+import { BAY_EAVE_Y, BAY_RIDGE_X, BAY_FOOTPRINT, MODULE_SIZE, WALL_THICKNESS } from '../BuildingConstants';
 import { BUILDING_MATERIALS } from '../BuildingMaterials';
-import { openingContour } from '../../OpeningContour';
+import { ARCH_DOOR_JAMB, ARCH_DOOR_LEAF_DEPTH, archedDoorContour, doorwayClearance, openingContour } from '../../OpeningContour';
 import type { PieceMeshTemplate } from './PieceMeshTemplate';
-import { WALL_EDGE_MATERIAL } from '../DefaultWallMaterials';
+import { applyExtrudedWallFaces } from '../DefaultWallMaterials';
+
+function glassPane(width: number, height: number, depth: number, x: number, y: number): THREE.BufferGeometry {
+  const face = new THREE.PlaneGeometry(width, height);
+  const rear = face.clone().rotateY(Math.PI).translate(x, y, -depth / 2);
+  face.translate(x, y, depth / 2);
+  const geometry = mergeGeometries([face, rear])!;
+  face.dispose();
+  rear.dispose();
+  return geometry;
+}
 
 /**
  * Builds stylized separate window geometry with larger outer frame,
@@ -65,14 +75,19 @@ export function buildWindowPieceGeometry(width: number, height: number): PieceMe
     p.dispose();
   }
 
-  // 4. Glass pane in center
+  // Each opening above a sill or crossbar has its own pane coordinates.
   const glassW = Math.max(0.1, innerOpeningW - innerBorder * 2);
   const glassH = Math.max(0.1, innerOpeningH - innerBorder * 2);
-  const glassGeo = new THREE.BoxGeometry(glassW, glassH, 0.02);
+  const panes = [-1, 1].flatMap((x) => [-1, 1].map((y) => glassPane(
+    (glassW - crossWidth) / 2, (glassH - crossWidth) / 2, 0.02,
+    x * (glassW + crossWidth) / 4, y * (glassH + crossWidth) / 4,
+  )));
+  const glassGeo = mergeGeometries(panes)!;
+  panes.forEach((pane) => pane.dispose());
 
   // Combined geometry with material groups:
   // group 0 = windowChecker material (outer/inner frames + cross)
-  // group 1 = windowGlass material (center translucent pane)
+  // group 1 = windowGlass material (four glazed openings)
   const finalGeo = mergeGeometries([mergedFrame, glassGeo], true)!;
   mergedFrame.dispose();
   glassGeo.dispose();
@@ -84,12 +99,72 @@ export function buildWindowPieceGeometry(width: number, height: number): PieceMe
   };
 }
 
+/** Three glazed faces share a continuous sill and cap around an open interior recess. */
+export function buildBayWindowGeometry(): PieceMeshTemplate {
+  const footprint = new THREE.Shape(BAY_FOOTPRINT.map(([x, z]) => new THREE.Vector2(x, -z)));
+  const sill = new THREE.ExtrudeGeometry(footprint, { depth: 0.09, bevelEnabled: false })
+    .rotateX(-Math.PI / 2).translate(0, -0.75, 0);
+  const frame: THREE.BufferGeometry[] = [sill, sill.clone().translate(0, BAY_EAVE_Y + 0.66, 0)];
+  const panes: THREE.BufferGeometry[] = [];
+  const corners = BAY_FOOTPRINT.slice(1, 5);
+  const paneBottom = -0.66;
+  const paneTop = BAY_EAVE_Y - 0.09;
+  const paneHeight = paneTop - paneBottom;
+  const paneCenter = (paneTop + paneBottom) / 2;
+  for (const [x, z] of corners) {
+    const post = new THREE.BoxGeometry(0.1, paneHeight, 0.15);
+    frame.push(post.translate(x * 0.96, paneCenter, z - 0.075).toNonIndexed());
+  }
+  for (let i = 1; i < corners.length; i++) {
+    const [ax, az] = corners[i - 1];
+    const [bx, bz] = corners[i];
+    const dx = (bx - ax) * 0.96;
+    const dz = bz - az;
+    const panel = (height: number, depth: number, y: number) =>
+      new THREE.BoxGeometry(Math.hypot(dx, dz), height, depth)
+        .rotateY(-Math.atan2(dz, dx))
+        .translate((ax + bx) * 0.48, y, (az + bz) / 2 - 0.075).toNonIndexed();
+    panes.push(panel(paneHeight, 0.014, paneCenter));
+  }
+  const wood = mergeGeometries(frame)!;
+  const glass = mergeGeometries(panes)!;
+  // The ridge meets the wall. Separate face normals keep the hips crisp.
+  const eave = BAY_FOOTPRINT.map(([x, z]) => new THREE.Vector3(x, BAY_EAVE_Y, z));
+  const left = new THREE.Vector3(-BAY_RIDGE_X, 0.75, eave[0].z);
+  const right = new THREE.Vector3(BAY_RIDGE_X, 0.75, eave[0].z);
+  const [a, b, c, d, e, f] = eave;
+  const triangles = [a,b,left, b,c,left, c,d,right, c,right,left,
+    d,e,right, e,f,right, f,a,left, f,left,right];
+  const roof = new THREE.BufferGeometry().setFromPoints(triangles);
+  roof.computeVertexNormals();
+  roof.setAttribute('uv', new THREE.Float32BufferAttribute(
+    triangles.flatMap(p => [p.x, p.z + p.y]), 2));
+  const geometry = mergeGeometries([wood, glass, roof], true)!;
+  for (const part of [...frame, ...panes, wood, glass, roof]) part.dispose();
+  return { geometry, materials: [BUILDING_MATERIALS.woodCream, BUILDING_MATERIALS.windowGlass,
+    BUILDING_MATERIALS.roofSlate], boundingBox: new THREE.Box3() };
+}
+
+
 /** A single operable sash has one horizontal meeting rail and no central mullion. */
 export function buildSingleHungWindowPieceGeometry(width: number, height: number): PieceMeshTemplate {
   return buildArchedWindowPieceGeometry(width, height, 'singleHung');
 }
 
 type SpecialWindowStyle = 'arch' | 'palladian' | 'round' | 'singleHung';
+
+/** Extruded panes need normalized face coordinates for the frost rim. */
+function normalizeGlassUv(geometry: THREE.BufferGeometry): void {
+  geometry.computeBoundingBox();
+  const { min, max } = geometry.boundingBox!;
+  const width = max.x - min.x;
+  const height = max.y - min.y;
+  const position = geometry.getAttribute('position');
+  const uv = geometry.getAttribute('uv');
+  for (let i = 0; i < uv.count; i++) {
+    uv.setXY(i, (position.getX(i) - min.x) / width, (position.getY(i) - min.y) / height);
+  }
+}
 
 /** Clean framed specialty windows: curved frame and glazing are built from matching profiles. */
 export function buildArchedWindowPieceGeometry(width: number, height: number, style: SpecialWindowStyle = 'arch'): PieceMeshTemplate {
@@ -136,7 +211,19 @@ export function buildArchedWindowPieceGeometry(width: number, height: number, st
 
   const frame = mergeGeometries(parts)!;
   parts.forEach(part => part.dispose());
-  const glass = extrude(new THREE.Shape(inner), 0.014);
+  let glass: THREE.BufferGeometry;
+  if (style === 'singleHung') {
+    const openingHeight = height - 2 * border;
+    const paneHeight = (openingHeight - 0.05) / 2;
+    const panes = [-1, 1].map((side) => glassPane(width - 2 * border, paneHeight, 0.014, 0, side * (openingHeight + 0.05) / 4));
+    const indexed = mergeGeometries(panes)!;
+    glass = indexed.toNonIndexed();
+    indexed.dispose();
+    panes.forEach((pane) => pane.dispose());
+  } else {
+    glass = extrude(new THREE.Shape(inner), 0.014);
+    normalizeGlassUv(glass);
+  }
   const geometry = mergeGeometries([frame, glass], true)!;
   frame.dispose();
   glass.dispose();
@@ -188,49 +275,136 @@ export function buildOuterDoorFrameGeometry(width: number, height: number): Piec
   };
 }
 
-export function buildDoorwayWallGeometry(width: number, height: number): PieceMeshTemplate {
-  const topHeaderH = 0.12;
-  const jambW = width === 2.0 ? 0.10 : 0.08;
-  const openingW = width - jambW * 2;
-  const openingH = height - topHeaderH;
+function extrudeOpening(shape: THREE.Shape, depth: number): THREE.ExtrudeGeometry {
+  return new THREE.ExtrudeGeometry(shape, { depth, bevelEnabled: false }).translate(0, 0, -depth / 2);
+}
 
-  // 1. Main wall body lintel & posts (plain white, like the default wall edges)
-  const lintelGeo = new THREE.BoxGeometry(width, topHeaderH, WALL_THICKNESS);
-  lintelGeo.translate(0, height / 2 - topHeaderH / 2, 0);
+/** A single U-shaped solid, with no threshold or internal faces where the jambs meet the lintel. */
+function openBottomFrame(outer: THREE.Vector2[], inner: THREE.Vector2[], depth: number): THREE.ExtrudeGeometry {
+  const outline = [...outer.slice(1), outer[0], inner[0], ...inner.slice(1).reverse()];
+  return extrudeOpening(new THREE.Shape(outline), depth);
+}
 
-  const leftPostGeo = new THREE.BoxGeometry(jambW, openingH, WALL_THICKNESS);
-  leftPostGeo.translate(-width / 2 + jambW / 2, -height / 2 + openingH / 2, 0);
+export function buildDoorwayWallGeometry(width: number, height: number, arched = false): PieceMeshTemplate {
+  const { halfWidth, top } = doorwayClearance(width, height);
+  const bottom = -height / 2;
+  const outer = openingContour('rect', width, height);
+  const inner = openingContour(arched ? 'arch' : 'rect', halfWidth * 2, top - bottom, 0, Math.min(halfWidth, 0.42));
+  for (const point of inner) point.y += (top + bottom) / 2;
+  const geometry = openBottomFrame(outer, inner, WALL_THICKNESS);
+  return { geometry, materials: applyExtrudedWallFaces(geometry, width, height), boundingBox: new THREE.Box3() };
+}
 
-  const rightPostGeo = new THREE.BoxGeometry(jambW, openingH, WALL_THICKNESS);
-  rightPostGeo.translate(width / 2 - jambW / 2, -height / 2 + openingH / 2, 0);
+let archFrame: PieceMeshTemplate | undefined;
+let archLeaf: PieceMeshTemplate | undefined;
+let archPanelCollider: THREE.BufferGeometry | undefined;
 
-  const mergedWallBody = mergeGeometries([lintelGeo, leftPostGeo, rightPostGeo])!;
-  lintelGeo.dispose(); leftPostGeo.dispose(); rightPostGeo.dispose();
-
-  // 2. Door frame trim (зверху, зліва, справа) - woodDark material
-  const trimThickness = WALL_THICKNESS + 0.04;
-  const trimBorder = 0.05;
-
-  const topTrim = new THREE.BoxGeometry(openingW + trimBorder * 2, trimBorder, trimThickness);
-  topTrim.translate(0, -height / 2 + openingH - trimBorder / 2, 0);
-
-  const leftTrim = new THREE.BoxGeometry(trimBorder, openingH, trimThickness);
-  leftTrim.translate(-openingW / 2 - trimBorder / 2, -height / 2 + openingH / 2, 0);
-
-  const rightTrim = new THREE.BoxGeometry(trimBorder, openingH, trimThickness);
-  rightTrim.translate(openingW / 2 + trimBorder / 2, -height / 2 + openingH / 2, 0);
-
-  const mergedTrim = mergeGeometries([topTrim, leftTrim, rightTrim])!;
-  topTrim.dispose(); leftTrim.dispose(); rightTrim.dispose();
-
-  const finalGeo = mergeGeometries([mergedWallBody, mergedTrim], true)!;
-  mergedWallBody.dispose(); mergedTrim.dispose();
-
-  return {
-    geometry: finalGeo,
-    materials: [WALL_EDGE_MATERIAL, BUILDING_MATERIALS.woodDark],
+export function getArchedDoorFrame(): PieceMeshTemplate {
+  return archFrame ??= {
+    geometry: openBottomFrame(archedDoorContour(), archedDoorContour(ARCH_DOOR_JAMB), WALL_THICKNESS + 0.012),
+    materials: [BUILDING_MATERIALS.greenhouseFrame],
     boundingBox: new THREE.Box3(),
   };
+}
+
+export function getArchedDoorPanelCollider(): THREE.BufferGeometry {
+  return archPanelCollider ??= extrudeOpening(new THREE.Shape(archedDoorContour(ARCH_DOOR_JAMB + 0.004, -0.99)), ARCH_DOOR_LEAF_DEPTH);
+}
+
+export function getArchedDoorLeaf(): PieceMeshTemplate {
+  if (archLeaf) return archLeaf;
+  const panel = new THREE.Shape(archedDoorContour(ARCH_DOOR_JAMB + 0.004, -0.99));
+  const glazing = openingContour('arch', 0.52, 0.49);
+  for (const point of glazing) point.y += 0.435;
+  panel.holes.push(new THREE.Path(glazing.slice().reverse()));
+
+  const wood = extrudeOpening(panel, ARCH_DOOR_LEAF_DEPTH);
+  const bar = (width: number, height: number, y: number) => {
+    const box = new THREE.BoxGeometry(width, height, ARCH_DOOR_LEAF_DEPTH);
+    box.translate(0, y, 0);
+    const result = box.toNonIndexed();
+    box.dispose();
+    return result;
+  };
+  const woodParts = [wood, bar(0.52, 0.022, 0.43), bar(0.022, 0.488, 0.435)];
+  const panelWithBars = mergeGeometries(woodParts)!;
+  const glass = extrudeOpening(new THREE.Shape(glazing), 0.012);
+  normalizeGlassUv(glass);
+  const knob = new THREE.SphereGeometry(0.032, 10, 6);
+  const handles = [0.052, -0.052].map(z => {
+    const part = knob.toNonIndexed();
+    part.translate(0.31, -0.05, z);
+    return part;
+  });
+  const hardware = mergeGeometries(handles)!;
+  const geometry = mergeGeometries([panelWithBars, glass, hardware], true)!;
+  for (const part of [...woodParts, panelWithBars, glass, knob, ...handles, hardware]) part.dispose();
+  archLeaf = {
+    geometry,
+    materials: [BUILDING_MATERIALS.wood, BUILDING_MATERIALS.windowGlass, BUILDING_MATERIALS.brassHardware],
+    boundingBox: new THREE.Box3(),
+  };
+  return archLeaf;
+}
+
+let frenchFrame: PieceMeshTemplate | undefined;
+let frenchLeaves: [PieceMeshTemplate, PieceMeshTemplate] | undefined;
+
+export function getFrenchDoorFrame(): PieceMeshTemplate {
+  if (frenchFrame) return frenchFrame;
+  const width = MODULE_SIZE;
+  const height = MODULE_SIZE;
+  const { halfWidth, top } = doorwayClearance(width, height);
+  const bottom = -height / 2;
+  const inner = openingContour('rect', halfWidth * 2, top - bottom);
+  for (const point of inner) point.y += (top + bottom) / 2;
+  frenchFrame = {
+    geometry: openBottomFrame(openingContour('rect', width, height), inner, WALL_THICKNESS + 0.026),
+    materials: [BUILDING_MATERIALS.woodWhiteDoor],
+    boundingBox: new THREE.Box3(),
+  };
+  return frenchFrame;
+}
+
+export function getFrenchDoorLeaves(): [PieceMeshTemplate, PieceMeshTemplate] {
+  if (frenchLeaves) return frenchLeaves;
+  const width = 0.896;
+  const height = 1.874;
+  const thickness = 0.06;
+  const stile = 0.075;
+  const rail = 0.115;
+  const glassWidth = width - 2 * stile;
+  const glassHeight = height - 2 * rail;
+  const box = (w: number, h: number, d: number, x = 0, y = 0, z = 0) =>
+    new THREE.BoxGeometry(w, h, d).translate(x, y, z);
+  const wood = [
+    ...[-1, 1].map(side => box(stile, height, thickness, side * (width - stile) / 2)),
+    ...[-1, 1].map(side => box(glassWidth, rail, thickness, 0, side * (height - rail) / 2)),
+    box(0.025, glassHeight, thickness * 0.8),
+  ];
+  for (let row = 1; row < 5; row++) {
+    wood.push(box(glassWidth, 0.025, thickness * 0.8, 0, glassHeight * (row / 5 - 0.5)));
+  }
+  const grille = mergeGeometries(wood)!;
+  const glass = box(glassWidth, glassHeight, 0.012);
+  const makeLeaf = (side: number): PieceMeshTemplate => {
+    const x = side * (width / 2 - stile / 2);
+    const parts = [-1, 1].flatMap(face => [
+      box(0.033, 0.058, 0.025, x, 0, face * 0.034),
+      box(0.103, 0.02, 0.023, x - side * 0.043, 0, face * 0.055),
+    ]);
+    const handles = mergeGeometries(parts)!;
+    const geometry = mergeGeometries([grille, glass, handles], true)!;
+    for (const part of [...parts, handles]) part.dispose();
+    return {
+      geometry,
+      materials: [BUILDING_MATERIALS.woodWhiteDoor, BUILDING_MATERIALS.windowGlass, BUILDING_MATERIALS.fenceHardware],
+      boundingBox: new THREE.Box3(),
+    };
+  };
+  frenchLeaves = [makeLeaf(1), makeLeaf(-1)];
+  for (const part of [...wood, grille, glass]) part.dispose();
+  return frenchLeaves;
 }
 
 export function buildSingleDoorGeometry(): PieceMeshTemplate {

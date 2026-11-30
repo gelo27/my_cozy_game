@@ -4,25 +4,31 @@ import {
   TreePine, TreeDeciduous, Sprout, Gem, Mountain, Flower2, Cherry, Circle, Fence, Lamp, Armchair, Box, Wheat, Droplets,
   Flame, Mailbox, Package, MousePointer2, PaintBucket, Brush, Undo2, Redo2, Play, Save, FolderOpen, Download, Upload, Trash2,
   Copy, Crosshair, Activity, Layers, Sun, ArrowUpFromLine, ArrowDownToLine, Waves, Minus, Move3d, Rotate3d, Plus, Car,
-  PawPrint, User, Globe2, Terminal, Bug, Spline, Shell, Leaf, Music, Skull, Fish, X, SprayCan, Eraser, Search, Star, Clock3,
+  PawPrint, User, Globe2, Terminal, Bug, Spline, Shell, Leaf, Music, AudioLines, Skull, Fish, X, SprayCan, Eraser, Search, Star, Clock3, Monitor, Construction,
 } from 'lucide-react';
 import { RiverPanel } from './RiverPanel';
+import { BridgePanel } from './BridgePanel';
 import { MusicPanel } from './MusicPanel';
+import { NpcVoicePanel } from './NpcVoicePanel';
 import { CavePanel } from './CavePanel';
 import { ScenePanel } from './ScenePanel';
+import { RenderPanel } from './RenderPanel';
+import { NpcRoutePanel } from './NpcRoutePanel';
 import { btn, chip, Section, Slider, NumberField } from './EditorWidgets';
 import { GameEngine, DevStats } from '../../engine/GameEngine';
 import { EditorTool, isScatterable } from '../../editor/EditorController';
 import { PEST_KINDS, PestKind } from '../../gameplay/Pests';
 import { lockOnSettings } from '../../gameplay/LockOn';
-import { PROP_DEFS, PROP_DEF_MAP, PropCategory } from '../../world/PropSystem';
+import { PROP_DEFS, PROP_DEF_MAP, PropCategory, canTiltProp } from '../../world/PropSystem';
 import { WEB_LIMITS, WebParams, webSettings, setWebSetting, resetWebSettings } from '../../world/SpiderWebs';
 import { CHAIN_SPECIES, LILY_HEADS, algaeSettings, setAlgae, resetAlgaeSettings } from '../../world/AlgaeChains';
 import { TerrainTileType, TILE_DEFINITIONS } from '../../terrain/types/TerrainTypes';
 import { WeatherType, WEATHER_LABELS, WEATHER_PROFILES, WeatherProfiles, WeatherSound } from '../../world/WeatherSystem';
+import { auroraSettings, generateAuroraSeed, setAuroraSeed, setAuroraSettings } from '../../world/AuroraSettings';
 import { SEASONS, SEASON_LABELS, currentSeason } from '../../world/Seasons';
-import { worldSettings } from '../../world/WorldSettings';
+import { MAX_SEA_FLOOR_DEPTH, MIN_SEA_FLOOR_DEPTH, worldSettings } from '../../world/WorldSettings';
 import { duckweed } from '../../world/Duckweed';
+import { pondTint } from '../../world/PondTint';
 import { BIRD_SPECIES, birdSpeciesEnabled, setBirdSpeciesEnabled } from '../../audio/AmbientAudio';
 import { SaveSystem } from '../../world/SaveSystem';
 import { waterSettings, WaterSettings, WATER_DEFAULTS, saveWaterSettings, resetWaterSettings } from '../../world/WaterSettings';
@@ -49,7 +55,8 @@ function readEditorList(key: string): string[] {
 
 const CATEGORY_LABELS: Record<PropCategory, string> = { nature: 'Природа', decor: 'Декор', farm: 'Ферма', stations: 'Станції', objects: 'Об’єкти' };
 
-type Tab = 'world' | 'scene' | 'atmo' | 'water' | 'veg' | 'music' | 'save' | 'debug';
+type Tab = 'world' | 'scene' | 'atmo' | 'render' | 'water' | 'veg' | 'rocks' | 'music' | 'voice' | 'save' | 'debug';
+const RockGeneratorPanel = React.lazy(() => import('./RockGeneratorPanel'));
 
 interface EditorUIProps {
   engine: GameEngine;
@@ -102,11 +109,16 @@ export const EditorUI: React.FC<EditorUIProps> = (props) => {
     { id: 'cave', icon: Shell, label: 'Печери (6)' },
     { id: 'enemy', icon: Skull, label: 'Вороги (7)' },
     { id: 'duckweed', icon: Sprout, label: 'Ряска (8)' },
+    { id: 'pondTint', icon: Droplets, label: 'Колір ставка (0)' },
     { id: 'scatter', icon: SprayCan, label: 'Пензель об’єктів (9)' },
+    { id: 'bridge', icon: Construction, label: 'Мости' },
   ];
   const tabs: { id: Tab; icon: React.ElementType; label: string }[] = [
+    { id: 'voice', icon: AudioLines, label: 'Репліки NPC' },
+    { id: 'rocks', icon: Gem, label: 'Генератор каменів' },
     { id: 'scene', icon: Layers, label: 'Сцена та інспектор' },
     { id: 'atmo', icon: Sun, label: 'Час, погода, вода' },
+    { id: 'render', icon: Monitor, label: 'Рендер' },
     { id: 'water', icon: Waves, label: 'Шейдер води' },
     { id: 'veg', icon: Leaf, label: 'Рослинність' },
     { id: 'music', icon: Music, label: 'Музика' },
@@ -117,10 +129,10 @@ export const EditorUI: React.FC<EditorUIProps> = (props) => {
     ...tools.map((item) => ({ key: `tool:${item.id}`, label: item.label.replace(/ \(\d\)$/, ''), icon: item.icon })),
     ...tabs.map((item) => ({ key: `tab:${item.id}`, label: item.label, icon: item.icon })),
     ...[
-      ['atmo', 'Час доби'], ['atmo', 'Пора року'], ['atmo', 'Погода'], ['atmo', 'Нічні джерела світла'],
+      ['atmo', 'Час доби'], ['atmo', 'Пора року'], ['atmo', 'Погода'], ['atmo', 'Полярне сяйво'], ['atmo', 'Нічні джерела світла'],
       ['atmo', 'Голоси птахів'], ['atmo', 'Вода'], ['water', 'Параметри хвиль'], ['veg', 'Трава'],
       ['veg', 'Дерева'], ['scene', 'Швидкі перевірки'], ['scene', 'Ієрархія сцени'], ['save', 'Пресети середовища'],
-      ['debug', 'Продуктивність'], ['debug', 'Сценарії перевірки'],
+      ['render', 'Колір та експозиція'], ['debug', 'Продуктивність'], ['debug', 'Сценарії перевірки'],
     ].map(([tabId, label]) => ({ key: `section:${tabId}:${label}`, label, icon: Search })),
   ];
   const selectNav = (key: string) => {
@@ -199,7 +211,7 @@ export const EditorUI: React.FC<EditorUIProps> = (props) => {
       </div>
 
       {/* Left rail */}
-      <div className="absolute top-2 left-2 bottom-2 w-11 flex flex-col gap-1 bg-zinc-900/90 border border-white/10 rounded-xl p-1 shadow-xl pointer-events-auto">
+      <div className="absolute top-2 left-2 bottom-2 w-11 flex flex-col gap-1 overflow-y-auto bg-zinc-900/90 border border-white/10 rounded-xl p-1 shadow-xl pointer-events-auto [&>button]:shrink-0 [scrollbar-width:none]">
         {tools.map((t) => (
           <button
             key={t.id}
@@ -231,12 +243,20 @@ export const EditorUI: React.FC<EditorUIProps> = (props) => {
         {recent.length > 0 && <Section title="Нещодавні інструменти">
           <div className="flex flex-wrap gap-1">{recent.map((key) => <button key={key} className={chip(false)} onClick={() => selectNav(key)}><Clock3 className="h-3 w-3 text-sky-300" />{navLabel(key)}</button>)}</div>
         </Section>}
-        {tab === 'world' && <ToolPanel engine={engine} />}
+        {tab === 'world' && <ToolPanel engine={engine} rerender={rerender} />}
         {tab === 'scene' && <ScenePanel engine={engine} notice={props.notify} openTool={setTool} inspectProp={<SelectedInspector engine={engine} detailsOnly />} />}
         {tab === 'atmo' && <AtmospherePanel engine={engine} rerender={rerender} />}
+        {tab === 'render' && <RenderPanel engine={engine} />}
         {tab === 'water' && <WaterPanel rerender={rerender} />}
         {tab === 'veg' && <VegetationPanel rerender={rerender} />}
+        {tab === 'rocks' && <React.Suspense fallback={<p className="text-zinc-400">Завантаження генератора…</p>}>
+          <RockGeneratorPanel engine={engine} onPlace={(id) => {
+            editor.set('placeType', id);
+            setTool('place');
+          }} />
+        </React.Suspense>}
         {tab === 'music' && <MusicPanel />}
+        {tab === 'voice' && <NpcVoicePanel voice={world.gameplay.npcVoice} />}
         {tab === 'save' && <SavePanel engine={engine} notify={props.notify} />}
         {tab === 'debug' && <DebugTab {...props} />}
       </div>
@@ -251,8 +271,8 @@ export const EditorUI: React.FC<EditorUIProps> = (props) => {
 
 // ------------------------------------------------------------------ panels
 
-const ToolPanel: React.FC<{ engine: GameEngine }> = ({ engine }) => {
-  const editor = engine.world!.editor;
+const ToolPanel: React.FC<{ engine: GameEngine; rerender(): void }> = ({ engine, rerender }) => {
+  const { editor, props } = engine.world!;
   const s = editor.state;
   const [category, setCategory] = useState<PropCategory>('nature');
 
@@ -289,7 +309,8 @@ const ToolPanel: React.FC<{ engine: GameEngine }> = ({ engine }) => {
         </Section>
         <Section title="Об’єкт">
           <div className="grid grid-cols-3 gap-1">
-            {PROP_DEFS.filter((d) => d.category === category).map((d) => {
+            {(category === 'nature' ? [...PROP_DEFS.filter((d) => d.category === category),
+              ...props.serializeGeneratedRocks().map(({ id }) => props.getDefinition(id)!)] : PROP_DEFS.filter((d) => d.category === category)).map((d) => {
               const Icon = ICONS[d.icon] ?? Box;
               return (
                 <button
@@ -354,9 +375,51 @@ const ToolPanel: React.FC<{ engine: GameEngine }> = ({ engine }) => {
   }
 
   if (s.tool === 'river') return <RiverPanel engine={engine} />;
+  if (s.tool === 'bridge') return <BridgePanel engine={engine} />;
   if (s.tool === 'cave') return <CavePanel engine={engine} />;
   if (s.tool === 'enemy') return <EnemyPanel engine={engine} />;
   if (s.tool === 'scatter') return <ScatterPanel engine={engine} />;
+
+  if (s.tool === 'pondTint') {
+    const colors = [
+      ['pondShallowColor', 'Мілина'],
+      ['pondDeepColor', 'Глибина'],
+      ['pondFogColor', 'Під водою'],
+    ] as const;
+    return (
+      <Section title="Колір ставка">
+        <div className="flex gap-1">
+          <button className={chip(!s.pondTintErase)} onClick={() => editor.set('pondTintErase', false)}>Фарбувати</button>
+          <button className={chip(s.pondTintErase)} onClick={() => editor.set('pondTintErase', true)}>Стерти</button>
+        </div>
+        <Slider label="Радіус" value={s.brushRadius} min={1} max={20} step={1} onChange={(v) => editor.set('brushRadius', v)} fmt={(v) => `${v} м`} />
+        <Slider label="Сила" value={s.pondTintRate} min={0.1} max={4} step={0.1} onChange={(v) => editor.set('pondTintRate', v)} fmt={(v) => v.toFixed(1)} />
+        <div className="grid grid-cols-3 gap-2">
+          {colors.map(([key, label]) => (
+            <label key={key} className="flex flex-col items-center gap-1 text-[10px] text-zinc-400">
+              <input type="color" value={hexOf(waterSettings[key])} className="w-full h-7 bg-transparent border border-white/10 rounded cursor-pointer"
+                onChange={(e) => {
+                  waterSettings[key] = parseInt(e.target.value.slice(1), 16);
+                  saveWaterSettings();
+                  rerender();
+                }}
+              />
+              {label}
+            </label>
+          ))}
+        </div>
+        <button className={`${btn} gap-1.5 py-1.5 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25`}
+          onClick={() => {
+            if (pondTint.bounds.x > pondTint.bounds.z) return;
+            editor.trackPondTint();
+            pondTint.clear();
+          }}
+        >
+          <Trash2 className="w-3.5 h-3.5" /> Очистити маску
+        </button>
+      </Section>
+    );
+  }
 
   if (s.tool === 'duckweed') {
     return (
@@ -603,7 +666,8 @@ const SelectedInspector: React.FC<{ engine: GameEngine; detailsOnly?: boolean }>
   const id = editor.state.selectedPropId;
   const prop = id !== null ? props.get(id) : undefined;
   if (!prop) return <p className="text-zinc-500">Нічого не вибрано.</p>;
-  const def = PROP_DEFS.find((d) => d.id === prop.type);
+  const def = props.getDefinition(prop.type);
+  const canTilt = canTiltProp(prop.type);
   const update = (patch: { x?: number; y?: number; z?: number; rot?: number; scale?: number; tx?: number; tz?: number }) => {
     editor.trackSelectedProp();
     const p = prop.position.clone();
@@ -611,7 +675,7 @@ const SelectedInspector: React.FC<{ engine: GameEngine; detailsOnly?: boolean }>
     if (patch.y !== undefined) p.y = patch.y;
     if (patch.z !== undefined) p.z = patch.z;
     if (patch.y !== undefined) prop.grounded = false;
-    const tilt: [number, number] | undefined = def?.web
+    const tilt: [number, number] | undefined = canTilt
       ? [
           patch.tx !== undefined ? THREE.MathUtils.degToRad(patch.tx) : prop.tilt?.[0] ?? 0,
           patch.tz !== undefined ? THREE.MathUtils.degToRad(patch.tz) : prop.tilt?.[1] ?? 0,
@@ -630,7 +694,7 @@ const SelectedInspector: React.FC<{ engine: GameEngine; detailsOnly?: boolean }>
         <NumberField label="Поворот°" value={THREE.MathUtils.radToDeg(prop.rotationY)} onCommit={(v) => update({ rot: v })} />
         <NumberField label="Масштаб" value={prop.scale} onCommit={(v) => update({ scale: Math.max(0.05, v) })} />
       </div>}
-      {def?.web && (
+      {canTilt && (
         <div className="grid grid-cols-2 gap-1">
           <NumberField label="Нахил X°" value={THREE.MathUtils.radToDeg(prop.tilt?.[0] ?? 0)} onCommit={(v) => update({ tx: v })} />
           <NumberField label="Нахил Z°" value={THREE.MathUtils.radToDeg(prop.tilt?.[1] ?? 0)} onCommit={(v) => update({ tz: v })} />
@@ -963,6 +1027,9 @@ const BirdVoices: React.FC<{ engine: GameEngine; rerender(): void }> = ({ engine
 
 const AtmospherePanel: React.FC<{ engine: GameEngine; rerender(): void }> = ({ engine, rerender }) => {
   const w = engine.world!;
+  const appliedDepth = -w.terrain.seaFloorY;
+  const [seaFloorDepth, setSeaFloorDepth] = useState(appliedDepth);
+  useEffect(() => setSeaFloorDepth(appliedDepth), [appliedDepth]);
   const set = (fn: () => void) => {
     fn();
     rerender();
@@ -1040,6 +1107,90 @@ const AtmospherePanel: React.FC<{ engine: GameEngine; rerender(): void }> = ({ e
           </div>
         )}
       </Section>
+      <Section title="Полярне сяйво">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className={chip(auroraSettings.enabled)}
+            aria-pressed={auroraSettings.enabled}
+            onClick={() => set(() => setAuroraSettings({ enabled: !auroraSettings.enabled }))}
+          >
+            {auroraSettings.enabled ? 'Увімкнено' : 'Вимкнено'}
+          </button>
+          <button
+            type="button"
+            className={chip(false)}
+            onClick={() => set(() => w.weather.devAurora())}
+          >
+            Показати в ясну ніч
+          </button>
+          <button type="button" className={chip(false)} onClick={() => set(generateAuroraSeed)}>
+            Згенерувати закручення
+          </button>
+        </div>
+        <label className="flex flex-col gap-0.5">
+          <span className="text-[10px] text-zinc-500">Код форми</span>
+          <input
+            key={auroraSettings.seed}
+            type="number"
+            min={0}
+            step={1}
+            defaultValue={auroraSettings.seed}
+            onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+            onBlur={(e) => {
+              setAuroraSeed(e.currentTarget.valueAsNumber);
+              e.currentTarget.value = String(auroraSettings.seed);
+              rerender();
+            }}
+            className="w-full rounded border border-white/10 bg-black/30 px-1.5 py-1 tabular-nums text-zinc-100 outline-none focus:border-sky-500"
+          />
+        </label>
+        <Slider
+          label="Частка ясних ночей"
+          value={auroraSettings.frequency}
+          min={0}
+          max={1}
+          step={0.05}
+          onChange={(v) => set(() => setAuroraSettings({ frequency: v }))}
+          fmt={(v) => `${Math.round(v * 100)}%`}
+        />
+        <Slider
+          label="Яскравість"
+          value={auroraSettings.intensity}
+          min={0}
+          max={2}
+          step={0.01}
+          onChange={(v) => set(() => setAuroraSettings({ intensity: v }))}
+          fmt={(v) => `${Math.round(v * 100)}%`}
+        />
+        <Slider
+          label="Швидкість руху"
+          value={auroraSettings.speed}
+          min={0}
+          max={3}
+          step={0.05}
+          onChange={(v) => set(() => setAuroraSettings({ speed: v }))}
+          fmt={(v) => `×${v.toFixed(2)}`}
+        />
+        <Slider
+          label="Азимут (0° — північ)"
+          value={auroraSettings.azimuth}
+          min={0}
+          max={359}
+          step={1}
+          onChange={(v) => set(() => setAuroraSettings({ azimuth: v }))}
+          fmt={(v) => `${v}°`}
+        />
+        <label className="flex items-center justify-between text-zinc-400">
+          Колір
+          <input
+            type="color"
+            value={auroraSettings.color}
+            className="h-6 w-8 cursor-pointer rounded border border-white/10 bg-transparent"
+            onChange={(e) => set(() => setAuroraSettings({ color: e.target.value }))}
+          />
+        </label>
+      </Section>
       <WeatherTuner type={w.weather.weather} rerender={rerender} />
       <CloudShadowTuner rerender={rerender} />
       <NightLightModeTuner rerender={rerender} />
@@ -1054,6 +1205,26 @@ const AtmospherePanel: React.FC<{ engine: GameEngine; rerender(): void }> = ({ e
           onChange={(v) => set(() => (worldSettings.waterLevel = v))}
           fmt={(v) => `${v.toFixed(2)} м`}
         />
+        <Slider
+          label="Глибина морського дна від Y = 0"
+          value={seaFloorDepth}
+          min={MIN_SEA_FLOOR_DEPTH}
+          max={MAX_SEA_FLOOR_DEPTH}
+          step={1}
+          onChange={setSeaFloorDepth}
+          fmt={(depth) => `${depth} м`}
+        />
+        <button
+          type="button"
+          className={`${chip(false)} disabled:opacity-40`}
+          disabled={seaFloorDepth === appliedDepth}
+          onClick={() => set(() => {
+            w.editor.trackChange('Глибина морського дна', () => -w.terrain.seaFloorY, (depth) => w.terrain.setSeaFloorDepth(depth));
+            w.terrain.setSeaFloorDepth(seaFloorDepth);
+          })}
+        >
+          Застосувати глибину
+        </button>
       </Section>
       <CausticsTuner rerender={rerender} />
       <LightShaftTuner rerender={rerender} />
@@ -1290,18 +1461,6 @@ const WATER_GROUPS: { title: string; sliders: WaterSlider[] }[] = [
       { k: 'fresnel', label: 'Дзеркальність неба', min: 0, max: 1, step: 0.01, fmt: (v) => v.toFixed(2) },
       { k: 'glint', label: 'Блик сонця', min: 0, max: 8, step: 0.1, fmt: (v) => v.toFixed(1) },
       { k: 'glintSharpness', label: 'Гострота блику', min: 8, max: 1000, step: 1, fmt: (v) => v.toFixed(0) },
-    ],
-  },
-  {
-    title: 'Іскри на воді',
-    sliders: [
-      { k: 'sparkle', label: 'Яскравість іскор', min: 0, max: 20, step: 0.1, fmt: (v) => (v > 0 ? v.toFixed(1) : 'вимк.') },
-      { k: 'sparkleDensity', label: 'Частота іскор', min: 0, max: 1, step: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
-      { k: 'sparkleSize', label: 'Розмір грані', min: 0.04, max: 0.6, step: 0.01, fmt: (v) => `${Math.round(v * 100)} см` },
-      { k: 'sparkleSpread', label: 'Ширина доріжки', min: 0.05, max: 1, step: 0.01, fmt: (v) => v.toFixed(2) },
-      { k: 'sparkleStars', label: 'Зірочки (яскравість)', min: 0, max: 15, step: 0.1, fmt: (v) => (v > 0 ? v.toFixed(1) : 'вимк.') },
-      { k: 'sparkleStarSize', label: 'Розмір зірочок', min: 4, max: 64, step: 1, fmt: (v) => `${v} px` },
-      { k: 'sparkleStarDensity', label: 'Частота зірочок', min: 0, max: 1, step: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
     ],
   },
   {
@@ -1940,7 +2099,19 @@ const DebugTab: React.FC<EditorUIProps> = ({ engine, stats, isWireframe, onToggl
         <button className={chip(showConsole)} onClick={onToggleConsole}>
           <Terminal className="w-3.5 h-3.5" /> Консоль подій
         </button>
+        <button className={chip(w.npcRoadDebug.enabled)} aria-pressed={w.npcRoadDebug.enabled} onClick={() => {
+          w.npcRoadDebug.toggle();
+          force((value) => value + 1);
+        }}>
+          <Spline className="w-3.5 h-3.5" /> Граф доріг NPC
+        </button>
+        {w.npcRoadDebug.enabled && <div className="flex flex-wrap gap-x-2 gap-y-0.5 px-1 text-[10px]">
+          <span className="text-sky-300">Не перевірено</span>
+          <span className="text-green-300">Прохід</span>
+          <span className="text-red-300">Перешкода</span>
+        </div>}
       </Section>
+      {w.npcRouteTester && <NpcRoutePanel tester={w.npcRouteTester} />}
       <Section title="Симуляція">
         <Slider
           label="Швидкість часу"

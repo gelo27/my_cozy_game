@@ -6,10 +6,11 @@ import { worldSettings } from '../world/WorldSettings';
 import { t } from '../i18n/i18n';
 import { TKey } from '../i18n/en';
 import { DoorControl } from './NPCAgent';
+import type { NpcAnimationView } from './NpcAnimationView';
 import { BedSpot, CHEST_STANDS, HUNGRY, WorkerActivity, WorkerErrand, WorkerNPC } from './WorkerNPC';
 import { Items, TaskBoard, TaskKind, WORKER_ROLES, WorkerRole } from './TaskBoard';
 
-export const MAX_WORKERS = 10;
+export const MAX_WORKERS = 30;
 /** Coins a new farmhand costs to hire (the first ones come with the farm). */
 export const WORKER_HIRE_COST = 40;
 
@@ -48,9 +49,10 @@ export interface WorkerView {
   hasBed: boolean;
 }
 
-/** Workers within this distance of the player update every frame; farther ones less often (m). */
 const LOD_NEAR = 30;
 const LOD_MID = 60;
+const INTERACTION_RADIUS = 6;
+const VIEW_MARGIN = 1.5;
 /** Bed list refresh (s): beds are built and removed rarely. */
 const BED_REFRESH = 4;
 /** "No food in the chests" is said at most this often (ms). */
@@ -73,30 +75,41 @@ const LIE_CENTER_Z = -0.15;
 const LIE_HEIGHT = 0.2;
 const BED_HALF_HEIGHT = 0.5;
 
+interface WorkerUpdateState {
+  pending: number;
+  interval: number;
+  nextUpdate: number;
+  inView: boolean;
+  from: THREE.Vector3;
+  to: THREE.Vector3;
+  displayed: THREE.Vector3;
+  blendDuration: number;
+  blendElapsed: number;
+}
+
 /**
- * The farmhands: spawning (up to MAX_WORKERS), bed assignment, and what keeps a crowd cheap on
- * phones — at most one path search per frame between them, staggered thinking, and far workers
- * stepping every 2nd / 4th frame with the summed time.
+ * Spawning, bed assignment and simulation scheduling for the farmhands.
+ * Workers accumulate elapsed time, and share a budget of one path search per frame.
  */
 export class WorkerManager {
   public readonly workers: WorkerNPC[] = [];
 
   private plannedThisFrame = false;
   private nextId = 0;
-  private frame = 0;
+  private simulationTime = 0;
   private bedTimer = 0;
   /** When a save was loaded: beds are looked for often for a while after it. */
   private loadedAt = -Infinity;
   /** Frames until the navigation cache is dropped after a load (physics queries only see new colliders after a step). */
   private navResetIn = 0;
-  /** Time not yet simulated, per worker (LOD). */
-  private pending: number[] = [];
+  private readonly updates: WorkerUpdateState[] = [];
   private spotCache = new Map<string, BedSpot>();
   private noFoodAt = -Infinity;
   /** Nearest storage chest to a point (set by the engine); null without chests. */
   public findChest: ((from: THREE.Vector3) => THREE.Vector3 | null) | null = null;
   /** Messages for the player (hungry workers with nothing to eat). */
   public onNotify: ((text: string) => void) | null = null;
+  public onJobDone: ((worker: WorkerNPC, listener: THREE.Vector3) => void) | null = null;
   private readonly gate = (): boolean => {
     if (this.plannedThisFrame) return false;
     this.plannedThisFrame = true;
@@ -121,10 +134,10 @@ export class WorkerManager {
     if (this.workers.length >= MAX_WORKERS) return null;
     // First free name / colour slot (names stay unique after someone leaves)
     const used = new Set(this.workers.map((x) => x.slot));
-    let i = slot !== undefined && !used.has(slot) ? slot : 0;
+    let i = slot !== undefined && Number.isInteger(slot) && slot >= 0 && slot < MAX_WORKERS && !used.has(slot) ? slot : 0;
     while (used.has(i)) i++;
     const p = pos.clone();
-    p.y = this.groundHeight(p.x, p.z);
+    if (slot === undefined) p.y = this.groundHeight(p.x, p.z);
     const spot = this.nav.snap(p.x, p.z, p.y);
     if (spot) p.set(spot.x, spot.y, spot.z);
     const w = new WorkerNPC(this.physics, this.scene, this.nav, p, t(`worker.name${i}` as TKey), this.doors, TINTS[i % TINTS.length], i / MAX_WORKERS, this.nextId++);
@@ -140,7 +153,11 @@ export class WorkerManager {
       this.onNotify?.(t('worker.noFood', { name: w.name }));
     };
     this.workers.push(w);
-    this.pending.push(0);
+    this.updates.push({
+      pending: 0, interval: 0, nextUpdate: 0, inView: true,
+      from: new THREE.Vector3(), to: new THREE.Vector3(), displayed: new THREE.Vector3(),
+      blendDuration: 0, blendElapsed: 0,
+    });
     this.bedTimer = 0;
     return w;
   }
@@ -150,13 +167,13 @@ export class WorkerManager {
     if (i < 0) return;
     w.dispose();
     this.workers.splice(i, 1);
-    this.pending.splice(i, 1);
+    this.updates.splice(i, 1);
     this.bedTimer = 0;
   }
 
-  public update(dt: number, player: THREE.Vector3): void {
+  public update(dt: number, player: THREE.Vector3, animationView: NpcAnimationView | null = null): void {
     this.plannedThisFrame = false;
-    this.frame++;
+    this.simulationTime += dt;
     this.board?.update(dt);
     if (this.navResetIn > 0 && --this.navResetIn === 0) {
       this.nav.reset();
@@ -173,16 +190,67 @@ export class WorkerManager {
     const sph = worldSettings.secondsPerHour;
     for (let i = 0; i < this.workers.length; i++) {
       const w = this.workers[i];
-      this.pending[i] += dt;
-      const p = w.model.group.position;
-      const d = Math.hypot(p.x - player.x, p.z - player.z);
-      // Sleepers barely change: step them rarely wherever they are
-      const stride = w.asleep ? (d < LOD_NEAR ? 2 : 6) : d < LOD_NEAR ? 1 : d < LOD_MID ? 2 : 4;
-      if ((this.frame + i) % stride !== 0) continue;
-      // Long gaps (tab in background) must not launch anyone through walls
-      const step = Math.min(this.pending[i], 0.25);
-      this.pending[i] = 0;
-      w.update(step, player, hour, sph > 0 ? step / sph : 0);
+      this.updateWorker(w, this.updates[i], dt, player, hour, sph, animationView);
+    }
+  }
+
+  private updateWorker(
+    worker: WorkerNPC, state: WorkerUpdateState, dt: number, player: THREE.Vector3,
+    hour: number, secondsPerHour: number, view: NpcAnimationView | null,
+  ): void {
+    const position = worker.model.group.position;
+    // Bed assignment and fast-forward can move a worker outside its scheduled update.
+    if (state.blendDuration > 0 && !position.equals(state.displayed)) state.blendDuration = 0;
+    const simulatedPosition = state.blendDuration > 0 ? state.to : position;
+    const distanceSq = (simulatedPosition.x - player.x) ** 2 + (simulatedPosition.z - player.z) ** 2;
+    const near = distanceSq < LOD_NEAR ** 2;
+    const far = distanceSq >= LOD_MID ** 2;
+    const inView = view?.isWorkerInView(simulatedPosition, state.inView ? VIEW_MARGIN : 0) ?? true;
+    const enteringView = inView && !state.inView;
+    state.inView = inView;
+    let interval = 0;
+    if (!worker.talking && distanceSq >= INTERACTION_RADIUS ** 2) {
+      if (!inView) interval = far || worker.asleep ? 1 / 6 : near ? 1 / 15 : 1 / 10;
+      else if (worker.asleep) interval = near ? 1 / 30 : 1 / 10;
+      else if (!near) interval = far ? 1 / 15 : 1 / 30;
+    }
+
+    state.pending += dt;
+    const now = this.simulationTime;
+    const faster = interval < state.interval;
+    if (interval !== state.interval && interval > 0) {
+      // Stable phase per slot, independent of frame rate and the order workers were hired.
+      const phase = (worker.slot * 7 % MAX_WORKERS) / MAX_WORKERS;
+      state.nextUpdate = (Math.floor(now / interval - phase) + 1 + phase) * interval;
+    }
+    state.interval = interval;
+    if (state.pending > 0 && (interval === 0 || faster || enteringView || now + 1e-6 >= state.nextUpdate)) {
+      const step = Math.min(state.pending, 0.25);
+      const displayed = state.from.copy(position);
+      position.copy(simulatedPosition);
+      const wasAsleep = worker.asleep;
+      worker.animationView = view;
+      const jobsDone = worker.jobsDone;
+      worker.update(step, player, hour, secondsPerHour > 0 ? step / secondsPerHour : 0);
+      if (near && worker.jobsDone > jobsDone) this.onJobDone?.(worker, player);
+      state.pending -= step;
+      if (interval > 0 && now + 1e-6 >= state.nextUpdate) {
+        state.nextUpdate += (Math.floor(Math.max(0, now - state.nextUpdate) / interval) + 1) * interval;
+      }
+      state.blendDuration = inView && !enteringView && interval > 0 && !wasAsleep && !worker.asleep &&
+        displayed.distanceToSquared(position) < 4 && !displayed.equals(position) ? interval : 0;
+      state.blendElapsed = 0;
+      if (state.blendDuration > 0) state.to.copy(position);
+    } else if (!inView && state.blendDuration > 0) {
+      position.copy(state.to);
+      state.blendDuration = 0;
+    }
+
+    if (state.blendDuration > 0) {
+      position.lerpVectors(state.from, state.to, Math.min(1, state.blendElapsed / state.blendDuration));
+      state.displayed.copy(position);
+      state.blendElapsed += dt;
+      worker.updateTagPosition();
     }
   }
 
@@ -194,13 +262,13 @@ export class WorkerManager {
     for (const w of this.workers) w.fastForward(seconds / sph, worldSettings.timeOfDay);
   }
 
-  public nearest(pos: THREE.Vector3, reach: number): WorkerNPC | null {
+  public nearest(pos: THREE.Vector3, reach: number, eligible?: (worker: WorkerNPC) => boolean): WorkerNPC | null {
     let best: WorkerNPC | null = null;
     let bestD = reach;
     for (const w of this.workers) {
       const p = w.model.group.position;
       const d = Math.hypot(p.x - pos.x, p.z - pos.z);
-      if (d < bestD && Math.abs(p.y - pos.y) < 2.5) {
+      if (d < bestD && Math.abs(p.y - pos.y) < 2.5 && (!eligible || eligible(w))) {
         bestD = d;
         best = w;
       }

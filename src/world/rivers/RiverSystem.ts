@@ -4,6 +4,7 @@ import type { TerrainSystem } from '../TerrainSystem';
 import { riverWorld } from './RiverWorld';
 import { WATER_DETAIL_GLSL, WATER_RIPPLE_GLSL, rippleUniforms } from '../../scene/WaterDetails';
 import { SEA_SURFACE_GLSL, WATER_LIGHT_GLSL, WATER_NORMAL_GLSL, WATER_SURFACE_GLSL, waterSurfaceUniforms } from '../WaterSurface';
+import { maskWaterForScreenSpaceLighting } from '../../scene/ScreenSpaceLighting';
 import { buildLakeGeometry, buildRiverGeometry } from './RiverMesh';
 import type { RiverDef, RiverSample, WaterfallInfo } from './RiverTypes';
 
@@ -61,6 +62,7 @@ export class RiverSystem {
     this.material = this.createMaterial(false);
     this.lakeMaterial = this.createMaterial(true);
     this.splashMaterial = this.createSplashMaterial();
+    terrain.onTerrainRiversRebuilt = () => this.rebuildAll();
     this.rebuildAll();
   }
 
@@ -276,6 +278,7 @@ export class RiverSystem {
     mat.customProgramCacheKey = () => (lake ? 'water-lake' : 'water-river');
     mat.onBeforeCompile = (shader) => {
       injectNightLights(shader);
+      maskWaterForScreenSpaceLighting(shader);
       shader.uniforms.uTime = this.uniforms.uTime;
       shader.uniforms.uDay = this.uniforms.uDay;
       Object.assign(shader.uniforms, waterSurfaceUniforms, rippleUniforms);
@@ -318,9 +321,11 @@ ${lake ? '' : SEA_SURFACE_GLSL}`
         )
         .replace(
           '#include <map_fragment>',
-          `// The same water as the sea (WaterSurface.ts): depth colour from the terrain heights (river
+          `if (wsInsideBoat(vRipW)) discard;
+// The same water as the sea (WaterSurface.ts): depth colour from the terrain heights (river
 // beds are carved into the same terrain), normal-map waves, glints and shore lines
-float rDepth = max(vRipW.y - wsBedY(vRipW.xz), 0.0);
+vec2 riverBed = wsBed(vRipW.xz, wsInIsland(vRipW.xz));
+float rDepth = max(vRipW.y - riverBed.x, 0.0);
 float rDist = distance(vRipW, cameraPosition);
 ${lake
   ? 'vec2 wp = vRiverUv; // lakes: world XZ, the waves just drift like the sea\'s'
@@ -353,7 +358,9 @@ wdSimSample(vRipW.xz, simH, simG);
 slope += simG * uWdSimLook.y;
 // Tilt the surface's own normal (flat water: up, like the sea; waterfall curtains lean out)
 wsN = normalize(vWN + vec3(slope.x, 0.0, slope.y));
-vec3 water = wsColour(rDepth, shade);
+float pond = wsPondTint(vRipW.xz);
+vec3 shallow = mix(uWsShallow, uWsPondShallow, pond);
+vec3 water = wsColour(rDepth, shade, shallow, pond);
 
 // White water: fast streaks down falls and rapids (only where foam is set)
 vec2 sp = vec2(vRiverUv.x * 2.6, vRiverUv.y * 0.35 - uTime * 3.2);
@@ -368,13 +375,10 @@ float bankAa = fwidth(bankD);
 ${lake
   ? 'vec2 dashP = vRiverUv;'
   : '// Dashes run along each bank and drift with the current\nvec2 dashP = vec2(vRiverUv.y - uTime * 0.25, vRiverUv.x > 0.0 ? 37.0 : 0.0);'}
-water = mix(water, uWsShallow * 1.25, (1.0 - smoothstep(0.0, 1.6, max(bankD, 0.0))) * 0.3 * (1.0 - channelOpening));
+water = mix(water, shallow * 1.25, (1.0 - smoothstep(0.0, 1.6, max(bankD, 0.0))) * 0.3 * (1.0 - channelOpening));
 float shore = wsShoreLines(bankD, dashP, bankAa, 0.0, ${lake ? '99.0' : 'halfW * 0.45 - 0.3'}) * (1.0 - smoothstep(60.0, 140.0, rDist));
 shore *= 1.0 - channelOpening;
-// Where the water touches the land: the sea's thin broken line, from the real depth
-float lineD = rDepth + wobble * 0.02;
-float lineBreak = smoothstep(0.3, 0.5, wdNoise(vRipW.xz * 0.9 + uWsTime * 0.04));
-shore = max(shore, (1.0 - smoothstep(uWsFoam.x * 0.5, uWsFoam.x * 0.5 + fwidth(lineD) * 1.5 + 0.004, lineD)) * mix(0.35, 1.0, lineBreak));
+shore = max(shore, wsWaterline(rDepth));
 foam = max(foam, shore * uWsShine.w);
 // Ripple rings from the swimmer / wader (world space, shared with the sea)
 // (derivatives first: the distance test skips the loop for far pixels)
@@ -389,14 +393,14 @@ foam *= 1.0 - wsWeed;
 water = mix(water, gl_FrontFacing ? wsWeedCol : wsWeedCol * 0.6, wsWeed);
 wsN = normalize(mix(wsN, vWN, wsWeed * 0.8));
 wsFoam = foam;
-diffuseColor.rgb = mix(water, uWsFoamCol, foam);
+diffuseColor.rgb = mix(water, uWsFoamCol, foam) * (1.0 - riverBed.y * 0.7);
 diffuseColor.a = mix(1.0, 0.96, foam) * vRiver.y;
 ${lake ? '' : `if (vRiver.w > 0.0) {
   vec4 estuary = texture2D(uEstuary, wsBedUv(vRipW.xz));
   if (vRiver.w >= 0.82 && estuary.a < 0.5) discard;
   vec3 riverNormal = wsN;
   float riverFoam = wsFoam;
-  vec4 sea = wsSeaSurface(vRipW, estuary.rg, 1.0);
+  vec4 sea = wsSeaSurface(vRipW, estuary.rg, 1.0, pond);
   float blend = smoothstep(0.2, 0.8, vRiver.w);
   wsN = normalize(mix(riverNormal, wsN, blend));
   wsFoam = mix(riverFoam, wsFoam, blend);

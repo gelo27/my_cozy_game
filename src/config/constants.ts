@@ -53,9 +53,14 @@ export const CHARACTER_CONFIG = {
   GROUND_DECELERATION: 38.0, // m/s^2 natural braking deceleration
   TURNING_DECELERATION: 25.0, // m/s^2 skid response when turning direction
   AIR_ACCELERATION: 18.0,
-  // Ice (ground grip < 1): what slows a glide when no key is held, and how hard slopes pull
-  ICE_GLIDE_DECELERATION: 2.2, // m/s^2: from a jog the player glides ~4-5 m to a stop
-  ICE_SLOPE_PULL: 0.8, // share of gravity pulling down the slope (the glide friction holds slopes under ~7 deg)
+  SKATE_SPEED_MULTIPLIER: 1.35,
+  SKATE_ACCELERATION: 10.0, // m/s² between strides
+  SKATE_PUSH_SPEED: 0.75, // m/s added on a blade push
+  SKATE_GLIDE_DECELERATION: 1.7, // m/s²
+  SKATE_BRAKE_DECELERATION: 19.0, // m/s²
+  SKATE_TURN_RATE: 3.4, // rad/s at cruise speed
+  SKATE_SLOPE_PULL: 0.35, // share of gravity along the ice
+  SKATE_SHORE_STEP_TIME: 0.24,
   AIR_DECELERATION: 4.0,
 
   // Squash & Stretch dynamics (Mario Odyssey style)
@@ -161,6 +166,15 @@ export const WATER_FOG_CONFIG = {
 } as const;
 
 export const WATER_PHYSICS_CONFIG = {
+  // Surface-to-bed depth in metres. Shallower rivers use their own wading thresholds.
+  WADE_DEPTH_ENTER: 0.88,
+  WADE_DEPTH_EXIT: 0.78,
+  RIVER_SWIM_DEPTH_ENTER: 0.75,
+  RIVER_SWIM_DEPTH_EXIT: 0.65,
+  // Grounded wading speed by depth, measured above the soles.
+  WADE_DRAG_START_DEPTH: 0.04,
+  WADE_DRAG_FULL_DEPTH: 0.6,
+  WADE_MIN_SPEED_RATIO: 0.55,
   SURFACE_Y: 0.0,
   SWIM_SURFACE_OFFSET: 0.03, // Resting depth of the body centre below the surface (meters): about half the body out
   SWIM_GLIDE_LIFT: 0.15, // Extra height (m) while swimming along the surface: the flat body rides with its back out
@@ -171,6 +185,9 @@ export const WATER_PHYSICS_CONFIG = {
   WATER_DRAG_HORIZONTAL: 4.5,
   WATER_DRAG_VERTICAL: 3.8,
   ENTRY_SPLASH_VELOCITY_MIN: 1.8, // Minimum downward m/s to trigger splash
+  ENTRY_DIVE_MIN_SPEED: 9, // Downward impact speed (m/s) needed to dive past the surface
+  ENTRY_DIVE_END_SPEED: 0.65, // Resume regular swimming once the downward momentum fades
+  ENTRY_DIVE_DRAG: 7, // Exponential vertical braking after a hard entry (1/s)
   SWIM_STROKE_RIPPLE_INTERVAL: 0.32, // Seconds between swimming surface ripple pulses
   BUBBLE_EMIT_SPEED_THRESHOLD: 4.0, // Speed above which air bubbles spawn
 } as const;

@@ -1,8 +1,11 @@
 import * as THREE from 'three';
-import { riverWorld } from './rivers/RiverWorld';
+import { riverWorld, type GridRect } from './rivers/RiverWorld';
 import { SEA_FLOOR_Y, WORLD_SIZE } from './WorldSettings';
 import { waterSettings } from './WaterSettings';
 import { DUCKWEED_GLSL, duckweedUniforms } from './Duckweed';
+import { pondTint } from './PondTint';
+import { onUserSettingsChange, userSettings } from '../config/userSettings';
+import { BOAT_CHINE_Y, BOAT_HALF_LENGTH, BOAT_HALF_WIDTH, BOAT_HULL_SECTIONS } from '../vehicle/BoatModel';
 
 /**
  * The one water look, shared by the sea (WaterSystem) and the rivers / lakes (RiverSystem):
@@ -25,17 +28,29 @@ const HALF = WORLD_SIZE / 2;
 const V = WORLD_SIZE + 1;
 /** Shore distance texture covers 0..SHORE_RANGE metres (bytes, linear filtered). */
 const SHORE_RANGE = 8;
+const LITE_WAVE_START = 24;
+const LITE_WAVE_END = 42;
+const BOAT_MASK_RADIUS = Math.hypot(BOAT_HALF_LENGTH, BOAT_HALF_WIDTH, 0.65);
 
 export const waterSurfaceUniforms = {
+  uWsBoatBounds: { value: new THREE.Vector3() },
+  uWsBoatInverse: { value: new THREE.Matrix4() },
+  uWsBoatSections: { value: BOAT_HULL_SECTIONS.map(({ width, keel, sheer }) => new THREE.Vector3(width, keel, sheer)) },
+  uWsLite: { value: Number(userSettings.graphicsQuality === 'performance') },
   uWsTime: { value: 0 },
   uEstuary: { value: riverWorld.estuary },
   uWsNormals: { value: null as THREE.Texture | null },
   /** Terrain heights (m, half float), one texel per terrain vertex. */
   uWsBed: { value: null as THREE.Texture | null },
+  uWsSeaFloorY: { value: SEA_FLOOR_Y },
   /** Distance to the nearest shore (0..1 = 0..SHORE_RANGE m), for the sea's shore lines. */
   uWsShore: { value: null as THREE.Texture | null },
   uWsShallow: { value: new THREE.Color() },
   uWsDeep: { value: new THREE.Color() },
+  uWsPondMask: { value: pondTint.texture },
+  uWsPondBounds: { value: pondTint.bounds },
+  uWsPondShallow: { value: new THREE.Color() },
+  uWsPondDeep: { value: new THREE.Color() },
   uWsFoamCol: { value: new THREE.Color() },
   /** x depthFalloff, y waveNear, z waveFar, w waveSpeed */
   uWsWaveA: { value: new THREE.Vector4() },
@@ -49,10 +64,25 @@ export const waterSurfaceUniforms = {
   uWsShoreA: { value: new THREE.Vector4() },
   /** x gap 0..1 */
   uWsShoreB: { value: new THREE.Vector4() },
-  /** Sparkles: x brightness (0 = off), y slope tolerance, z facets per metre, w slope spread */
-  uWsSparkle: { value: new THREE.Vector4() },
   ...duckweedUniforms,
 };
+
+/** Track the rendered hull, including its bob, pitch and roll. */
+export function setWaterBoatHull(hull: THREE.Object3D | null): void {
+  const { uWsBoatBounds, uWsBoatInverse } = waterSurfaceUniforms;
+  if (!hull?.visible || !hull.parent?.visible) {
+    uWsBoatBounds.value.z = 0;
+    return;
+  }
+  hull.updateWorldMatrix(true, false);
+  const { elements } = hull.matrixWorld;
+  uWsBoatBounds.value.set(elements[12], elements[14], BOAT_MASK_RADIUS);
+  uWsBoatInverse.value.copy(hull.matrixWorld).invert();
+}
+
+onUserSettingsChange(() => {
+  waterSurfaceUniforms.uWsLite.value = Number(userSettings.graphicsQuality === 'performance');
+});
 
 const normals = new THREE.TextureLoader().load(`${import.meta.env.BASE_URL}water_normals.jpg`);
 normals.wrapS = normals.wrapT = THREE.RepeatWrapping;
@@ -66,6 +96,8 @@ export function updateWaterSurface(dt: number): void {
   const ws = waterSettings;
   u.uWsTime.value += dt;
   u.uWsShallow.value.set(ws.shallowColor);
+  u.uWsPondShallow.value.set(ws.pondShallowColor);
+  u.uWsPondDeep.value.set(ws.pondDeepColor);
   u.uWsDeep.value.set(ws.deepColor);
   u.uWsFoamCol.value.set(ws.foamColor);
   u.uWsWaveA.value.set(ws.depthFalloff, ws.waveNear, ws.waveFar, ws.waveSpeed);
@@ -74,19 +106,20 @@ export function updateWaterSurface(dt: number): void {
   u.uWsFoam.value.set(ws.foamLine, ws.rippleFoam ? 1 : 0, ws.rippleSpeed);
   u.uWsShoreA.value.set(Math.round(ws.shoreLineCount), ws.shoreLineWidth, ws.shoreLineReach, ws.shoreLineDash);
   u.uWsShoreB.value.set(ws.shoreLineGap, 0, 0, 0);
-  u.uWsSparkle.value.set(ws.sparkle, Math.max(ws.sparkleDensity, 1e-3), 1 / Math.max(ws.sparkleSize, 0.02), Math.max(ws.sparkleSpread, 0.01));
 }
 
 /**
- * Bed height and wave slope (GLSL, safe in a vertex shader too: no derivatives). Needs uWsTime,
+ * Bed height and wave slope for the water fragment shader. Needs uWsTime,
  * uWsNormals, uWsBed, uWsWaveA, uWsWaveB declared before it.
  */
-export const WATER_SHARED_GLSL = /* glsl */ `
+const WATER_SHARED_GLSL = /* glsl */ `
 /** Terrain texture uv of a world point, and 1 inside the island / 0 outside. */
 vec2 wsBedUv(vec2 xz) { return (xz + ${(HALF + 0.5).toFixed(1)}) / ${V.toFixed(1)}; }
 float wsInIsland(vec2 xz) { return step(abs(xz.x), ${HALF.toFixed(1)}) * step(abs(xz.y), ${HALF.toFixed(1)}); }
-/** Height of the bed under a point (outside the island: the flat sea floor). */
-float wsBedY(vec2 xz) { return mix(${SEA_FLOOR_Y.toFixed(2)}, texture2D(uWsBed, wsBedUv(xz)).r, wsInIsland(xz)); }
+/** R is bed height, G is the baked bridge shadow on the water. */
+vec2 wsBed(vec2 xz, float inIsland) {
+  return mix(vec2(uWsSeaFloorY, 0.0), texture2D(uWsBed, wsBedUv(xz)).rg, inIsland);
+}
 /**
  * Wave slope at p (in the frame p is measured in), calmer with camera distance; shade = a little
  * light / dark from the waves, wob = a small wobble for edges.
@@ -94,28 +127,54 @@ float wsBedY(vec2 xz) { return mix(${SEA_FLOOR_Y.toFixed(2)}, texture2D(uWsBed, 
 vec2 wsWaves(vec2 p, float dist, out float shade, out float wob) {
   float detail = 1.0 - smoothstep(uWsWaveB.z, uWsWaveB.w, dist);
   vec3 n1 = texture2D(uWsNormals, p * uWsWaveB.x + uWsTime * uWsWaveA.w * vec2(0.011, 0.007)).xyz * 2.0 - 1.0;
-  vec3 n2 = texture2D(uWsNormals, p * uWsWaveB.y + uWsTime * uWsWaveA.w * vec2(-0.015, 0.010)).xyz * 2.0 - 1.0;
+  vec3 n2 = n1;
+  if (uWsLite > 0.5) {
+    // Compute derivatives before branching so mip selection stays defined at the LOD boundary.
+    vec2 uv = p * uWsWaveB.y + uWsTime * uWsWaveA.w * vec2(-0.015, 0.010);
+    vec2 dx = dFdx(uv), dy = dFdy(uv);
+    float layerMix = 1.0 - smoothstep(${LITE_WAVE_START.toFixed(1)}, ${LITE_WAVE_END.toFixed(1)}, dist);
+    if (layerMix > 0.0) n2 = mix(n1, textureGrad(uWsNormals, uv, dx, dy).xyz * 2.0 - 1.0, layerMix);
+  } else {
+    n2 = texture2D(uWsNormals, p * uWsWaveB.y + uWsTime * uWsWaveA.w * vec2(-0.015, 0.010)).xyz * 2.0 - 1.0;
+  }
   shade = 0.94 + (n1.z + n2.z) * 0.04;
   wob = (n1.x + n2.y) * 0.6;
   return (n1.xy * 0.6 + n2.xy * 0.4) * mix(uWsWaveA.z, uWsWaveA.y, detail);
 }
-float wsHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-/**
- * One sparkle facet of the cell id of a world grid. need = the extra slope the water there would
- * need to mirror the light into the eye: 0 in the middle of the glint, growing away from it.
- * Facets within spread of it can catch the light (a jittered edge, so the path is no hard
- * ellipse); a share of them (density, fewer toward the edge) flash at a time. Every facet
- * re-rolls a few times a second, each in its own rhythm, and flashes up and down within a roll.
- * Returns 0..1, and the facet's spot inside the cell (cell units) in spot.
- */
-float wsSparkleFacet(vec2 id, vec2 need, float density, float spread, float rate, out vec2 spot) {
-  float h = wsHash(id);
-  float c = uWsTime * rate * (0.6 + h * 0.8) + h * 9.0;
-  vec2 e = id + floor(c) * vec2(17.13, 31.71);
-  spot = (vec2(wsHash(e + 11.9), wsHash(e + 23.1)) - 0.5) * 0.6;
-  vec2 s = (vec2(wsHash(e + 41.7), wsHash(e + 57.3)) - 0.5) * spread * 0.6;
-  float k = max(0.0, 1.0 - length(need - s) / spread);
-  return step(wsHash(e), density * k) * k * sin(3.14159265 * fract(c));
+`;
+
+const WATER_BOAT_GLSL = /* glsl */ `
+uniform vec3 uWsBoatBounds; // world xz and enclosing radius (0 = disabled)
+uniform mat4 uWsBoatInverse;
+uniform vec3 uWsBoatSections[${BOAT_HULL_SECTIONS.length}];
+
+float wsBoatPanelWidth(float y, float t, vec2 lowerA, vec2 upperA, vec2 lowerB, vec2 upperB) {
+  vec2 lower = mix(lowerA, lowerB, t);
+  vec2 upper = mix(upperA, upperB, t);
+  vec2 diagonal = mix(upperA, lowerB, t);
+  // Match the two triangles of the model panel. Each pair holds height and half-width.
+  if (y <= diagonal.x) return mix(lower.y, diagonal.y, (y - lower.x) / max(diagonal.x - lower.x, 0.00001));
+  return mix(diagonal.y, upper.y, (y - diagonal.x) / max(upper.x - diagonal.x, 0.00001));
+}
+
+bool wsInsideBoat(vec3 worldPosition) {
+  vec2 offset = abs(worldPosition.xz - uWsBoatBounds.xy);
+  if (max(offset.x, offset.y) >= uWsBoatBounds.z) return false;
+  vec3 p = (uWsBoatInverse * vec4(worldPosition, 1.0)).xyz;
+  const float hullHalfLength = ${BOAT_HALF_LENGTH.toFixed(3)};
+  if (abs(p.z) >= hullHalfLength || abs(p.x) >= ${BOAT_HALF_WIDTH.toFixed(3)}) return false;
+  float station = (p.z + hullHalfLength) * ${((BOAT_HULL_SECTIONS.length - 1) / (2 * BOAT_HALF_LENGTH)).toFixed(9)};
+  int i = min(int(station), ${BOAT_HULL_SECTIONS.length - 2});
+  float t = station - float(i);
+  vec3 a = uWsBoatSections[i], b = uWsBoatSections[i + 1];
+  vec2 yLimits = mix(a.yz, b.yz, t);
+  if (p.y <= yLimits.x || p.y >= yLimits.y) return false;
+  const float chineY = ${BOAT_CHINE_Y.toFixed(3)};
+  vec2 chineA = vec2(chineY, a.x * 0.9), chineB = vec2(chineY, b.x * 0.9);
+  float width = p.y < chineY
+    ? wsBoatPanelWidth(p.y, t, vec2(a.y, 0.0), chineA, vec2(b.y, 0.0), chineB)
+    : wsBoatPanelWidth(p.y, t, chineA, vec2(a.z, a.x), chineB, vec2(b.z, b.x));
+  return abs(p.x) < width;
 }
 `;
 
@@ -124,12 +183,19 @@ float wsSparkleFacet(vec2 id, vec2 need, float density, float spread, float rate
  * for wdNoise). Globals wsN / wsFoam are filled in map_fragment and read by the lighting.
  */
 export const WATER_SURFACE_GLSL = /* glsl */ `
+${WATER_BOAT_GLSL}
+uniform float uWsLite;
 uniform float uWsTime;
 uniform sampler2D uWsNormals;
 uniform sampler2D uWsBed;
+uniform float uWsSeaFloorY;
 uniform sampler2D uWsShore;
 uniform vec3 uWsShallow;
 uniform vec3 uWsDeep;
+uniform sampler2D uWsPondMask;
+uniform vec4 uWsPondBounds;
+uniform vec3 uWsPondShallow;
+uniform vec3 uWsPondDeep;
 uniform vec3 uWsFoamCol;
 uniform vec4 uWsWaveA;
 uniform vec4 uWsWaveB;
@@ -137,13 +203,15 @@ uniform vec4 uWsShine;
 uniform vec3 uWsFoam;
 uniform vec4 uWsShoreA;
 uniform vec4 uWsShoreB;
-uniform vec4 uWsSparkle;
 vec3 wsN;
 float wsFoam;
 ${WATER_SHARED_GLSL}
 uniform sampler2D uEstuary;
 vec2 wsCurrentWaves(vec2 xz, vec2 current, float dist, out float shade, out float wobble) {
 // Two offset phases let the current bend without stretching the waves over time.
+if (uWsLite > 0.5) {
+  current *= 1.0 - smoothstep(${LITE_WAVE_START.toFixed(1)}, ${LITE_WAVE_END.toFixed(1)}, dist);
+}
 float phase = fract(uWsTime * 0.2);
 vec2 slope = wsWaves(xz - current * (phase * 5.0), dist, shade, wobble);
 if (dot(current, current) > 0.000001) {
@@ -156,9 +224,13 @@ if (dot(current, current) > 0.000001) {
 }
   return slope;
 }
-/** Shallow turquoise -> deep blue (linear colours). */
-vec3 wsColour(float depth, float shade) {
-  return mix(uWsShallow, uWsDeep, 1.0 - exp(-depth * uWsWaveA.x)) * shade;
+float wsPondTint(vec2 xz) {
+  if (any(lessThan(xz, uWsPondBounds.xy)) || any(greaterThan(xz, uWsPondBounds.zw))) return 0.0;
+  return textureLod(uWsPondMask, xz / ${WORLD_SIZE.toFixed(1)} + 0.5, 0.0).r;
+}
+
+vec3 wsColour(float depth, float shade, vec3 shallow, float pond) {
+  return mix(shallow, mix(uWsDeep, uWsPondDeep, pond), 1.0 - exp(-depth * uWsWaveA.x)) * shade;
 }
 /**
  * Shore lines at d metres from the shore. dashP = where along the shore (world xz, or metres
@@ -189,15 +261,22 @@ float wsShoreLines(float d, vec2 dashP, float aa, float seed, float reachMax) {
   // Lines thinner than a pixel far away: fade instead of flicker
   return v * (1.0 - smoothstep(0.06, 0.2, aa));
 }
+
+// The line touching land has solid foam coverage and an antialiased outer edge.
+float wsWaterline(float depth) {
+  float edge = uWsFoam.x * 0.5;
+  return 1.0 - smoothstep(edge, edge + fwidth(depth) * 1.5 + 0.004, depth);
+}
 ${DUCKWEED_GLSL}
 `;
 
 /** Shared shading on both sides of the mesh boundary in a tidal mouth. */
 export const SEA_SURFACE_GLSL = /* glsl */ `
-vec4 wsSeaSurface(vec3 vSeaW, vec2 current, float opacity) {
+vec4 wsSeaSurface(vec3 vSeaW, vec2 current, float opacity, float pond) {
 // Depth to the bed under this pixel (outside the island: the flat sea bed)
 float inIsland = wsInIsland(vSeaW.xz);
-float seaDepth = max(vSeaW.y - wsBedY(vSeaW.xz), 0.0);
+vec2 seaBed = wsBed(vSeaW.xz, inIsland);
+float seaDepth = max(vSeaW.y - seaBed.x, 0.0);
 float seaDist = distance(vSeaW, cameraPosition);
 float shade, wobble;
 vec2 slope = wsCurrentWaves(vSeaW.xz, current, seaDist, shade, wobble);
@@ -207,18 +286,16 @@ vec2 simG;
 wdSimSample(vSeaW.xz, simH, simG);
 slope += simG * uWdSimLook.y;
 wsN = normalize(vec3(slope.x, 1.0, slope.y));
-vec3 seaCol = wsColour(seaDepth, shade);
+vec3 shallow = mix(uWsShallow, uWsPondShallow, pond);
+vec3 seaCol = wsColour(seaDepth, shade, shallow, pond);
 
 // Shore: distance to the nearest land (m) from the shore field; a light band along the shore,
 // and the thin dashed lines that drift in toward it
 float shoreD = mix(${SHORE_RANGE.toFixed(1)}, texture2D(uWsShore, wsBedUv(vSeaW.xz)).r * ${SHORE_RANGE.toFixed(1)}, inIsland);
 float shoreAa = fwidth(shoreD);
-seaCol = mix(seaCol, uWsShallow * 1.25, (1.0 - smoothstep(0.0, 1.6, shoreD)) * 0.3 * inIsland);
+seaCol = mix(seaCol, shallow * 1.25, (1.0 - smoothstep(0.0, 1.6, shoreD)) * 0.3 * inIsland);
 wsFoam = wsShoreLines(shoreD, vSeaW.xz, shoreAa, 0.0, 99.0) * (1.0 - smoothstep(60.0, 140.0, seaDist));
-// Where the water touches the land: a thin crisp line, broken into pieces
-float lineD = seaDepth + wobble * 0.02;
-float lineBreak = smoothstep(0.3, 0.5, wdNoise(vSeaW.xz * 0.9 + uWsTime * 0.04));
-wsFoam = max(wsFoam, (1.0 - smoothstep(uWsFoam.x * 0.5, uWsFoam.x * 0.5 + fwidth(lineD) * 1.5 + 0.004, lineD)) * mix(0.35, 1.0, lineBreak));
+wsFoam = max(wsFoam, wsWaterline(seaDepth));
 wsFoam *= inIsland * uWsShine.w;
 // Ripple rings from the swimmer, wading legs and splashes
 // (derivatives first: the distance test below skips the loop for far pixels)
@@ -232,7 +309,7 @@ wsDuckweed(vSeaW.xz, seaDist, slope * 0.03);
 wsFoam *= 1.0 - wsWeed;
 seaCol = mix(seaCol, gl_FrontFacing ? wsWeedCol : wsWeedCol * 0.6, wsWeed);
 wsN = normalize(mix(wsN, vec3(0.0, 1.0, 0.0), wsWeed * 0.8));
-return vec4(mix(seaCol, uWsFoamCol, wsFoam), max(opacity, max(wsFoam, wsWeed)));
+return vec4(mix(seaCol, uWsFoamCol, wsFoam) * (1.0 - seaBed.y * 0.7), max(opacity, max(wsFoam, wsWeed)));
 }
 `;
 
@@ -244,14 +321,6 @@ normal = normalize((viewMatrix * vec4(gl_FrontFacing ? wsN : -wsN, 0.0)).xyz);`;
 export const WATER_LIGHT_GLSL = /* glsl */ `
 vec3 wsV = normalize(vViewPosition);
 float wsNV = clamp(dot(normal, wsV), 0.0, 1.0);
-// Sparkle grid (derivatives here, outside the branches): facets per pixel by area, so the
-// facets fade out where they get smaller than a pixel instead of turning into noise
-mat3 wsV2W = transpose(mat3(viewMatrix));
-vec2 wsSpG = (cameraPosition + wsV2W * (-vViewPosition)).xz * uWsSparkle.z;
-vec2 wsSpDx = dFdx(wsSpG);
-vec2 wsSpDy = dFdy(wsSpG);
-float wsSpPx = sqrt(abs(wsSpDx.x * wsSpDy.y - wsSpDx.y * wsSpDy.x));
-float wsSpFade = uWsSparkle.x > 0.0 ? 1.0 - smoothstep(0.5, 1.4, wsSpPx) : 0.0;
 vec3 wsSky = ambientLightColor;
 #if NUM_HEMI_LIGHTS > 0
 wsSky += hemisphereLights[0].skyColor;
@@ -264,21 +333,9 @@ if (gl_FrontFacing) {
   #if NUM_DIR_LIGHTS > 0
   // Sun glint: a sharp highlight plus a soft sheen around it
   float nh = max(dot(normal, normalize(directionalLights[0].direction + wsV)), 0.0);
-  totalEmissiveRadiance += directionalLights[0].color * csSun * (pow(nh, uWsShine.z) * uWsShine.y + pow(nh, 48.0) * 0.12) * wsBare;
-  // Sparkles: single tiny facets that mirror the sun (or the moon) straight into the eye.
-  // need = the extra slope a facet must have for that; each cell's facet has a random one.
-  if (wsSpFade > 0.0 && wsBare > 0.01) {
-    vec3 wsHw = wsV2W * normalize(directionalLights[0].direction + wsV);
-    if (wsHw.y > 0.05) {
-      vec2 need = wsHw.xz / wsHw.y - wsN.xz / max(wsN.y, 0.05);
-      vec2 spot;
-      float f = wsSparkleFacet(floor(wsSpG), need, uWsSparkle.y, uWsSparkle.w, 3.0, spot);
-      // A dot of ~2 px whatever the distance (cell units: wsSpPx cells per pixel)
-      float r = clamp(wsSpPx * 2.2, 0.03, 0.45);
-      float m = 1.0 - smoothstep(r * 0.35, r, length(fract(wsSpG) - 0.5 - spot));
-      totalEmissiveRadiance += directionalLights[0].color * csSun * (f * m * wsSpFade * uWsSparkle.x * wsBare);
-    }
-  }
+  float glint = pow(nh, uWsShine.z) * uWsShine.y;
+  if (uWsLite < 0.5) glint += pow(nh, 48.0) * 0.12;
+  totalEmissiveRadiance += directionalLights[0].color * csSun * glint * wsBare;
   // Duckweed fronds are waxy: a soft, broad sheen instead of the water's glint
   totalEmissiveRadiance += directionalLights[0].color * csSun * pow(nh, 20.0) * 0.06 * wsWeed;
   #endif
@@ -296,16 +353,35 @@ if (gl_FrontFacing) {
 
 // ---------------------------------------------------------------- bed and shore textures
 
-const bedData = new Uint16Array(V * V);
-const bedTex = new THREE.DataTexture(bedData, V, V, THREE.RedFormat, THREE.HalfFloatType);
+const bedData = new Uint16Array(V * V * 2);
+const bedTex = new THREE.DataTexture(bedData, V, V, THREE.RGFormat, THREE.HalfFloatType);
 bedTex.magFilter = bedTex.minFilter = THREE.LinearFilter;
 bedTex.colorSpace = THREE.NoColorSpace;
 bedTex.unpackAlignment = 2;
-bedData.fill(THREE.DataUtils.toHalfFloat(SEA_FLOOR_Y));
+const flatBed = THREE.DataUtils.toHalfFloat(SEA_FLOOR_Y);
+for (let i = 0; i < bedData.length; i += 2) bedData[i] = flatBed;
 bedTex.needsUpdate = true;
 waterSurfaceUniforms.uWsBed.value = bedTex;
 
+/** Update the shadow channel of the existing depth map when a terrain chunk is rebaked. */
+export function setWaterBridgeShade(x: number, z: number, size: number, shade: Float32Array): void {
+  let changed = false;
+  for (let row = 0; row < size; row++) {
+    const start = 2 * ((z + HALF + row) * V + x + HALF) + 1;
+    for (let col = 0; col < size; col++) {
+      const value = shade[row * size + col];
+      const sample = value > 0 ? THREE.DataUtils.toHalfFloat(value) : 0;
+      const i = start + col * 2;
+      if (bedData[i] === sample) continue;
+      bedData[i] = sample;
+      changed = true;
+    }
+  }
+  if (changed) bedTex.needsUpdate = true;
+}
+
 const shoreData = new Uint8Array(V * V).fill(255);
+const shoreLand = new Uint8Array(V * V);
 const shoreTex = new THREE.DataTexture(shoreData, V, V, THREE.RedFormat, THREE.UnsignedByteType);
 shoreTex.magFilter = shoreTex.minFilter = THREE.LinearFilter;
 shoreTex.colorSpace = THREE.NoColorSpace;
@@ -356,11 +432,30 @@ function edt1d(f: Float64Array, d: Float64Array, n: number): void {
  * land vertices, made smooth with two small blurs so the shore lines follow flowing curves
  * instead of the 1 m grid). A few milliseconds; done only when the terrain or the level changes.
  */
-export function setWaterTerrain(heights: Float32Array | number[], seaLevel: number): void {
+export function setWaterTerrain(heights: Float32Array | number[], seaLevel: number, rect?: GridRect): void {
+  if (rect) {
+    let shoreChanged = false;
+    let bedChanged = false;
+    for (let z = rect.z0; z <= Math.min(V - 1, rect.z1); z++) {
+      for (let x = rect.x0; x <= Math.min(V - 1, rect.x1); x++) {
+        const i = z * V + x;
+        if (shoreLand[i] !== Number(heights[i] >= seaLevel)) shoreChanged = true;
+        const sample = THREE.DataUtils.toHalfFloat(heights[i]);
+        if (bedData[i * 2] === sample) continue;
+        bedData[i * 2] = sample;
+        bedChanged = true;
+      }
+    }
+    if (!shoreChanged) {
+      if (bedChanged) bedTex.needsUpdate = true;
+      return;
+    }
+  }
   const n = V * V;
   for (let i = 0; i < n; i++) {
-    bedData[i] = THREE.DataUtils.toHalfFloat(heights[i]);
-    grid[i] = heights[i] >= seaLevel ? 0 : INF;
+    bedData[i * 2] = THREE.DataUtils.toHalfFloat(heights[i]);
+    shoreLand[i] = Number(heights[i] >= seaLevel);
+    grid[i] = shoreLand[i] ? 0 : INF;
   }
   bedTex.needsUpdate = true;
   // Columns, then rows

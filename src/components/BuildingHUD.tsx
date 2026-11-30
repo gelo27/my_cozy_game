@@ -37,13 +37,14 @@ import {
 import { BuildingPieceType, BuildingTelemetry, DormerAction, HouseRoofKind, PieceCategory } from '../building/types/BuildingTypes';
 import { DORMER_STYLES } from '../building/RoofDormers';
 import { BUILDING_PIECES } from '../building/config/BuildingPiecesConfig';
-import { DEFAULT_ROOF_STYLE, RoofStyle } from '../building/ProceduralRoofSystem';
+import { DEFAULT_ROOF_STYLE, ROOF_STYLES, RoofStyle } from '../building/ProceduralRoofSystem';
 import { InputManager } from '../input/InputManager';
 import { AimStatus, Chip, Crosshair, ModeBar, PrimaryAction, Shelf, ShelfCard, ShelfSection, ToolButton, ToolColumn } from './buildui/BuildUI';
 
-const WindowGlyph: React.FC<{ shape: 'single' | 'arch' | 'palladian' | 'round' }> = ({ shape }) => (
+const WindowGlyph: React.FC<{ shape: 'single' | 'arch' | 'palladian' | 'round' | 'bay' }> = ({ shape }) => (
   <svg viewBox="0 0 32 32" className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    {shape === 'round' ? <><circle cx="16" cy="16" r="10" /><path d="M6 16h20M16 6v20M9 9l14 14M23 9 9 23" /></> :
+    {shape === 'bay' ? <path d="M3 6l7-5h12l7 5M3 6l6 3h14l6-3v19l-6 3H9l-6-3zM9 9v19M23 9v19M3 14l6 3h14l6-3" /> :
+      shape === 'round' ? <><circle cx="16" cy="16" r="10" /><path d="M6 16h20M16 6v20M9 9l14 14M23 9 9 23" /></> :
       shape === 'arch' || shape === 'palladian' ? <><path d="M5 27V14a11 11 0 0 1 22 0v13M5 27h22" />
         {shape === 'palladian' && <><path d="M16 5v22M7 16h18M16 16 9 8M16 16l7-8" /></>}</> :
         <><rect x="6" y="4" width="20" height="24" rx="1" /><path d="M6 16h20" /></>}
@@ -88,12 +89,10 @@ interface PieceItemConfig {
   dimBadge: string;
 }
 
-const ROOF_STYLE_BUTTONS: Array<{ style: RoofStyle; label: string; active: string }> = [
-  { style: 'barkwood', label: '🌲 Barkwood', active: 'bg-amber-900 text-white border-amber-400 ring-1 ring-amber-500 shadow-sm' },
-  { style: 'sunrise', label: '🌅 Sunrise', active: 'bg-amber-700 text-white border-amber-300 ring-1 ring-amber-400 shadow-sm' },
-  { style: 'mission', label: '🏮 Mission', active: 'bg-rose-700 text-white border-rose-300 ring-1 ring-rose-400 shadow-sm' },
-  { style: 'blue_slate', label: '🔷 Slate', active: 'bg-sky-600 text-white border-sky-300 ring-1 ring-sky-400 shadow-sm' },
-];
+const ROOF_SWATCHES: Record<RoofStyle, string> = {
+  barkwood: '#543929', sunrise: '#96623a', mission: '#a04d2f', blue_slate: '#4f6270',
+  scalloped_clay: '#587662', standing_seam: '#445e5e', thatch: '#9f7c44',
+};
 
 const PIECE_ITEMS: PieceItemConfig[] = [
   // Floors
@@ -179,6 +178,14 @@ const PIECE_ITEMS: PieceItemConfig[] = [
     dimBadge: '1x1м · кругле',
   },
 
+  {
+    type: BuildingPieceType.WOOD_WALL_WINDOW_BAY,
+    category: PieceCategory.WINDOWS,
+    slot: 8,
+    icon: <WindowGlyph shape="bay" />,
+    dimBadge: '2,5×1,5 м',
+  },
+
   // Doors & Doorways
   {
     type: BuildingPieceType.WOOD_WALL_DOORWAY_2X2,
@@ -235,6 +242,35 @@ const PIECE_ITEMS: PieceItemConfig[] = [
     slot: 8,
     icon: <DoorClosed className="w-5 h-5" />,
     dimBadge: '1x2м (Колоніальні)',
+  },
+
+  {
+    type: BuildingPieceType.WOOD_DOOR_ARCH,
+    category: PieceCategory.DOORS,
+    slot: 9,
+    icon: <DoorClosed className="w-5 h-5" />,
+    dimBadge: '1×2 м',
+  },
+  {
+    type: BuildingPieceType.WOOD_WALL_DOORWAY_ARCH_1X2,
+    category: PieceCategory.DOORS,
+    slot: 10,
+    icon: <DoorOpen className="w-5 h-5" />,
+    dimBadge: '1×2 м',
+  },
+  {
+    type: BuildingPieceType.WOOD_WALL_DOORWAY_ARCH_2X2,
+    category: PieceCategory.DOORS,
+    slot: 11,
+    icon: <DoorOpen className="w-5 h-5" />,
+    dimBadge: '2×2 м',
+  },
+  {
+    type: BuildingPieceType.DOOR_FRENCH_2X2,
+    category: PieceCategory.DOORS,
+    slot: 12,
+    icon: <DoorClosed className="w-5 h-5" />,
+    dimBadge: '2×2 м',
   },
 
   // Stairs
@@ -476,9 +512,10 @@ export const BuildingHUD: React.FC<BuildingHUDProps> = ({
         <ShelfSection>
           <div className="flex items-center gap-1.5 flex-wrap">
             <span className={sectionTitle}>{t('build.roofTexture')}</span>
-            {ROOF_STYLE_BUTTONS.map((b) => (
-              <Chip key={b.style} active={roofStyle === b.style} onClick={() => onSetRoofStyle(b.style)}>
-                {b.label}
+            {ROOF_STYLES.map((style) => (
+              <Chip key={style} active={roofStyle === style} onClick={() => onSetRoofStyle(style)}>
+                <span className="inline-block h-2.5 w-2.5 mr-1.5 rounded-sm" style={{ backgroundColor: ROOF_SWATCHES[style] }} aria-hidden="true" />
+                {t(`build.roofStyle.${style}`)}
               </Chip>
             ))}
           </div>

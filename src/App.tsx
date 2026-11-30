@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { BuildingTelemetry } from './building/types/BuildingTypes';
 import { GameEngine, DevStats, EngineMode, DEV_TOOLS_ENABLED } from './engine/GameEngine';
-import { AUTOSAVE_SLOT } from './world/SaveSystem';
 import { GameplayHudState } from './gameplay/GameplayManager';
 import { useConsoleLog } from './hooks/useConsoleLog';
 import { useToast } from './hooks/useToast';
@@ -17,15 +16,19 @@ import { HeartopiaInventoryHUD } from './components/HeartopiaInventoryHUD';
 import { InteractionPrompts } from './components/InteractionPrompts';
 import { promptStore } from './components/promptStore';
 import { GameHUD } from './components/game/GameHUD';
-import { CookingPanel, ShopPanel } from './components/game/ActivityPanels';
+import { ShopPanel } from './components/game/ActivityPanels';
+import { CookingPanel } from './components/game/CookingPanel';
 import { WorkersPanel } from './components/game/WorkersPanel';
 import { WorkerRadialMenu } from './components/game/WorkerRadialMenu';
+import { NpcSubtitle } from './components/game/NpcSubtitle';
 import { StoragePanel } from './components/game/StoragePanel';
 import { WorldMap } from './components/game/WorldMap';
+import { MapMarkerHUD } from './components/game/MapMarkerHUD';
 import { SavingBadge } from './components/game/SavingBadge';
 import { PauseMenu } from './components/game/PauseMenu';
 import { EditorUI } from './components/editor/EditorUI';
 import { useLang, dataName, t } from './i18n/i18n';
+import { isPreciousOreItem } from './inventory/types/InventoryTypes';
 import { uiScreens } from './ui/UiScreens';
 import { ErrorOverlay, JsonDropOverlay, LoadingOverlay, ToastPill } from './components/ViewportOverlays';
 
@@ -144,7 +147,11 @@ export default function App() {
       onGameplayPrompt: promptStore.setPlay,
       onResourcesGathered: (items) => {
         const inventory = engineRef.current?.world?.inventoryManager;
-        const text = items.map(({ itemId, amount }) => `+${amount} ${dataName('item', itemId, inventory?.getItem(itemId)?.name ?? itemId)}`).join(', ');
+        const text = items.map(({ itemId, amount }) => {
+          const item = inventory?.getItem(itemId);
+          const received = `+${amount} ${dataName('item', itemId, item?.name ?? itemId)}`;
+          return item && isPreciousOreItem(itemId) ? `${received} · ${t('gather.oreTotal', { total: item.count })}` : received;
+        }).join(', ');
         showToast({ text, type: 'success' });
       },
       onWireframeToggled: setIsWireframe,
@@ -226,8 +233,12 @@ export default function App() {
               />
             ) : (
               <>
-                <ViewportHUD isWireframe={isWireframe} hideHearts={isBuildingUI} telemetry={character?.telemetry} camera={engine?.camera ?? null} />
-                <ControlsOverlay inputManager={engine?.input ?? null} telemetry={character?.telemetry} />
+                <ViewportHUD isWireframe={isWireframe} hideHearts={isBuildingUI} telemetry={character?.telemetry} camera={engine?.camera ?? null}>
+                  {engine && !isBuildingUI && !isMapOpen && !isInventoryOpen && !isPaused && !panelOpen && !hud?.inCave && (
+                    <MapMarkerHUD world={world} camera={engine.camera.camera} />
+                  )}
+                </ViewportHUD>
+                <ControlsOverlay inputManager={engine?.input ?? null} telemetry={character?.telemetry} bulldozer={world.bulldozer} />
 
                 <GameHUD
                   hud={hud}
@@ -306,8 +317,8 @@ export default function App() {
                   <PauseMenu
                     onResume={() => setPaused(false)}
                     onSave={() => {
-                      world.saves.save(AUTOSAVE_SLOT);
-                      showToast({ text: t('pause.saved'), type: 'success' });
+                      const saved = engine?.saveProgress();
+                      showToast({ text: t(saved ? 'pause.saved' : 'pause.saveFailed'), type: saved ? 'success' : 'warn' });
                     }}
                     respawnAt={hud?.respawnAt ?? 'spawn'}
                     onRespawn={() => {
@@ -317,10 +328,11 @@ export default function App() {
                   />
                 )}
 
-                {hud?.panel === 'cook' && <CookingPanel hud={hud} gameplay={world.gameplay} inventory={world.inventoryManager} onClose={closePanel} />}
+                {hud?.panel === 'cook' && <CookingPanel gameplay={world.gameplay} inventory={world.inventoryManager} onClose={closePanel} />}
                 {hud?.panel === 'shop' && <ShopPanel hud={hud} gameplay={world.gameplay} inventory={world.inventoryManager} onClose={closePanel} />}
                 {hud?.panel === 'workers' && <WorkersPanel gameplay={world.gameplay} inventory={world.inventoryManager} onClose={closePanel} />}
                 {hud?.panel === 'workerMenu' && <WorkerRadialMenu gameplay={world.gameplay} />}
+                {!isPaused && <NpcSubtitle voice={world.gameplay.npcVoice} />}
                 {hud?.panel === 'storage' && <StoragePanel gameplay={world.gameplay} inventory={world.inventoryManager} onClose={closePanel} />}
               </>
             )}

@@ -8,13 +8,23 @@ import { WORLD_HALF, isMobileDevice, worldSettings } from './WorldSettings';
 import { riverWorld } from './rivers/RiverWorld';
 import { coastRadius, fbm } from './IslandGenerator';
 import { TerrainTileType } from '../terrain/types/TerrainTypes';
-import { BUSH_MATERIAL, TREE_MATERIAL, TreeLods, foliageMaterialOf, getTreeLods, loadTreeModels, rebuildTreeLeaves, stepTreeWind } from './TreeModels';
+import { BUSH_MATERIAL, CROWN_LOD_MATERIAL, TREE_MATERIAL, TreeLods, foliageMaterialOf, getTreeLods, loadTreeModels, rebuildTreeLeaves, stepTreeWind } from './TreeModels';
+import { getTreeBillboard, TREE_BILLBOARD_MATERIAL } from './TreeBillboards';
+import { HEDGE_HEIGHT, HEDGE_TILE, HEDGE_TYPE } from './Hedge';
+import { HEDGE_CORNERS, HEDGE_DIRECTIONS, hedgeLods, loadHedgeShapes, resetHedgeLeaves } from './HedgeModels';
+import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { vegetationRevision, vegetationSettings as veg } from './VegetationSettings';
 import { BUSH_FADE_RANGE, FadeRange, TREE_FADE_RANGE, acquireDistanceDither, acquireDither, acquireInstancedDither } from './LodDither';
 import { LodInstances } from './LodInstances';
 import { withSnowCover } from './SnowCover';
 import { buildDecorRockLods } from './RockModels';
+import { createGeneratedRockMaterial } from './GeneratedRockMaterial';
+import { buildGeneratedRock, isGeneratedRockType, MAX_GENERATED_ROCKS, setGeneratedRockSurface, type GeneratedRockModel, type GeneratedRockParams, type GeneratedRockSave, type GeneratedRockSurface } from './GeneratedRocks';
+import { COLLISION_GROUPS } from '../config/constants';
+import { userSettings } from '../config/userSettings';
 import { FLOWER_MATERIAL, loadFlowerModels } from './FlowerModels';
+import { COUCH_GRASS_MATERIAL, loadCouchGrassModel } from './CouchGrassModel';
+import { withVertexLightingQuality } from './VertexLightingQuality';
 import { ALGAE, CHAIN_SPECIES, ChainField, ChainKind, LILY } from './AlgaeChains';
 import { WebField, WebParams, clampWeb, webPreviewGeometry } from './SpiderWebs';
 
@@ -35,21 +45,23 @@ const VIEW_DIST: Record<string, number> = {
   tree_birch: 240,
   rock_big: 200,
   bush: 130,
+  [HEDGE_TYPE]: 130,
   rock_small: 95,
   flowers: 75,
+  couch_grass: 65,
   mushrooms: 60,
 };
 /**
  * Types that dissolve (dithered, per instance) over the last this-many metres of their draw
  * distance instead of popping out cell by cell.
  */
-const FADE_BAND: Record<string, number> = { flowers: 16 };
+const FADE_BAND: Record<string, number> = { flowers: 16, couch_grass: 12 };
 /**
  * Trees and bushes (LOD types) dissolve over the last this-many metres of their draw distance: the
  * farthest LOD's list of a cell wears the distance dither while the cell reaches into the band.
  */
-const LOD_FADE_BAND: Record<string, number> = { tree_pine: 40, tree_round: 40, tree_maple: 40, tree_birch: 40, bush: 18 };
-const lodFadeRange = (type: string): FadeRange => (type === 'bush' ? BUSH_FADE_RANGE : TREE_FADE_RANGE);
+const LOD_FADE_BAND: Record<string, number> = { tree_pine: 40, tree_round: 40, tree_maple: 40, tree_birch: 40, bush: 18, [HEDGE_TYPE]: 18 };
+const lodFadeRange = (type: string): FadeRange => (type === 'bush' || type === HEDGE_TYPE ? BUSH_FADE_RANGE : TREE_FADE_RANGE);
 /**
  * Distances (from the camera, per tree) where a tree steps down to its next LOD (the trees pack
  * has 3); a few metres of hysteresis keep a tree from flickering between two levels at a boundary.
@@ -61,11 +73,11 @@ const LOD_DISTS = isMobileDevice() ? [30, 75] : [40, 100];
  * panel (VegetationSettings).
  */
 const lodDists = (type: string, out: number[]): number[] => {
-  const rock = ROCK_LOD_DISTS[type];
+  const rock = ROCK_LOD_DISTS[isGeneratedRockType(type) ? 'rock_big' : type];
   if (rock) return rock;
   if (type === 'tree_round' || type === 'tree_maple' || type === 'tree_birch') out[0] = veg.oakNearDist;
   else if (type === 'tree_pine') out[0] = veg.pineNearDist;
-  else if (type === 'bush') out[0] = veg.bushNearDist;
+  else if (type === 'bush' || type === HEDGE_TYPE) out[0] = veg.bushNearDist;
   else return LOD_DISTS;
   out[1] = Math.max(out[0] + 1, veg.treeFarDist);
   return out;
@@ -80,7 +92,7 @@ const MOBILE = isMobileDevice();
 const ROCK_LOD_DISTS: Record<string, number[]> = MOBILE
   ? { rock_small: [24], rock_big: [22, 56] }
   : { rock_small: [14, 35], rock_big: [28, 75] };
-const isDecorRock = (type: string): boolean => type === 'rock_small' || type === 'rock_big';
+const isDecorRock = (type: string): boolean => type === 'rock_small' || type === 'rock_big' || isGeneratedRockType(type);
 /** How often (s) trees re-pick their LOD, and how far (m) the camera must move for it. */
 const LOD_PASS_SECONDS = 0.15;
 const LOD_PASS_MOVE = 0.5;
@@ -139,7 +151,7 @@ export interface PropInstance {
   web?: WebParams;
   /** Frameless spider web: where its radials anchor (local x, y, z per radial), found once. */
   webAnchors?: number[];
-  /** Spider web: tilt about its own right (x) and normal (z) axes, applied after the yaw. */
+  /** Rock or spider web tilt about X and Z, in YXZ Euler order. */
   tilt?: [number, number];
 }
 
@@ -159,7 +171,7 @@ export interface PropSaveData {
   w?: WebParams;
   /** Frameless spider web anchors. */
   wa?: number[];
-  /** Spider web tilt (x, z). */
+  /** Rock or spider web tilt (x, z). */
   t?: [number, number];
 }
 
@@ -190,7 +202,7 @@ const M = {
 };
 
 const WHITE = new THREE.Color(1, 1, 1);
-const VERTEX_COLOR_MAT = new THREE.MeshLambertMaterial({ vertexColors: true });
+const VERTEX_COLOR_MAT = withVertexLightingQuality(new THREE.MeshLambertMaterial({ vertexColors: true }));
 
 /** Faceted procedural stone for the decorative rocks (built once per type, three LODs). */
 const ROCK_MATERIAL = withSnowCover(new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true }));
@@ -221,6 +233,9 @@ export class PropBuilder {
   }
   box(mat: THREE.Material, w: number, h: number, d: number, x = 0, y = 0, z = 0, ry = 0) {
     this.add(mat, new THREE.BoxGeometry(w, h, d), x, y, z, ry);
+  }
+  hedge(mat: THREE.Material) {
+    this.add(mat, new RoundedBoxGeometry(HEDGE_TILE, HEDGE_HEIGHT, HEDGE_TILE, 2, 0.22), 0, HEDGE_HEIGHT / 2, 0);
   }
   cyl(mat: THREE.Material, rt: number, rb: number, h: number, x = 0, y = 0, z = 0, seg = 8) {
     this.add(mat, new THREE.CylinderGeometry(rt, rb, h, seg), x, y, z);
@@ -328,6 +343,10 @@ export const PROP_DEFS: PropDef[] = [
     },
   },
   {
+    id: HEDGE_TYPE, name: 'Декоративний кущ', icon: 'Sprout', category: 'nature',
+    build: (b) => b.hedge(M.bush),
+  },
+  {
     id: 'rock_small', name: 'Камінець', icon: 'Gem', category: 'nature',
     build: (b) => {
       b.rock(M.rock, 0.35, 0, 0.18, 0);
@@ -353,6 +372,13 @@ export const PROP_DEFS: PropDef[] = [
         b.cyl(M.leaf, 0.015, 0.015, 0.3, x, 0.15, z, 4);
         b.ball(i % 2 ? M.petalPink : M.petalYellow, 0.07, x, 0.32, z, 0);
       }
+    },
+  },
+  {
+    id: 'couch_grass', name: 'Пирій повзучий', icon: 'Sprout', category: 'nature',
+    build: (b) => {
+      b.cone(M.leaf, 0.14, 0.65, -0.14, 0.325, 0);
+      b.cone(M.leaf, 0.12, 0.9, 0.12, 0.45, 0.09);
     },
   },
   {
@@ -495,6 +521,7 @@ export const PROP_DEFS: PropDef[] = [
 ];
 
 export const PROP_DEF_MAP = new Map(PROP_DEFS.map((d) => [d.id, d]));
+export const canTiltProp = (type: string): boolean => isDecorRock(type) || !!PROP_DEF_MAP.get(type)?.web;
 
 /** Far versions of the trees (same baked material, ~1/3 of the triangles for the round tree). */
 const LOD_BUILDS: Record<string, (b: PropBuilder) => void> = {
@@ -532,6 +559,7 @@ export const MILLSTONE_SPOT = { x: -1.5, z: 13 };
 
 interface PropBatch {
   def: PropDef;
+  hedgeMask?: number;
   mesh: THREE.InstancedMesh;
   ids: number[]; // instance slot -> prop id
   cx: number;
@@ -550,6 +578,7 @@ interface PropBatch {
   passZ: number;
   /** Wearing its type's distance-dither materials (the cell reaches into the fade band). */
   fading: boolean;
+  hardVisible?: boolean;
 }
 
 /**
@@ -562,6 +591,7 @@ export class PropSystem {
   public readonly group = new THREE.Group();
   private readonly batches = new Map<string, PropBatch>();
   private readonly props = new Map<number, PropInstance>();
+  private readonly unbatchedProps = new Set<PropInstance>();
   private readonly batchOf = new Map<number, PropBatch>();
   private readonly editorHidden = new Set<number>();
   public editorTopologyRevision = 0;
@@ -592,6 +622,7 @@ export class PropSystem {
   private terrainRevision = -1;
   /** Bumped on any add/remove/move so UIs can refresh their lists. */
   public revision = 0;
+  public treeMapRevision = 0;
   /**
    * Navigation: solid props added / removed / moved since the navigator last looked (it forgets
    * only the cells around them), and a revision for bulk changes that drop its whole cache.
@@ -601,6 +632,7 @@ export class PropSystem {
 
   private static readonly _m = new THREE.Matrix4();
   private static readonly _q = new THREE.Quaternion();
+  private static readonly _euler = new THREE.Euler();
   private static readonly _tilt = new THREE.Quaternion();
   private static readonly _s = new THREE.Vector3();
   private static readonly _up = new THREE.Vector3(0, 1, 0);
@@ -621,8 +653,10 @@ export class PropSystem {
     this.webs.onAnchors = () => this.revision++;
     // Oak and pine come from the trees pack; until it loads (or if it fails) the procedural trees stand in
     void loadTreeModels().then((lods) => lods && this.applyTreeModels(lods));
+    void loadHedgeShapes().then(loaded => { if (loaded) this.applyHedgeModels(); });
     // Tulips from the flowers pack replace the procedural flowers (kept if the pack fails)
     void loadFlowerModels().then((clump) => clump && this.applyModel('flowers', clump, FLOWER_MATERIAL));
+    void loadCouchGrassModel().then((geometry) => geometry && this.applyModel('couch_grass', geometry, COUCH_GRASS_MATERIAL));
     if (!MOBILE) {
       // Hidden, so the load-time shader prewarm compiles the rocks' LOD crossfade program too
       const geo = getDecorRockLods('rock_big')![2].clone();
@@ -687,10 +721,122 @@ export class PropSystem {
     warm3.visible = false;
     warm3.name = 'LodDitherPrewarm3';
     this.group.add(warm3);
+    const crownWarm = new THREE.InstancedMesh(warm.geometry, [
+      CROWN_LOD_MATERIAL, acquireInstancedDither(CROWN_LOD_MATERIAL), acquireDistanceDither(CROWN_LOD_MATERIAL, TREE_FADE_RANGE),
+    ], 1);
+    crownWarm.visible = false;
+    crownWarm.name = 'CrownLodPrewarm';
+    this.group.add(crownWarm);
+    const billboard = getTreeBillboard('tree_round');
+    if (billboard) {
+      const geometry = billboard.clone();
+      geometry.setAttribute('aLodFade', new THREE.InstancedBufferAttribute(new Float32Array(1), 1));
+      const warmBillboard = new THREE.InstancedMesh(geometry, [
+        TREE_BILLBOARD_MATERIAL, acquireInstancedDither(TREE_BILLBOARD_MATERIAL),
+        acquireDistanceDither(TREE_BILLBOARD_MATERIAL, TREE_FADE_RANGE),
+      ], 1);
+      warmBillboard.visible = false;
+      warmBillboard.name = 'TreeBillboardPrewarm';
+      this.group.add(warmBillboard);
+    }
+  }
+
+  private applyHedgeModels(): void {
+    for (const batch of this.batches.values()) {
+      if (batch.hedgeMask === undefined) continue;
+      const lod = hedgeLods(batch.hedgeMask);
+      if (!lod) continue;
+      batch.lod = lod;
+      batch.mesh.geometry = lod[0];
+      batch.mesh.material = [foliageMaterialOf(HEDGE_TYPE)];
+      batch.lods?.dispose();
+      batch.lods = this.makeLods(batch);
+      batch.passX = Infinity;
+      batch.fading = false;
+    }
   }
 
   private readonly geometries = new Map<string, { geometry: THREE.BufferGeometry; materials: THREE.Material[] }>();
   private readonly lodGeometries = new Map<string, THREE.BufferGeometry>();
+  private readonly generatedRocks = new Map<string, { data: GeneratedRockSave; def: PropDef; model?: GeneratedRockModel }>();
+
+  public getDefinition(type: string): PropDef | undefined {
+    return PROP_DEF_MAP.get(type) ?? this.generatedRocks.get(type)?.def;
+  }
+
+  public serializeGeneratedRocks(): GeneratedRockSave[] {
+    return Array.from(this.generatedRocks.values(), ({ data }) => ({ ...data }));
+  }
+
+  public addGeneratedRock(name: string, params: GeneratedRockParams): GeneratedRockSave | null {
+    if (this.generatedRocks.size >= MAX_GENERATED_ROCKS) return null;
+    let index = 1;
+    while (this.generatedRocks.has(`generated_rock_${index}`)) index++;
+    const data = { ...params, name, id: `generated_rock_${index}` };
+    this.restoreGeneratedRock(data.id, data);
+    return data;
+  }
+
+  public captureGeneratedRock(id: string): GeneratedRockSave | null {
+    const entry = this.generatedRocks.get(id);
+    return entry ? { ...entry.data } : null;
+  }
+
+  public setRockSurface(id: string, surface: GeneratedRockSurface | undefined): void {
+    const entry = this.generatedRocks.get(id);
+    if (!entry) return;
+    entry.data.surface = surface ? { ...surface } : undefined;
+    if (entry.model) setGeneratedRockSurface(entry.model, surface);
+  }
+
+  public canRemoveGeneratedRock(id: string): boolean {
+    return this.generatedRocks.has(id) && !Array.from(this.batches.values()).some((batch) => batch.def.id === id && batch.ids.length);
+  }
+
+  public restoreGeneratedRock(id: string, data: GeneratedRockSave | null): void {
+    const old = this.generatedRocks.get(id);
+    if (old && data && JSON.stringify(old.data) === JSON.stringify(data)) return;
+    if (old) {
+      // Placement edits are undone before the variant they use. Loading clears placements first.
+      if (!this.canRemoveGeneratedRock(id)) return;
+      for (const [key, batch] of this.batches) {
+        if (batch.def.id !== id) continue;
+        batch.lods?.dispose();
+        this.group.remove(batch.mesh);
+        batch.mesh.dispose();
+        this.batches.delete(key);
+      }
+      old.model?.lods.forEach((geometry) => geometry.dispose());
+      this.geometries.delete(id);
+      this.generatedRocks.delete(id);
+    }
+    if (!data) return;
+    this.generatedRocks.set(id, {
+      data: { ...data },
+      def: { id, name: data.name, icon: 'Mountain', category: 'nature', build: () => {} },
+    });
+  }
+
+  private generatedRockModel(type: string): GeneratedRockModel | undefined {
+    const entry = this.generatedRocks.get(type);
+    if (entry) return entry.model ??= buildGeneratedRock(entry.data);
+  }
+
+  public getGeneratedRockRadius(type: string): number | undefined {
+    return this.generatedRockModel(type)?.radius;
+  }
+
+  private generatedRockMaterial?: THREE.MeshLambertMaterial;
+
+  public disposeGeneratedRocks(): void {
+    if (this.generatedRocks.size) {
+      for (const prop of this.props.values()) if (this.generatedRocks.has(prop.type)) this.remove(prop.id);
+      for (const id of this.generatedRocks.keys()) this.restoreGeneratedRock(id, null);
+    }
+    this.generatedRockMaterial?.dispose();
+    this.generatedRockMaterial = undefined;
+    this.terrain.disposeRockContactMaps();
+  }
   /** Frames left before an old save's forests get densified (waits for buildings' colliders). */
   private densifyIn = -1;
   /** Forest generation the current world has (saved with the world). */
@@ -705,7 +851,7 @@ export class PropSystem {
   }
 
   private getLod(type: string, near: THREE.BufferGeometry): PropBatch['lod'] {
-    const models = getTreeLods()?.[type] ?? getDecorRockLods(type);
+    const models = getTreeLods()?.[type] ?? getDecorRockLods(type) ?? this.generatedRockModel(type)?.lods;
     if (models) return models;
     const build = LOD_BUILDS[type];
     if (!build) return null;
@@ -720,16 +866,17 @@ export class PropSystem {
     return [near, far];
   }
 
-  private getBatch(type: string, x: number, z: number): PropBatch | null {
+  private getBatch(type: string, x: number, z: number, hedgeMask = 0): PropBatch | null {
     const size = PropSystem.cellSize(type);
     const cx = Math.floor(x / size);
     const cz = Math.floor(z / size);
-    const key = `${type}|${cx}|${cz}`;
+    const key = `${type}|${cx}|${cz}` + (type === HEDGE_TYPE ? `|${hedgeMask}` : '');
     let batch = this.batches.get(key);
     if (batch) return batch;
-    const def = PROP_DEF_MAP.get(type);
+    const def = this.getDefinition(type);
     if (!def) return null;
-    let shared = this.geometries.get(type);
+    const hedge = type === HEDGE_TYPE ? hedgeLods(hedgeMask) : null;
+    let shared = hedge ? { geometry: hedge[0], materials: [foliageMaterialOf(type)] } : this.geometries.get(type);
     if (!shared) {
       const models = getTreeLods()?.[type];
       if (models) shared = { geometry: models[0], materials: [foliageMaterialOf(type)] };
@@ -747,9 +894,9 @@ export class PropSystem {
     this.setCellBounds(mesh, cx, cz, size);
     this.group.add(mesh);
     batch = {
-      def, mesh, ids: [], cx, cz, size,
+      def, mesh, ids: [], cx, cz, size, hedgeMask: type === HEDGE_TYPE ? hedgeMask : undefined,
       viewDist: (VIEW_DIST[type] ?? 160) * VIEW_SCALE,
-      lod: this.getLod(type, shared.geometry),
+      lod: hedge ?? this.getLod(type, shared.geometry),
       lods: null,
       passX: Infinity,
       passZ: Infinity,
@@ -763,27 +910,39 @@ export class PropSystem {
   /** Per-tree LOD lists for a cell of a LOD type (instances re-added from its master mesh). */
   private makeLods(b: PropBatch): LodInstances | null {
     if (!b.lod) return null;
-    const materials = this.geometries.get(b.def.id)?.materials ?? (b.mesh.material as THREE.Material[]);
-    const lods = new LodInstances(this.group, b.lod, materials, b.mesh.boundingSphere!, b.mesh.name);
-    for (const id of b.ids) lods.add(id, this.matrixOf(id, PropSystem._m2), this.levelFor(b, this.props.get(id)!, -1));
+    const materials = b.hedgeMask !== undefined ? [foliageMaterialOf(HEDGE_TYPE)] : this.geometries.get(b.def.id)?.materials ?? (b.mesh.material as THREE.Material[]);
+    const billboard = this.treeBillboard(b);
+    // With an impostor atlas, switch straight from the near mesh to the billboard.
+    const geometries = billboard ? [b.lod[0], billboard] : b.lod;
+    const farthest = billboard ? [TREE_BILLBOARD_MATERIAL]
+      : b.lod.at(-1)?.hasAttribute('crownUv') ? [CROWN_LOD_MATERIAL] : undefined;
+    const lods = new LodInstances(this.group, geometries, materials, b.mesh.boundingSphere!, b.mesh.name, farthest);
+    for (const id of b.ids) lods.add(id, this.matrixOf(id, PropSystem._m2), this.levelFor(b, this.props.get(id)!, -1, lods.levels));
     // The master mesh keeps the instances (picking, chop poses) but the lists draw them
     b.mesh.visible = false;
     return lods;
   }
 
+  private treeBillboard(b: PropBatch): THREE.BufferGeometry | null {
+    if (!b.lod || !TREE_TYPES.has(b.def.id)) return null;
+    const hasFoliage = b.def.id === 'tree_pine' ? b.lod[0].hasAttribute('sway') : b.lod.at(-1)?.hasAttribute('crownUv');
+    return hasFoliage ? getTreeBillboard(b.def.id) : null;
+  }
+
   /** The LOD a prop wants from the last camera spot (`current` adds the hysteresis, -1 none). */
-  private levelFor(b: PropBatch, p: PropInstance, current: number): number {
+  private levelFor(b: PropBatch, p: PropInstance, current: number, levels = b.lods?.levels ?? 1): number {
     const dx = p.position.x - this.camX;
     const dz = p.position.z - this.camZ;
     const d2 = dx * dx + dz * dz;
     const dists = lodDists(b.def.id, DISTS_SCRATCH);
     let level = 0;
-    for (let i = 0; i < dists.length; i++) {
+    const thresholds = Math.min(dists.length, levels - 1);
+    for (let i = 0; i < thresholds; i++) {
       const edge = current > i ? dists[i] - veg.lodHysteresis : dists[i];
       if (d2 <= edge * edge) break;
       level = i + 1;
     }
-    return Math.min(level, (b.lod?.length ?? 1) - 1);
+    return level;
   }
 
   /** A prop's current instance matrix (from its cell's master mesh). */
@@ -851,8 +1010,10 @@ export class PropSystem {
   }
 
   /** Shows only the cells within each type's draw distance of the camera (call once per frame). */
-  public updateVisibility(camera: THREE.Vector3): void {
+  public updateVisibility(camera: THREE.Vector3, editing = false): void {
     const now = performance.now();
+    const performanceMode = userSettings.graphicsQuality === 'performance';
+    const fadeSeconds = performanceMode ? 0 : veg.lodFade;
     const dt = this.lastVisibilityAt ? Math.min(0.1, (now - this.lastVisibilityAt) / 1000) : 0;
     this.lastVisibilityAt = now;
     stepTreeWind(dt);
@@ -865,6 +1026,8 @@ export class PropSystem {
       this.leafRebuildAt = 0;
       const lods = rebuildTreeLeaves();
       if (lods) this.applyTreeModels(lods);
+      resetHedgeLeaves();
+      this.applyHedgeModels();
     }
     const treeView = veg.treeViewDist * VIEW_SCALE;
     TREE_FADE_RANGE.value.set(treeView - LOD_FADE_BAND.tree_pine, treeView);
@@ -883,23 +1046,45 @@ export class PropSystem {
       const d2 = dx * dx + dz * dz;
       const view = TREE_TYPES.has(b.def.id) ? treeView : b.viewDist;
       const band = FADE_BAND[b.def.id];
-      if (band && !b.lods) {
+      // The fly camera can place grass past its gameplay draw distance.
+      if (editing && b.def.id === 'couch_grass') {
+        b.mesh.visible = b.ids.length > 0 && d2 < 300 * 300;
+        if (b.fading) {
+          b.mesh.material = this.geometries.get(b.def.id)!.materials;
+          b.fading = false;
+        }
+        continue;
+      }
+      if (!performanceMode && band && !b.lods) {
+        b.hardVisible = undefined;
         this.passFade(b, camera, Math.sqrt(d2), band);
         continue;
       }
       const lodBand = b.lods ? LOD_FADE_BAND[b.def.id] : undefined;
+      const hardCull = performanceMode && (band || lodBand);
       // A dissolving type stays drawn a little past its distance: the shader jitters each tree's
-      const reach = lodBand ? view + lodBand * 0.15 + 1 : view;
+      const reach = hardCull
+        ? view + (b.hardVisible === undefined ? 0 : b.hardVisible ? 2 : -2)
+        : lodBand ? view + lodBand * 0.15 + 1 : view;
       const visible = b.ids.length > 0 && d2 < reach * reach;
+      b.hardVisible = hardCull ? visible : undefined;
+      if (performanceMode && b.fading) {
+        b.fading = false;
+        if (b.lods) b.lods.setFarMaterials(null);
+        else b.mesh.material = this.geometries.get(b.def.id)!.materials;
+      }
       if (!b.lods) {
         b.mesh.visible = visible;
         continue;
       }
       b.lods.setVisible(visible);
+      if (performanceMode && b.lods.busy) b.lods.step(dt, 0, this.matrixOf);
       if (!visible) continue;
-      if (lodBand) this.passLodFade(b, camera, view, lodBand);
-      b.lods.step(dt, veg.lodFade, this.matrixOf);
-      if (lodPass) this.passLods(b, camera, Math.sqrt(d2));
+      if (!performanceMode) {
+        if (lodBand) this.passLodFade(b, camera, view, lodBand);
+        b.lods.step(dt, fadeSeconds, this.matrixOf);
+      }
+      if (lodPass) this.passLods(b, camera, Math.sqrt(d2), fadeSeconds);
     }
   }
 
@@ -908,7 +1093,7 @@ export class PropSystem {
    * since the cell's last pass, and when the whole cell lies inside one LOD band (every tree there
    * wants the same level and already has it).
    */
-  private passLods(b: PropBatch, camera: THREE.Vector3, near: number): void {
+  private passLods(b: PropBatch, camera: THREE.Vector3, near: number, fadeSeconds: number): void {
     const lods = b.lods!;
     const moved = Math.abs(camera.x - b.passX) + Math.abs(camera.z - b.passZ) > LOD_PASS_MOVE;
     if (!moved && lods.uniform >= 0) return;
@@ -920,11 +1105,11 @@ export class PropSystem {
     const h = veg.lodHysteresis;
     let band = 0;
     let split = false;
-    for (let i = 0; i < dists.length; i++) {
+    const thresholds = Math.min(dists.length, lods.levels - 1);
+    for (let i = 0; i < thresholds; i++) {
       if (near > dists[i] + h) band = i + 1;
       else if (far >= dists[i] - h) split = true;
     }
-    band = Math.min(band, lods.levels - 1);
     if (!split && lods.uniform === band) {
       b.passX = camera.x;
       b.passZ = camera.z;
@@ -933,7 +1118,7 @@ export class PropSystem {
     b.passX = camera.x;
     b.passZ = camera.z;
     let all = -2;
-    const fade = MOBILE && isDecorRock(b.def.id) ? 0 : veg.lodFade;
+    const fade = MOBILE && isDecorRock(b.def.id) ? 0 : fadeSeconds;
     lods.forEach((id, level) => {
       const want = this.levelFor(b, this.props.get(id)!, level);
       if (want !== level) lods.setLevel(id, want, this.matrixOf(id, PropSystem._m2), fade);
@@ -991,7 +1176,9 @@ export class PropSystem {
     const fading = Math.hypot(fx, fz) > view - band - band * 0.15 - 1;
     if (fading === b.fading) return;
     b.fading = fading;
-    const solid = this.geometries.get(b.def.id)?.materials;
+    const solid = this.treeBillboard(b) ? [TREE_BILLBOARD_MATERIAL]
+      : b.lod?.at(-1)?.hasAttribute('crownUv') ? [CROWN_LOD_MATERIAL]
+      : b.hedgeMask !== undefined ? [foliageMaterialOf(HEDGE_TYPE)] : this.geometries.get(b.def.id)?.materials;
     if (!solid) return;
     const range = lodFadeRange(b.def.id);
     b.lods!.setFarMaterials(fading ? solid.map((m) => acquireDistanceDither(m, range)) : null);
@@ -1027,6 +1214,7 @@ export class PropSystem {
         tilt: Array.isArray(tilt) && tilt.length === 2 && tilt.every(Number.isFinite) && (tilt[0] || tilt[1]) ? [tilt[0], tilt[1]] : undefined,
       };
       this.props.set(id, prop);
+      this.unbatchedProps.add(prop);
       this.editorTopologyRevision++;
       this.webs.add(prop);
       this.revision++;
@@ -1040,6 +1228,7 @@ export class PropSystem {
         head: def.chain === 'lily' && head ? species.clampHead(head) : undefined,
       };
       this.props.set(id, prop);
+      this.unbatchedProps.add(prop);
       this.editorTopologyRevision++;
       this.chainField(def.chain).add(prop);
       this.revision++;
@@ -1054,12 +1243,16 @@ export class PropSystem {
       rotationY,
       scale,
       grounded,
+      tilt: isDecorRock(type) && tilt?.length === 2 && tilt.every(Number.isFinite) && (tilt[0] || tilt[1])
+        ? [tilt[0], tilt[1]] : undefined,
     };
     this.props.set(id, prop);
     this.editorTopologyRevision++;
     this.attach(prop, batch);
+    if (TREE_TYPES.has(type)) this.treeMapRevision++;
     this.createBody(prop, batch.def);
     this.noteSolid(prop);
+    if (type === HEDGE_TYPE) this.refreshHedges(x, z, scale);
     this.revision++;
     return id;
   }
@@ -1078,6 +1271,9 @@ export class PropSystem {
     this.poses.delete(id);
     this.transient.delete(id);
     this.props.delete(id);
+    if (TREE_TYPES.has(prop.type)) this.treeMapRevision++;
+    this.unbatchedProps.delete(prop);
+    if (prop.type === HEDGE_TYPE) this.refreshHedges(prop.position.x, prop.position.z, prop.scale);
     this.editorHidden.delete(id);
     this.editorTopologyRevision++;
     this.revision++;
@@ -1107,12 +1303,13 @@ export class PropSystem {
   public setSolid(id: number, solid: boolean): void {
     const prop = this.props.get(id);
     if (!prop) return;
+    if (TREE_TYPES.has(prop.type)) this.treeMapRevision++;
     const body = this.bodies.get(id);
     if (!solid) {
       if (body) this.physics.removeRigidBody(body);
       this.bodies.delete(id);
     } else if (!body) {
-      const def = PROP_DEF_MAP.get(prop.type);
+      const def = this.getDefinition(prop.type);
       if (def) this.createBody(prop, def);
     }
     this.noteSolid(prop);
@@ -1121,14 +1318,15 @@ export class PropSystem {
   /** A solid prop changed at its spot: the navigator re-checks the ground around it. */
   private noteSolid(prop: PropInstance): void {
     const c = PROP_DEF_MAP.get(prop.type)?.collider;
-    if (!c) return;
+    const generated = this.generatedRocks.get(prop.type);
+    if (!c && !generated?.data.solid) return;
     // Bulk changes (loading, clearing): cheaper to drop the whole navigation cache
     if (this.navEdits.length >= 64) {
       this.navEdits.length = 0;
       this.solidRevision++;
       return;
     }
-    const size = c.kind === 'cyl' ? c.r : Math.hypot(c.w, c.d) / 2;
+    const size = c ? (c.kind === 'cyl' ? c.r : Math.hypot(c.w, c.d) / 2) : this.generatedRockModel(prop.type)!.radius;
     this.navEdits.push({ x: prop.position.x, y: prop.position.y, z: prop.position.z, r: size * prop.scale + 0.8 });
   }
 
@@ -1140,13 +1338,57 @@ export class PropSystem {
     return e;
   }
 
+  private refreshHedges(x: number, z: number, scale: number): void {
+    const nearby: PropInstance[] = [];
+    const reach = HEDGE_TILE * scale + 0.03;
+    this.forEachNear(x, z, reach, prop => {
+      if (Math.abs(prop.position.x - x) <= reach && Math.abs(prop.position.z - z) <= reach) nearby.push(prop);
+    }, HEDGE_TYPE);
+    for (const prop of nearby) {
+      const batch = this.batchOf.get(prop.id)!;
+      const mask = this.hedgeMaskAt(prop.position, prop.scale, prop.rotationY);
+      if (mask === batch.hedgeMask) continue;
+      this.detach(prop.id);
+      this.attach(prop, this.getBatch(HEDGE_TYPE, prop.position.x, prop.position.z, mask)!);
+    }
+  }
+
+  public hedgeMaskAt(position: THREE.Vector3, scale = 1, yaw = 0): number {
+    if (Math.abs(Math.sin(yaw * 2)) > 0.01) return 0;
+    let mask = 0;
+    let diagonals = 0;
+    const step = HEDGE_TILE * scale;
+    const cos = Math.round(Math.cos(yaw)), sin = Math.round(Math.sin(yaw));
+    this.forEachNear(position.x, position.z, step + 0.03, prop => {
+      if (Math.abs(prop.scale - scale) > 0.01 || Math.abs(Math.sin(prop.rotationY * 2)) > 0.01 ||
+          Math.abs(prop.position.y - position.y) > 0.12) return;
+      const dx = prop.position.x - position.x, dz = prop.position.z - position.z;
+      const localX = cos * dx - sin * dz, localZ = sin * dx + cos * dz;
+      const at = (x: number, z: number) => Math.abs(localX - x * step) < 0.025 && Math.abs(localZ - z * step) < 0.025;
+      HEDGE_DIRECTIONS.forEach(([x, z], i) => {
+        if (at(x, z)) mask |= 1 << i;
+      });
+      HEDGE_CORNERS.forEach(([x, z], i) => {
+        if (at(x, z)) diagonals |= 1 << i;
+      });
+    }, HEDGE_TYPE);
+    HEDGE_CORNERS.forEach(([, , sides], i) => {
+      if ((mask & sides) === sides && !(diagonals & (1 << i))) mask |= 1 << (4 + i);
+    });
+    return mask;
+  }
+
   public setTransform(id: number, position: THREE.Vector3, rotationY: number, scale: number, tilt?: [number, number]): void {
     const prop = this.props.get(id);
     if (!prop) return;
     this.noteSolid(prop);
+    const { x: oldX, z: oldZ } = prop.position;
+    const oldScale = prop.scale;
     prop.position.copy(position);
     prop.rotationY = rotationY;
     prop.scale = scale;
+    if (TREE_TYPES.has(prop.type)) this.treeMapRevision++;
+    if (tilt && canTiltProp(prop.type)) prop.tilt = tilt[0] || tilt[1] ? [tilt[0], tilt[1]] : undefined;
     const kind = PROP_DEF_MAP.get(prop.type)?.chain;
     if (kind) {
       this.chainField(kind).refresh(prop);
@@ -1155,7 +1397,6 @@ export class PropSystem {
     }
     if (PROP_DEF_MAP.get(prop.type)?.web) {
       // Moved: its threads look for new anchors
-      if (tilt) prop.tilt = tilt[0] || tilt[1] ? [tilt[0], tilt[1]] : undefined;
       prop.webAnchors = undefined;
       this.webs.refresh(prop);
       this.revision++;
@@ -1174,6 +1415,10 @@ export class PropSystem {
     if (body) this.physics.removeRigidBody(body);
     this.createBody(prop, batch.def);
     this.noteSolid(prop);
+    if (prop.type === HEDGE_TYPE) {
+      this.refreshHedges(oldX, oldZ, oldScale);
+      this.refreshHedges(position.x, position.z, scale);
+    }
     this.revision++;
   }
 
@@ -1225,8 +1470,10 @@ export class PropSystem {
   }
 
   /** Geometry to preview a type with (the editor's placement ghost); null while it loads. */
-  public previewGeometry(type: string, length?: number, web?: Partial<WebParams> | null, head?: number): THREE.BufferGeometry | null {
-    const def = PROP_DEF_MAP.get(type);
+  public previewGeometry(type: string, length?: number, web?: Partial<WebParams> | null, head?: number, hedgeMask = 0): THREE.BufferGeometry | null {
+    const hedge = type === HEDGE_TYPE ? hedgeLods(hedgeMask) : null;
+    if (hedge) return hedge[0];
+    const def = this.getDefinition(type);
     if (!def) return null;
     if (def.chain) return CHAIN_SPECIES[def.chain].geometry(length ?? CHAIN_SPECIES[def.chain].cfg.defaultLinks, head);
     if (def.web) return webPreviewGeometry(clampWeb(web));
@@ -1247,9 +1494,11 @@ export class PropSystem {
 
   /** A decorative rock type's near geometry and material (registered as the type's shared one). */
   private decorRockShared(type: string): { geometry: THREE.BufferGeometry; materials: THREE.Material[] } | undefined {
-    const lods = getDecorRockLods(type);
+    const generated = this.generatedRockModel(type);
+    const lods = generated?.lods ?? getDecorRockLods(type);
     if (!lods) return undefined;
-    const shared = { geometry: lods[0], materials: [ROCK_MATERIAL] };
+    const material = generated ? this.generatedRockMaterial ??= createGeneratedRockMaterial(this.terrain.getRockContactMaps()) : ROCK_MATERIAL;
+    const shared = { geometry: lods[0], materials: [material] };
     this.geometries.set(type, shared);
     return shared;
   }
@@ -1318,13 +1567,22 @@ export class PropSystem {
     }
     if (this.terrainRevision === this.terrain.revision) return;
     const first = this.terrainRevision === -1;
+    const rect = this.terrainRevision + 1 === this.terrain.revision ? this.terrain.lastHeightChange : null;
     this.terrainRevision = this.terrain.revision;
     if (first) return;
-    for (const prop of this.props.values()) {
-      if (!prop.grounded) continue;
+    const x0 = rect ? rect.x0 - WORLD_HALF - 1 : -Infinity;
+    const x1 = rect ? rect.x1 - WORLD_HALF + 1 : Infinity;
+    const z0 = rect ? rect.z0 - WORLD_HALF - 1 : -Infinity;
+    const z1 = rect ? rect.z1 - WORLD_HALF + 1 : Infinity;
+    const movedHedges: PropInstance[] = [];
+    const syncProp = (prop: PropInstance) => {
+      const { x, z } = prop.position;
+      if (!prop.grounded || x < x0 || x > x1 || z < z0 || z > z1) return;
       const y = this.terrain.getHeight(prop.position.x, prop.position.z);
       if (Math.abs(y - prop.position.y) > 0.01) {
+        const delta = y - prop.position.y;
         prop.position.y = y;
+        if (prop.type === HEDGE_TYPE) movedHedges.push(prop);
         const batch = this.batchOf.get(prop.id);
         if (!batch) {
           if (PROP_DEF_MAP.get(prop.type)?.web) {
@@ -1335,21 +1593,35 @@ export class PropSystem {
             const kind = PROP_DEF_MAP.get(prop.type)?.chain;
             if (kind) this.chainField(kind).refresh(prop);
           }
-          continue;
+          return;
         }
         this.writeMatrix(batch, this.slotOf.get(prop.id)!, prop);
         const body = this.bodies.get(prop.id);
-        if (body) body.setTranslation({ x: prop.position.x, y: y + this.colliderOffset(batch.def), z: prop.position.z }, false);
+        if (body) {
+          const at = body.translation();
+          this.physics.moveStaticBody(body, { x: at.x, y: at.y + delta, z: at.z }, null, false);
+        }
       }
+    };
+    if (rect) {
+      for (const batch of this.batches.values()) {
+        if (batch.cx < Math.floor(x0 / batch.size) || batch.cx > Math.floor(x1 / batch.size) ||
+            batch.cz < Math.floor(z0 / batch.size) || batch.cz > Math.floor(z1 / batch.size)) continue;
+        for (const id of batch.ids) syncProp(this.props.get(id)!);
+      }
+      for (const prop of this.unbatchedProps) syncProp(prop);
+    } else {
+      for (const prop of this.props.values()) syncProp(prop);
     }
-  }
-
-  private colliderOffset(def: PropDef): number {
-    return def.collider ? def.collider.h / 2 : 0;
+    for (const hedge of movedHedges) this.refreshHedges(hedge.position.x, hedge.position.z, hedge.scale);
   }
 
   private writeMatrix(batch: PropBatch, slot: number, prop: PropInstance): void {
-    PropSystem._q.setFromAxisAngle(PropSystem._up, prop.rotationY);
+    if (prop.tilt) {
+      PropSystem._q.setFromEuler(PropSystem._euler.set(prop.tilt[0], prop.rotationY, prop.tilt[1], 'YXZ'));
+    } else {
+      PropSystem._q.setFromAxisAngle(PropSystem._up, batch.hedgeMask ? 0 : prop.rotationY);
+    }
     const pose = this.poses.get(prop.id);
     if (pose) PropSystem._q.premultiply(PropSystem._tilt.setFromAxisAngle(pose.axis, pose.angle));
     PropSystem._s.setScalar(this.editorHidden.has(prop.id) ? 0 : prop.scale * (pose ? Math.max(pose.scale, 1e-4) : 1));
@@ -1360,19 +1632,44 @@ export class PropSystem {
   }
 
   private createBody(prop: PropInstance, def: PropDef): void {
+    const generated = this.generatedRocks.get(def.id);
+    if (generated) {
+      if (generated.data.solid) this.createGeneratedRockBody(prop, this.generatedRockModel(def.id)!);
+      return;
+    }
     const c = def.collider;
     if (!c) return;
     const s = prop.scale;
-    const pos = new THREE.Vector3(prop.position.x, prop.position.y + (c.h * s) / 2, prop.position.z);
-    const rot = new THREE.Euler(0, prop.rotationY, 0);
+    const rot = new THREE.Euler(prop.tilt?.[0] ?? 0, prop.rotationY, prop.tilt?.[1] ?? 0, 'YXZ');
+    const pos = new THREE.Vector3(0, (c.h * s) / 2, 0).applyEuler(rot).add(prop.position);
     const res =
       c.kind === 'cyl'
         ? this.physics.createStaticCylinder(pos, c.r * s, c.h * s, rot)
         : this.physics.createStaticBox(pos, new THREE.Vector3(c.w * s, c.h * s, c.d * s), rot);
     // Step sounds: rocks and stone stations sound like stone, everything else is timber
     const stone = /rock|stone|mill|quern|campfire|well/.test(def.id);
-    (res.collider as unknown as { userData: unknown }).userData = { surface: stone ? 'stone' : 'wood' };
+    (res.collider as unknown as { userData: unknown }).userData = {
+      surface: stone ? 'stone' : 'wood',
+      bladeClearable: TREE_TYPES.has(def.id) || def.id === 'bush' || def.id === HEDGE_TYPE,
+    };
     this.bodies.set(prop.id, res.body);
+  }
+
+  private createGeneratedRockBody(prop: PropInstance, model: GeneratedRockModel): void {
+    const { world, rapier } = this.physics;
+    const colliders = model.hulls.flatMap((points) => {
+      const shape = rapier.ColliderDesc.convexHull(points.map((n) => n * prop.scale));
+      return shape ? [shape.setFriction(0.6).setCollisionGroups(this.physics.packCollisionGroups(COLLISION_GROUPS.ENVIRONMENT, 0xffff))] : [];
+    });
+    if (!colliders.length) return;
+    const { x, y, z } = prop.position;
+    const rotation = PropSystem._q.setFromEuler(PropSystem._euler.set(prop.tilt?.[0] ?? 0, prop.rotationY, prop.tilt?.[1] ?? 0, 'YXZ'));
+    const body = world.createRigidBody(rapier.RigidBodyDesc.fixed().setTranslation(x, y, z).setRotation(rotation));
+    for (const desc of colliders) {
+      const collider = this.physics.createStaticCollider(desc, body);
+      (collider as unknown as { userData: unknown }).userData = { surface: 'stone' };
+    }
+    this.bodies.set(prop.id, body);
   }
 
   private saveCache: { key: string; data: PropSaveData[] } | null = null;
@@ -1434,8 +1731,11 @@ export class PropSystem {
     }
   }
 
-  public deserialize(data: PropSaveData[]): void {
+  public deserialize(data: PropSaveData[], generatedRocks: readonly GeneratedRockSave[] = []): void {
     this.clear();
+    const incoming = new Set(generatedRocks.map((variant) => variant.id));
+    for (const id of this.generatedRocks.keys()) if (!incoming.has(id)) this.restoreGeneratedRock(id, null);
+    for (const variant of generatedRocks) this.restoreGeneratedRock(variant.id, variant);
     // Grounded props follow the current heightmap on load; this also repairs older saves after
     // terrain generation changes such as the expanded, deeper coastline.
     for (const d of data) this.add(d.type, d.p[0], d.p[2], d.r, d.s, d.g === false ? d.p[1] : undefined, d.g !== false, d.n, Array.isArray(d.c) && d.c.length === 2 ? d.c : null, d.w, d.wa, d.t, d.hd);

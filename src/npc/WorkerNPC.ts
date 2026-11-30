@@ -287,6 +287,7 @@ export class WorkerNPC extends NPCAgent {
   private zzzPhase = Math.random() * 10;
   private readonly tag: NameTag;
   private readonly carryMesh: THREE.Mesh;
+  public readonly renderLabels: readonly [THREE.Sprite, THREE.Sprite];
 
   private static readonly _p = new THREE.Vector3();
   private static readonly _d = new THREE.Vector3();
@@ -304,7 +305,7 @@ export class WorkerNPC extends NPCAgent {
     /** Unique id (job claims). */
     public readonly id: number
   ) {
-    super(physics, scene, nav, spawn, name, doors, color);
+    super(physics, scene, nav, spawn, name, doors, color, 'route');
     // Trips stay around the farm; a long search would only mean the spot is unreachable. Long
     // walks (to the forest) are planned in small, spaced-out pieces: no frame spikes on phones
     this.planNodes = 1000;
@@ -320,6 +321,7 @@ export class WorkerNPC extends NPCAgent {
     this.zzz.visible = false;
     this.tag = new NameTag(name, color);
     this.tag.sprite.visible = false;
+    this.renderLabels = [this.tag.sprite, this.zzz];
     this.carryMesh = new THREE.Mesh(CARRY_GEO, CARRY_MAT.crate);
     this.carryMesh.position.set(0, -0.02, 0.34);
     this.carryMesh.visible = false;
@@ -381,7 +383,7 @@ export class WorkerNPC extends NPCAgent {
       const aim = this.aim ?? this.target;
       // Height matters too: standing right under a bed upstairs is not being at it. Checked against
       // the target (a standing spot on the floor), not the aim (a chest, a crop: not at feet level)
-      const sameFloor = Math.abs(this.target.y - feet.y) < SAME_FLOOR;
+      const sameFloor = !this.isSwimming && Math.abs(this.target.y - feet.y) < SAME_FLOOR;
       const d = sameFloor ? Math.hypot(aim.x - feet.x, aim.z - feet.z) : Infinity;
       // Stuck close by also counts, unless a wall stands in between (it would sleep / work through it)
       const arrived =
@@ -392,11 +394,11 @@ export class WorkerNPC extends NPCAgent {
       const hopeless = this.noRouteTime > NO_ROUTE_GIVE_UP;
       const longTrip = this.task || this.errand;
       if (this.activity !== 'toBed' && (hopeless || this.routeTime > (longTrip ? TASK_GIVE_UP : SPOT_GIVE_UP))) {
-        // No way there (water, walls): forget it, the next think picks another spot / job
+        // No way there: the next think picks another spot or job.
         this.giveUpTrip();
       } else if (this.activity === 'toBed') {
-        if (arrived || hopeless || this.routeTime > ROUTE_GIVE_UP) {
-          const seen = Math.hypot(player.x - feet.x, player.z - feet.z) < 25;
+        const seen = Math.hypot(player.x - feet.x, player.z - feet.z) < 25;
+        if (arrived || ((!this.isSwimming || !seen) && (hopeless || this.routeTime > ROUTE_GIVE_UP))) {
           if (!arrived && !seen) this.placeAt(this.target);
           this.fallAsleep(arrived || !seen);
           return;
@@ -439,7 +441,7 @@ export class WorkerNPC extends NPCAgent {
     const near = Math.hypot(g.x - player.x, g.z - player.z) < TAG_DIST;
     this.tag.sprite.visible = near;
     if (!near) return;
-    this.tag.sprite.position.set(g.x, g.y + 1.0, g.z);
+    this.updateTagPosition();
     const icon = this.errand
       ? ERRAND_ICON[this.errand]
       : this.task && this.activity === 'work'
@@ -447,6 +449,13 @@ export class WorkerNPC extends NPCAgent {
         : ACTIVITY_ICON[this.activity];
     this.tag.set(icon, this.food < HUNGRY);
   }
+
+  public updateTagPosition(): void {
+    if (!this.tag.sprite.visible) return;
+    const p = this.model.group.position;
+    this.tag.sprite.position.set(p.x, p.y + 1, p.z);
+  }
+
 
   /** Picks the activity for the hour and the current energy and hunger. */
   private think(hour: number): void {
@@ -492,7 +501,7 @@ export class WorkerNPC extends NPCAgent {
 
     if (this.task) {
       // The player (or the rain) did it meanwhile, or the field / tree is gone
-      if (this.board && !this.board.isValid(this.task)) {
+      if (this.board && !this.board.isValid(this.task, !!this.seeds)) {
         this.dropTask();
         this.target = null;
       }
@@ -668,6 +677,10 @@ export class WorkerNPC extends NPCAgent {
   }
 
   private startTask(task: FarmTask): void {
+    if (!this.board?.isValid(task, !!this.seeds)) {
+      this.dropTask();
+      return;
+    }
     if (task.kind === 'chop' || task.kind === 'mine' || task.apple) {
       // An apple tree is shaken with bare hands (a shove at the trunk), no tool
       this.model.equipToolOrProp(task.apple ? null : task.kind === 'mine' ? 'pickaxe' : 'axe');
@@ -892,8 +905,6 @@ export class WorkerNPC extends NPCAgent {
     this.clearPath();
     this.carryMesh.visible = false;
     this.sleepingInBed = inBed && !!this.bed;
-    // The capsule would block the bed and the player walking past a sleeper on the floor
-    this.collider.setEnabled(false);
     const g = this.model.group;
     if (this.sleepingInBed && this.bed) {
       g.position.copy(this.bed.lie);
@@ -912,7 +923,6 @@ export class WorkerNPC extends NPCAgent {
     this.bedOnLoad = false;
     this.activity = 'leisure';
     this.napping = false;
-    this.collider.setEnabled(true);
     this.model.group.rotation.x = 0;
     this.zzz.visible = false;
     if (this.sleepingInBed && this.bed) this.placeAt(this.bed.stand);
@@ -932,7 +942,7 @@ export class WorkerNPC extends NPCAgent {
     // Blend into the idle pose, then hold it still (a sleeper doesn't sway)
     if (this.sleepPoseTime < SLEEP_POSE_BLEND) {
       this.sleepPoseTime += dt;
-      this.animate(dt, 0, this.sleepingInBed && this.bed ? this.bed.yaw : null);
+      this.animate(dt, 0, this.sleepingInBed && this.bed ? this.bed.yaw : null, false);
     }
   }
 
@@ -975,7 +985,6 @@ export class WorkerNPC extends NPCAgent {
       // Restored from a save: straight into its bed
       this.bedOnLoad = false;
       this.bed = bed;
-      this.collider.setEnabled(true);
       this.placeAt(bed.stand);
       this.fallAsleep(true);
       return;

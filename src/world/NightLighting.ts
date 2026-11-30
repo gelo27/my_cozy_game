@@ -1,11 +1,12 @@
 import * as THREE from 'three';
+import { injectPlayerShadow } from '../character/PlayerShadow';
 import { isMobileDevice } from './WorldSettings';
 import { FlameField, fireFx, type FlameSpot } from './FlameField';
 import type { PropSystem } from './PropSystem';
 import type { WeatherSystem } from './WeatherSystem';
 import { injectWaterline } from '../scene/WaterDetails';
 import { CLOUD_SHADOW_BEGIN, CLOUD_SHADOW_END, CLOUD_SHADOW_GLSL, cloudShadowUniforms } from './CloudShadows';
-import { injectInteriorShade } from './InteriorLighting';
+import { injectInteriorShade, type InteriorLighting, type InteriorRoom } from './InteriorLighting';
 import { GROUND_LIGHT_GLSL, GroundLightBaker, groundLightUniforms, type BakedLamp, type WindowSpill } from './GroundLight';
 
 /**
@@ -15,7 +16,7 @@ import { GROUND_LIGHT_GLSL, GroundLightBaker, groundLightUniforms, type BakedLam
  * number changes. Instead every lit built-in material gets a small loop over a fixed-size uniform
  * array of "fake" point lights (position + range, colour). The CPU picks the lights nearest to the
  * camera that can touch the view a few times per second and fades them in and out of the slots;
- * `uFakeLightCount` is 0 during the day so the loop is skipped.
+ * `uFakeLightCount` is 0 in daylight unless the player has activated a room's lamps.
  *
  * Positions are sent in VIEW space (transformed once per frame on the CPU), so the shader needs no
  * extra varying or per-light matrix multiply, and pixels outside a light's range skip it early.
@@ -100,6 +101,7 @@ export const nightLightUniforms = {
   uFakeLightAlways: { value: 0 },
   /** Slots whose light is baked on the ground (GroundLight): the ground skips them, as a bit mask. */
   uFakeLightBaked: { value: 0 },
+  uFakeLightGarlands: { value: 0 },
 };
 
 /**
@@ -186,6 +188,9 @@ const LIGHT_DECL = `
       uniform vec4 uFakeLightBoxMin[MAX_FAKE_LIGHTS];
       uniform vec3 uFakeLightBoxMax[MAX_FAKE_LIGHTS];
       uniform int uFakeLightMode; // 0 legacy, 1 wrap, 2 wrap + room box
+      #ifdef GARLAND_FACADE
+      uniform int uFakeLightGarlands;
+      #endif
       ${FAKE_LIGHT_MASK_GLSL}
       #ifdef FAKE_LIGHT_GROUND
       uniform int uFakeLightBaked;
@@ -205,6 +210,9 @@ const LIGHT_DECL = `
         vec3 wp = vec3(dot(viewMatrix[0].xyz, q), dot(viewMatrix[1].xyz, q), dot(viewMatrix[2].xyz, q));
         // Only the slots whose light reaches this grid cell; none (most pixels at night) = no loop
         uint mask = fakeLightMask(wp);
+        #ifdef GARLAND_FACADE
+        mask &= ~uint(uFakeLightGarlands);
+        #endif
         #ifdef FAKE_LIGHT_GROUND
         // The ground has the steady lamps and the window spill baked: one fetch, any distance
         sum += groundBakedLight(wp) * outdoor;
@@ -258,7 +266,7 @@ const LIGHT_DECL = `
  * (the 1 m terrain) and, on phones, overdrawn foliage, where it looks the same and costs a fraction.
  * `twoSided` (per-vertex only) lights both sides of double-sided foliage.
  */
-export function injectNightLights(shader: PatchableShader, opts: { perVertex?: boolean; twoSided?: boolean; ground?: boolean } = {}): void {
+export function injectNightLights(shader: PatchableShader, opts: { perVertex?: boolean; twoSided?: boolean; ground?: boolean; playerShadow?: boolean } = {}): void {
   if (shader.fragmentShader.includes('uFakeLightCount') || shader.vertexShader.includes('uFakeLightCount')) return;
   if (!shader.fragmentShader.includes('#include <opaque_fragment>') || !shader.vertexShader.includes('#include <project_vertex>')) return;
 
@@ -267,6 +275,7 @@ export function injectNightLights(shader: PatchableShader, opts: { perVertex?: b
   const groundDef = opts.ground ? '\n#define FAKE_LIGHT_GROUND' : '';
   injectCloudShadows(shader);
   injectGroundMist(shader);
+  if (opts.playerShadow) injectPlayerShadow(shader);
   // Daylight dimmed inside houses (per-pixel materials only: the per-vertex ones are the terrain,
   // which lies under the floors, and phone foliage)
   if (!opts.perVertex) injectInteriorShade(shader);
@@ -335,7 +344,7 @@ export function installGlobalNightLights(): void {
   proto.onBeforeCompile = function (shader) {
     const m = this as THREE.Material & Record<string, unknown>;
     if (m.isMeshLambertMaterial || m.isMeshStandardMaterial || m.isMeshPhongMaterial || m.isMeshToonMaterial) {
-      injectNightLights(shader);
+      injectNightLights(shader, { playerShadow: true });
       injectWaterline(shader);
     }
   };
@@ -358,6 +367,8 @@ export interface ExtraLight {
   flicker?: boolean;
   /** World box the light stays inside (its room), for the `room` mode. */
   box?: THREE.Box3 | null;
+  /** Furniture lamps can also light their house in daylight. */
+  furniture?: boolean;
   /** A visible animated flame at this light (torches): base height and flame height in metres. */
   flame?: { y: number; size: number };
 }
@@ -377,14 +388,21 @@ interface LightSource {
   flicker: number; // 0 = steady, 1 = campfire
   seed: number;
   box: THREE.Box3 | null;
+  furniture: boolean;
   /** Steady and outside any room: its light on the ground is baked (GroundLight). */
   baked: boolean;
+  garlandRoof?: string;
 }
+
+export type RoofGarlandLight = Pick<LightSource, 'pos' | 'range' | 'color'> & { roofId: string };
 
 const LAMP_COLOR = new THREE.Color(1.0, 0.72, 0.38).multiplyScalar(1.7);
 const FIRE_COLOR = new THREE.Color(1.0, 0.48, 0.18).multiplyScalar(2.1);
 const PLAYER_COLOR = new THREE.Color(1.0, 0.78, 0.55).multiplyScalar(0.45);
 const MAX_HALOS = 96;
+const MAX_GARLAND_LIGHTS = isMobileDevice() ? 3 : 6;
+const MAX_GARLAND_LIGHTS_PER_ROOF = isMobileDevice() ? 2 : 4;
+const GARLAND_LIGHT_NEAR_SQ = 20 * 20;
 
 /**
  * Feeds the fake light uniforms from lamps and campfires placed with PropSystem, draws soft additive
@@ -392,6 +410,11 @@ const MAX_HALOS = 96;
  */
 export class NightLighting {
   private sources: LightSource[] = [];
+  private garlandInput?: readonly RoofGarlandLight[];
+  private garlandSources: LightSource[] = [];
+  private readonly garlandSourceCache = new WeakMap<RoofGarlandLight, LightSource>();
+  private outdoorSources: LightSource[] = [];
+  private readonly garlandCounts = new Map<string, number>();
   private lastPropsRevision = -1;
   private extraProvider: (() => ExtraLight[]) | null = null;
   private extraRevision: (() => number) | null = null;
@@ -400,12 +423,16 @@ export class NightLighting {
   private readonly glowBulbs: THREE.MeshBasicMaterial[] = [];
   private readonly glowShades: THREE.MeshLambertMaterial[] = [];
   private selectTimer = 0;
+  private occupancyTimer = 0;
+  private occupiedRoom: InteriorRoom | null = null;
+  private missedRoomSample = false;
+  private readonly daySources = new Set<LightSource>();
   /** Wanted sources (nearest that can reach the view), refreshed a few times per second. */
   private readonly wanted: LightSource[] = [];
   private readonly cand: { s: LightSource; d: number }[] = [];
   private candPool: { s: LightSource; d: number }[] = [];
   /** Sources holding a uniform slot, with their fade weight (0..1). */
-  private readonly slots: { s: LightSource; w: number }[] = [];
+  private readonly slots: { s: LightSource; w: number; dayWeight: number }[] = [];
   /** Slot sources the light grid was last written for. */
   private readonly gridSlots: LightSource[] = [];
   private ground: {
@@ -427,7 +454,8 @@ export class NightLighting {
   private readonly halos: THREE.Points;
   private readonly haloMat: THREE.ShaderMaterial;
   private readonly haloPos = new Float32Array(MAX_HALOS * 3);
-  private readonly haloSize = new Float32Array(MAX_HALOS);
+  /** World size and whether the source has a fire-like pulse. */
+  private readonly haloSizePulse = new Float32Array(MAX_HALOS * 2);
   private readonly haloColor = new Float32Array(MAX_HALOS * 3);
   private readonly tmp = new THREE.Vector3();
   private readonly viewPos = new THREE.Vector3();
@@ -438,11 +466,12 @@ export class NightLighting {
     scene: THREE.Scene,
     private readonly props: PropSystem,
     private readonly weather: WeatherSystem,
-    private readonly bulbMaterials: { lamp: THREE.MeshBasicMaterial; fire: THREE.MeshBasicMaterial }
+    private readonly bulbMaterials: { lamp: THREE.MeshBasicMaterial; fire: THREE.MeshBasicMaterial },
+    private readonly onDayLightSwitch?: (on: boolean) => void,
   ) {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(this.haloPos, 3));
-    geo.setAttribute('size', new THREE.BufferAttribute(this.haloSize, 1));
+    geo.setAttribute('sizePulse', new THREE.BufferAttribute(this.haloSizePulse, 2));
     geo.setAttribute('haloColor', new THREE.BufferAttribute(this.haloColor, 3));
     geo.setDrawRange(0, 0);
     this.haloMat = new THREE.ShaderMaterial({
@@ -451,14 +480,17 @@ export class NightLighting {
       blending: THREE.AdditiveBlending,
       uniforms: { uNight: { value: 0 }, uTime: { value: 0 }, uScale: { value: 1 } },
       vertexShader: `
-        attribute float size;
+        attribute vec2 sizePulse;
         attribute vec3 haloColor;
         uniform float uNight, uTime, uScale;
         varying vec3 vColor;
         void main() {
           vec4 mv = modelViewMatrix * vec4(position, 1.0);
-          float pulse = 0.94 + 0.06 * sin(uTime * 7.0 + position.x * 3.1 + position.z * 1.7);
-          gl_PointSize = size * pulse * uScale / -mv.z;
+          float scale = 0.94;
+          if (sizePulse.y > 0.0) {
+            scale += 0.06 * sin(uTime * 7.0 + position.x * 3.1 + position.z * 1.7);
+          }
+          gl_PointSize = sizePulse.x * scale * uScale / -mv.z;
           vColor = haloColor * uNight;
           gl_Position = projectionMatrix * mv;
         }`,
@@ -524,10 +556,26 @@ export class NightLighting {
     this.flames.setViewportHeight(px);
   }
 
+  public setRoofGarlandLights(lights?: readonly RoofGarlandLight[]): void {
+    if (this.garlandInput === lights) return;
+    this.garlandInput = lights;
+    this.garlandSources = lights?.map((light) => {
+      let source = this.garlandSourceCache.get(light);
+      if (!source) {
+        const { pos, range, color, roofId } = light;
+        source = { pos, range, color, garlandRoof: roofId, flicker: 0, seed: 0, box: null, furniture: false, baked: false };
+        this.garlandSourceCache.set(light, source);
+      }
+      return source;
+    }) ?? [];
+    this.outdoorSources = this.garlandSources.length ? this.sources.concat(this.garlandSources) : this.sources;
+    this.selectTimer = 0;
+  }
+
   /**
    * Call after the camera has moved for this frame (light positions are sent in its view space).
    */
-  public update(dt: number, camera: THREE.Camera, playerPos: THREE.Vector3 | null): void {
+  public update(dt: number, camera: THREE.Camera, playerPos: THREE.Vector3 | null, interiors: InteriorLighting): void {
     this.time += dt;
     const night = Math.max(this.weather.nightFactor, this.forcedDark);
 
@@ -559,6 +607,9 @@ export class NightLighting {
     }
     if (rebuild) this.rebuildSources();
     else if (this.ground && this.ground.spillRevision() !== this.ground.seenSpills) this.rebakeGround();
+    const dayPlayer = night < 1 && this.forcedDark === 0 ? playerPos : null;
+    const daySwitch = this.updateDaySources(dt, dayPlayer, interiors, rebuild);
+    if (dayPlayer && night < 0.02 && daySwitch !== null) this.onDayLightSwitch?.(daySwitch);
 
     // Diving puts a burning player out
     if (this.weather.underwater > 0.5) fireFx.douse();
@@ -571,9 +622,10 @@ export class NightLighting {
 
     const u = nightLightUniforms;
     groundLightUniforms.uGroundLightNight.value = night < 0.02 ? 0 : night;
-    if (night < 0.02) {
+    if (night < 0.02 && this.daySources.size === 0 && !this.slots.some((slot) => slot.dayWeight > 0)) {
       u.uFakeLightCount.value = 0;
       this.slots.length = 0;
+      this.wanted.length = 0;
       this.selectTimer = 0;
       return;
     }
@@ -593,7 +645,9 @@ export class NightLighting {
       // Candidate records are pooled: this runs 4x a second all night
       const cand = this.cand;
       let n = 0;
-      for (const src of this.sources) {
+      const sources = night < 0.02 ? this.daySources : this.forcedDark > 0 ? this.sources : this.outdoorSources;
+      for (const src of sources) {
+        if (src.garlandRoof && src.pos.distanceToSquared(cameraPos) > GARLAND_LIGHT_NEAR_SQ) continue;
         // A room lamp's light stays inside its room: from afar only its windows show it (WindowGlow),
         // so it gets a slot only while the camera or the player is near enough to look in
         if (src.box && !(nearBox(src.box, cameraPos) || (playerPos !== null && nearBox(src.box, playerPos)))) continue;
@@ -609,7 +663,18 @@ export class NightLighting {
       cand.length = n;
       cand.sort(byDistance);
       this.wanted.length = 0;
-      for (let i = 0; i < n && i < maxFromProps; i++) this.wanted.push(cand[i].s);
+      this.garlandCounts.clear();
+      let garlandCount = 0;
+      for (const { s } of cand) {
+        if (this.wanted.length >= maxFromProps) break;
+        if (s.garlandRoof) {
+          const count = this.garlandCounts.get(s.garlandRoof) ?? 0;
+          if (garlandCount >= MAX_GARLAND_LIGHTS || count >= MAX_GARLAND_LIGHTS_PER_ROOF) continue;
+          this.garlandCounts.set(s.garlandRoof, count + 1);
+          garlandCount++;
+        }
+        this.wanted.push(s);
+      }
     }
 
     // Slots fade in / out instead of popping: a source that is no longer wanted fades out, and a
@@ -618,24 +683,42 @@ export class NightLighting {
     for (let i = this.slots.length - 1; i >= 0; i--) {
       const slot = this.slots[i];
       slot.w = this.wanted.includes(slot.s) ? Math.min(1, slot.w + fade) : slot.w - fade;
+      slot.dayWeight = this.daySources.has(slot.s) ? Math.min(1, slot.dayWeight + fade) : Math.max(0, slot.dayWeight - fade);
       if (slot.w <= 0) this.slots.splice(i, 1);
+    }
+    this.garlandCounts.clear();
+    let garlandCount = 0;
+    for (const { s } of this.slots) {
+      if (!s.garlandRoof) continue;
+      garlandCount++;
+      this.garlandCounts.set(s.garlandRoof, (this.garlandCounts.get(s.garlandRoof) ?? 0) + 1);
     }
     for (const src of this.wanted) {
       if (this.slots.length >= maxFromProps) break;
       let has = false;
       for (let i = 0; i < this.slots.length; i++) if (this.slots[i].s === src) { has = true; break; }
-      if (!has) this.slots.push({ s: src, w: 0 });
+      if (has) continue;
+      if (src.garlandRoof) {
+        const count = this.garlandCounts.get(src.garlandRoof) ?? 0;
+        if (garlandCount >= MAX_GARLAND_LIGHTS || count >= MAX_GARLAND_LIGHTS_PER_ROOF) continue;
+        this.garlandCounts.set(src.garlandRoof, count + 1);
+        garlandCount++;
+      }
+      this.slots.push({ s: src, w: 0, dayWeight: 0 });
     }
 
     let n = 0;
     let baked = 0;
+    let garlands = 0;
     const v = this.viewPos;
-    for (const { s, w } of this.slots) {
+    for (const { s, w, dayWeight } of this.slots) {
       if (s.baked && this.ground) baked |= 1 << n;
+      if (s.garlandRoof) garlands |= 1 << n;
       const flicker = s.flicker ? 0.82 + 0.18 * Math.sin(this.time * (11 + s.seed * 5) + s.seed * 20) * Math.sin(this.time * 4.7) : 1;
       v.copy(s.pos).applyMatrix4(view);
       u.uFakeLightPos.value[n].set(v.x, v.y, v.z, s.range);
-      u.uFakeLightColor.value[n].copy(s.color).multiplyScalar(night * flicker * w * w * (3 - 2 * w));
+      const day = 0.7 * (1 - night) * dayWeight * dayWeight * (3 - 2 * dayWeight);
+      u.uFakeLightColor.value[n].copy(s.color).multiplyScalar((night + day) * flicker * w * w * (3 - 2 * w));
       if (s.box) {
         u.uFakeLightBoxMin.value[n].set(s.box.min.x, s.box.min.y, s.box.min.z, 1);
         u.uFakeLightBoxMax.value[n].copy(s.box.max);
@@ -652,9 +735,42 @@ export class NightLighting {
     }
     u.uFakeLightCount.value = n;
     u.uFakeLightBaked.value = baked;
+    u.uFakeLightGarlands.value = garlands;
     // The player lantern (after the prop slots) lights wherever the player goes: not in the grid
     u.uFakeLightAlways.value = n > this.slots.length ? 1 << this.slots.length : 0;
     this.updateGrid();
+  }
+
+  private updateDaySources(dt: number, playerPos: THREE.Vector3 | null, interiors: InteriorLighting, rebuild: boolean): boolean | null {
+    let room = this.occupiedRoom;
+    if (!playerPos) {
+      room = null;
+      this.occupancyTimer = 0;
+      this.missedRoomSample = false;
+    } else {
+      this.occupancyTimer -= dt;
+      if (this.occupancyTimer <= 0) {
+        this.occupancyTimer = 0.1;
+        const sampled = interiors.roomAt(playerPos);
+        // Door frames can span an unoccupied grid cell. Wait for a second miss before dimming.
+        if (sampled !== null || this.missedRoomSample) room = sampled;
+        this.missedRoomSample = sampled === null;
+      }
+    }
+    const roomChanged = room !== this.occupiedRoom;
+    if (!roomChanged && !rebuild) return null;
+    const hadDayLights = this.daySources.size > 0;
+    this.occupiedRoom = room;
+    this.daySources.clear();
+    if (room) {
+      for (const source of this.sources) {
+        if (source.furniture && interiors.roomInHouseAt(room.houseKey, source.pos) === room) this.daySources.add(source);
+      }
+    }
+    this.selectTimer = 0;
+    const hasDayLights = this.daySources.size > 0;
+    if (hasDayLights !== hadDayLights || (roomChanged && hasDayLights)) return hasDayLights;
+    return null;
   }
 
   /** Rewrites the light grid when the slots (their sources or order) changed. */
@@ -714,11 +830,13 @@ export class NightLighting {
         flicker: isLamp ? 0 : 1,
         seed: Math.random(),
         box: null,
+        furniture: false,
         baked: isLamp,
       });
       if (h < MAX_HALOS) {
         this.haloPos.set([pos.x, pos.y, pos.z], h * 3);
-        this.haloSize[h] = (isLamp ? 2.6 : 3.4) * p.scale;
+        this.haloSizePulse[h * 2] = (isLamp ? 2.6 : 3.4) * p.scale;
+        this.haloSizePulse[h * 2 + 1] = isLamp ? 0 : 1;
         const c = isLamp ? [1.0, 0.8, 0.5] : [1.0, 0.55, 0.22];
         this.haloColor.set(c.map((v) => v * 0.55), h * 3);
         h++;
@@ -735,25 +853,29 @@ export class NightLighting {
         flicker: l.flicker ? 1 : 0,
         seed: Math.random(),
         box: l.box ?? null,
+        furniture: l.furniture ?? false,
         baked: !l.flicker && !l.box,
       });
       if (h < MAX_HALOS) {
         this.haloPos.set([pos.x, pos.y, pos.z], h * 3);
-        this.haloSize[h] = l.halo;
+        this.haloSizePulse[h * 2] = l.halo;
+        this.haloSizePulse[h * 2 + 1] = l.flicker ? 1 : 0;
         this.haloColor.set((l.color ?? [0.55, 0.44, 0.27]).map((c) => c * (l.color ? 0.45 : 1) * (0.4 + l.intensity)), h * 3);
         h++;
       }
     }
     const geo = this.halos.geometry;
     (geo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
-    (geo.attributes.size as THREE.BufferAttribute).needsUpdate = true;
+    (geo.attributes.sizePulse as THREE.BufferAttribute).needsUpdate = true;
     (geo.attributes.haloColor as THREE.BufferAttribute).needsUpdate = true;
     geo.setDrawRange(0, h);
+    this.outdoorSources = this.garlandSources.length ? this.sources.concat(this.garlandSources) : this.sources;
     this.flames.setSpots(flames);
     this.rebakeGround();
     this.selectTimer = 0;
     // Sources were recreated: keep the fade of lights that are still there (same position)
     for (const slot of this.slots) {
+      if (slot.s.garlandRoof) continue;
       const same = this.sources.find((src) => src.pos.equals(slot.s.pos));
       if (same) slot.s = same;
     }

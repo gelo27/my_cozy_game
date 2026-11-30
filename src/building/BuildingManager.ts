@@ -1,3 +1,4 @@
+import { BAY_EAVE_Y, BAY_RIDGE_X, BAY_FOOTPRINT } from './config/BuildingConstants';
 import * as THREE from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
 import type { HouseRoofKind } from './types/BuildingTypes';
@@ -5,8 +6,6 @@ import {
   BuildingPieceType,
   BuiltPiece,
   isDoorPiece,
-  isDoorwayPiece,
-  isWindowPiece,
   isWindowOrDoorPiece,
   isSolidWallPiece,
   getWallHalfWidth,
@@ -20,13 +19,17 @@ import {
   isFloorPiece,
   isFoundationPiece,
   getWallSize,
+  pieceTraits,
 } from './types/BuildingTypes';
 import { GreenhouseBatch } from './GreenhouseBatch';
+import { setGlassSheltered } from '../scene/GlassMatcap';
 import { houseRoofRects } from './RoofFootprint';
 import { StaticPieceBatch } from './StaticPieceBatch';
 import { BUILDING_PIECES, BUILDING_MATERIALS, createPieceMeshGroup, getPieceMeshTemplate, HALF_SIZE, MODULE_SIZE, WALL_THICKNESS, isProceduralRoofPiece, getDefaultRoofConfig, isPieceBelowSurface, createRoofGeometry, addFarGlassTwins } from './config/BuildingPiecesConfig';
 import { ProceduralRoofGenerator, ProceduralRoofConfig, RoofStyle, DEFAULT_ROOF_STYLE } from './ProceduralRoofSystem';
 import { findHouseOutline } from './HouseOutline';
+import { HouseLod } from './HouseLod';
+import { userSettings } from '../config/userSettings';
 import { houseRoofRun } from './HouseRoofGeometry';
 import { planFloorOutlineWalls, outlineWallType } from './FloorOutlineWalls';
 import { outlineFillKind, OutlineFillKind, floorTileUnderWall, planCeiling, CEILING_TILE_TYPE } from './OutlineFill';
@@ -40,6 +43,11 @@ import { COLLISION_GROUPS } from '../config/constants';
 import { ParticleManager } from '../particles/ParticleManager';
 import { audioEngine } from '../audio/AudioEngine';
 import { ContinuousWallSystem } from './ContinuousWallSystem';
+import { emitWall, findWallOpenings, WALL_OPENING_NEIGHBOUR_MARGIN } from './continuous/WallGeometry';
+import { describeWallSeg, solveWall } from './continuous/WallJoints';
+import { MeshBuffers } from './continuous/MeshBuffers';
+import { ARCH_DOOR_HINGE_X, doorwayClearance } from './OpeningContour';
+import { getArchedDoorFrame, getArchedDoorPanelCollider } from './config/meshes/OpeningGeometry';
 import { WallPaintingSystem, WallCellHitInfo, PaintChangeScope } from './WallPaintingSystem';
 import { computeFlippedWalls } from './WallSides';
 import { setWallPieceFlipped } from './config/DefaultWallMaterials';
@@ -121,8 +129,12 @@ export class BuildingManager {
   public pieces: Map<string, BuiltPiece> = new Map();
   /** Bumped whenever colliders change (place, remove, move): navigation re-samples. */
   public revision = 0;
+  /** Invalidates cached roof geometry consumers after a roof or bay-window edit. */
+  public roofMapRevision = 0;
   /** Door open/close only changes colliders around that door, so navigation forgets just those cells. */
   public onDoorToggled: ((piece: BuiltPiece) => void) | null = null;
+  public onNavigationChanged: ((bounds: THREE.Box3) => void) | null = null;
+  private readonly roofBoundsBeforePreview = new WeakMap<BuiltPiece, THREE.Box3>();
   public group: THREE.Group;
   public continuousWallSystem: ContinuousWallSystem;
   public wallPaintingSystem: WallPaintingSystem;
@@ -151,6 +163,9 @@ export class BuildingManager {
   private readonly liveGreenhouseIds = new Set<string>();
   /** Windows, doors, roofs, furniture... merged per chunk and material (see StaticPieceBatch) */
   public readonly staticBatch: StaticPieceBatch;
+  private readonly houseLod: HouseLod;
+  private houseLodRevision = -1;
+  private houseLodRoofRevision = -1;
   private lastFlushAt = 0;
 
   // Reusable scratch objects to eliminate per-frame allocations during raycasts
@@ -166,12 +181,13 @@ export class BuildingManager {
     this.group.name = 'BuildingManager_ConstructedWorld';
     this.scene.add(this.group);
     this.wallPaintingSystem = new WallPaintingSystem(this.group, BUILDING_MATERIALS.wallChecker);
+    this.houseLod = new HouseLod(this.group, this.wallPaintingSystem);
     this.continuousWallSystem = new ContinuousWallSystem(this.group, this.wallPaintingSystem, {
       getPieces: () => this.pieces,
       near: (center, radius) => this.getPiecesTouchingRadius(center, radius),
-    });
+    }, this.houseLod.detailOf);
     this.greenhouseBatch = new GreenhouseBatch(this.group);
-    this.staticBatch = new StaticPieceBatch(this.group);
+    this.staticBatch = new StaticPieceBatch(this.group, this.houseLod.detailOf);
   }
 
   private markGreenhouseDirty(type: BuildingPieceType): void {
@@ -213,12 +229,21 @@ export class BuildingManager {
   /** Painted faces are re-skinned in place (no geometry rebuild); pending pieces get baked. */
   private markPaintDirty(changed: PaintChangeScope): void {
     this.continuousWallSystem.repaint(changed.pieceIds);
+    this.houseLod.invalidateShells(changed.pieceIds);
     this.roofDressingDirty = true; // frontons follow the outer finish of their walls
   }
 
   /** Rebuilds the baked chunks marked dirty since the last call. Cheap no-op when nothing changed. */
   public flushPendingRegeneration(): void {
     this.updateWallSides();
+    if (this.houseLodRevision !== this.revision || this.houseLodRoofRevision !== this.roofMapRevision) {
+      this.houseLodRevision = this.revision;
+      this.houseLodRoofRevision = this.roofMapRevision;
+      for (const piece of this.houseLod.rebuildLayout(this.pieces)) {
+        this.continuousWallSystem.markLodOwnerChanged(piece);
+        this.staticBatch.markPiece(piece);
+      }
+    }
     this.continuousWallSystem.flush();
     this.updateRoofDressing();
     if (this.dirtyGreenhouse) {
@@ -241,11 +266,9 @@ export class BuildingManager {
   private syncAttachedPieces(): void {
     for (const piece of this.pieces.values()) {
       const g = piece.meshGroup;
-      if (g.visible) {
-        if (g.parent !== this.group) this.group.add(g);
-      } else if (g.parent === this.group) {
-        this.group.remove(g);
-      }
+      const parent = g.visible ? this.houseLod.detailOf(piece) ?? this.group : null;
+      if (parent && g.parent !== parent) parent.add(g);
+      else if (!parent && g.parent) g.removeFromParent();
     }
   }
 
@@ -259,7 +282,10 @@ export class BuildingManager {
   }
 
   private dressRoof(piece: BuiltPiece): void {
-    if (dressRoof(piece, this.wallPaintingSystem, (c, r) => this.getPiecesNear(c, r))) this.staticBatch.markPiece(piece);
+    if (dressRoof(piece, this.wallPaintingSystem, (c, r) => this.getPiecesNear(c, r))) {
+      this.staticBatch.markPiece(piece);
+      this.houseLod.invalidateShells([piece.id]);
+    }
   }
 
   /** What a piece's own meshes show changed outside the manager (the window glow swapped its glass). */
@@ -267,17 +293,46 @@ export class BuildingManager {
     this.staticBatch.markPiece(piece);
   }
 
-  /**
-   * Per frame, with the final camera position: hides batched glass that would only discard and
-   * furniture of far chunks (see StaticPieceBatch.updateView).
-   */
-  public updateDrawDistance(cameraPos: THREE.Vector3): void {
-    this.staticBatch.updateView(cameraPos);
-    this.greenhouseBatch.updateView(cameraPos);
+  public setWindowGlowLevel(piece: BuiltPiece, level: number): void {
+    piece.windowGlowLevel = level;
+    this.houseLod.updateWindowGlow(piece);
+  }
+
+  public setOpeningSheltered(piece: BuiltPiece, sheltered: boolean): void {
+    if (!sheltered && !piece.glassSheltered) return;
+    let changed = false;
+    piece.meshGroup.traverse((object) => {
+      const mesh = object as THREE.Mesh;
+      if (mesh.isMesh && setGlassSheltered(mesh, sheltered)) changed = true;
+    });
+    if (sheltered && !changed && !piece.glassSheltered) return;
+    const previous = !!piece.glassSheltered;
+    piece.glassSheltered = sheltered;
+    if (changed) {
+      if (isGreenhousePiece(piece.type)) this.dirtyGreenhouse = true;
+      else this.staticBatch.markPiece(piece);
+    }
+    if (previous !== sheltered) this.houseLod.updateWindowShelter(piece);
+  }
+
+  /** Update building detail and distance-culled glass and furniture from the final render camera. */
+  public updateDrawDistance(camera: THREE.PerspectiveCamera, forceDetail: boolean, performanceMode: boolean, now?: number | null): void {
+    const hardLod = userSettings.graphicsQuality === 'performance';
+    // Restore glass materials before the house crossfade captures the detail materials.
+    if (!hardLod) this.staticBatch.restoreGlassDither();
+    this.houseLod.update(camera, forceDetail, performanceMode, hardLod ? null : now);
+    this.staticBatch.updateView(camera.position, hardLod);
+    this.greenhouseBatch.updateView(camera.position, hardLod);
+  }
+
+  public getRoofGarlandDetail(id: string): THREE.Group | undefined {
+    const piece = this.pieces.get(id);
+    return piece?.roofConfig ? this.houseLod.detailOf(piece) : undefined;
   }
 
   /** Shows every batch mesh that distance hides, for one GPU warm-up draw (updateDrawDistance undoes it). */
   public revealAllForWarmup(): void {
+    this.houseLod.revealDetail();
     this.staticBatch.revealAll();
     this.greenhouseBatch.revealAll();
   }
@@ -394,6 +449,7 @@ export class BuildingManager {
     const piece = this.pieces.get(pieceId);
     if (!piece || !isProceduralRoofPiece(piece.type) || isGlassRoofPiece(piece.type)) return false;
     piece.roofStyle = style;
+    this.roofMapRevision++;
     this.dressRoof(piece);
     return true;
   }
@@ -406,7 +462,9 @@ export class BuildingManager {
     if (this.wallSidesRevision === this.revision) return;
     this.wallSidesRevision = this.revision;
     const flipped = computeFlippedWalls(this.getAllPieces(), (c, r) => this.getPiecesNear(c, r));
-    for (const id of this.wallPaintingSystem.setFlippedWalls(flipped)) {
+    const changed = this.wallPaintingSystem.setFlippedWalls(flipped);
+    if (changed.length) this.houseLod.invalidateShells(changed);
+    for (const id of changed) {
       const piece = this.pieces.get(id);
       if (!piece) continue;
       setWallPieceFlipped(piece.meshGroup, flipped.has(id));
@@ -439,7 +497,10 @@ export class BuildingManager {
     if (sourcePiece.roofStyle && targetPiece.roofConfig) this.setRoofStyle(targetPieceId, sourcePiece.roofStyle);
 
     const copiedWallpapers = this.wallPaintingSystem.copyPieceStyle(sourcePieceId, targetPieceId);
-    if (copiedWallpapers) this.continuousWallSystem.repaint([targetPieceId]);
+    if (copiedWallpapers) {
+      this.continuousWallSystem.repaint([targetPieceId]);
+      this.houseLod.invalidateShells([targetPieceId]);
+    }
     return true;
   }
 
@@ -580,6 +641,7 @@ export class BuildingManager {
     this.staticBatch.markPiece(builtPiece);
     this.cachedPiecesArray = null; // Invalidate cached pieces array
     this.revision++;
+    if (pieceTraits(type)?.kind === 'roof' || type === BuildingPieceType.WOOD_WALL_WINDOW_BAY) this.roofMapRevision++;
 
     if (isProceduralRoofPiece(type)) {
       this.rebuildRoofPhysicsCollider(builtPiece);
@@ -594,6 +656,7 @@ export class BuildingManager {
 
     // Rebuild physics colliders for solid walls if doors or solid walls are added/modified
     this.rebuildWallCollidersAroundPiece(builtPiece);
+    this.onNavigationChanged?.(worldBoundingBox);
 
     // Audio and particles
     if (!skipAudioParticles) {
@@ -617,6 +680,8 @@ export class BuildingManager {
   ): BuiltPiece | null {
     const piece = this.pieces.get(pieceId);
     if (!piece || !isProceduralRoofPiece(piece.type)) return null;
+    const oldBounds = this.roofBoundsBeforePreview.get(piece) ?? piece.worldBoundingBox;
+    if (!updatePhysics && oldBounds) this.roofBoundsBeforePreview.set(piece, oldBounds);
 
     const currentConfig = piece.roofConfig || getDefaultRoofConfig(piece.type);
     const updatedConfig: ProceduralRoofConfig = { ...currentConfig, ...newConfig };
@@ -672,9 +737,13 @@ export class BuildingManager {
 
     // 3. Re-create Rapier Physics Collider for new slope geometry if requested
     if (updatePhysics) {
+      this.roofBoundsBeforePreview.delete(piece);
       this.rebuildRoofPhysicsCollider(piece);
       // Final size: dependants (roof shelter on the ground, baked shade) follow the revision
       this.revision++;
+      this.roofMapRevision++;
+      if (oldBounds) this.onNavigationChanged?.(oldBounds);
+      this.onNavigationChanged?.(piece.worldBoundingBox);
     }
 
     return piece;
@@ -871,7 +940,7 @@ export class BuildingManager {
 
     try {
       if (piece.staticCollider && piece.staticCollider.isValid()) {
-        this.physics.world.removeCollider(piece.staticCollider, true);
+        this.physics.removeStaticCollider(piece.staticCollider, true);
       }
 
       const colGroup = this.physics.packCollisionGroups(
@@ -883,7 +952,7 @@ export class BuildingManager {
         .setRestitution(0.0)
         .setCollisionGroups(colGroup);
 
-      piece.staticCollider = this.physics.world.createCollider(colliderDesc, piece.staticBody);
+      piece.staticCollider = this.physics.createStaticCollider(colliderDesc, piece.staticBody);
       (piece.staticCollider as any).userData = { pieceId: piece.id, pieceType: piece.type };
     } catch (e) {
       console.warn('[BuildingManager] Error updating roof physics collider:', e);
@@ -915,12 +984,16 @@ export class BuildingManager {
   public setPieceTransform(pieceId: string, position: THREE.Vector3, yaw: number): boolean {
     const piece = this.pieces.get(pieceId);
     if (!piece) return false;
+    const oldBounds = this.roofBoundsBeforePreview.get(piece) ?? piece.worldBoundingBox;
     const currentEuler = new THREE.Euler().setFromQuaternion(piece.quaternion, 'YXZ');
     currentEuler.y = THREE.MathUtils.euclideanModulo(yaw, Math.PI * 2);
     const quaternion = new THREE.Quaternion().setFromEuler(currentEuler);
     if (isPieceBelowSurface(piece.type, position, quaternion)) return false;
+    this.roofBoundsBeforePreview.delete(piece);
     const moved = !piece.position.equals(position);
-    const old = moved ? { ...piece, position: piece.position.clone(), quaternion: piece.quaternion.clone() } : null;
+    const old = moved || (isWindowOrDoorPiece(piece.type) && !quaternion.equals(piece.quaternion))
+      ? { ...piece, position: piece.position.clone(), quaternion: piece.quaternion.clone() }
+      : null;
     this.spatialGrid.remove(piece);
     if (old) this.continuousWallSystem.invalidatePieceArea(old);
     piece.position.copy(position);
@@ -952,11 +1025,7 @@ export class BuildingManager {
 
     // 4. Update Rapier static rigid body rotation
     if (piece.staticBody) {
-      if (moved) piece.staticBody.setTranslation(position, true);
-      piece.staticBody.setRotation(
-        { x: piece.quaternion.x, y: piece.quaternion.y, z: piece.quaternion.z, w: piece.quaternion.w },
-        true
-      );
+      this.physics.moveStaticBody(piece.staticBody, moved ? position : null, piece.quaternion, true);
     }
 
     // 5. If procedural roof, rebuild its collider
@@ -970,20 +1039,18 @@ export class BuildingManager {
     this.staticBatch.markPiece(piece);
     this.cachedPiecesArray = null;
     this.revision++;
+    if (pieceTraits(piece.type)?.kind === 'roof' || piece.type === BuildingPieceType.WOOD_WALL_WINDOW_BAY) this.roofMapRevision++;
 
     // 7. Baked meshes around it (a turned window moves its hole; a turned pending wall re-cuts the floor)
     this.continuousWallSystem.pieceChanged(piece);
     if (old && !isSolidWallPiece(old.type)) this.rebuildWallCollidersAroundPiece(old);
 
     // 8. Recompute wall colliders if wall/opening rotated
-    if (
-      isSolidWallPiece(piece.type) ||
-      isWindowPiece(piece.type) ||
-      isDoorPiece(piece.type) ||
-      isDoorwayPiece(piece.type)
-    ) {
+    if (isSolidWallPiece(piece.type) || isWindowOrDoorPiece(piece.type)) {
       this.rebuildWallCollidersAroundPiece(piece);
     }
+    if (oldBounds) this.onNavigationChanged?.(oldBounds);
+    this.onNavigationChanged?.(piece.worldBoundingBox);
 
     return true;
   }
@@ -991,6 +1058,8 @@ export class BuildingManager {
   public getPiece(pieceId: string): BuiltPiece | null {
     return this.pieces.get(pieceId) || null;
   }
+
+  private static readonly DOOR_OPEN_ANGLE = Math.PI * 0.55;
 
   /**
    * Toggles door open/closed state with hinge rotation animation and collider updates.
@@ -1002,7 +1071,7 @@ export class BuildingManager {
 
     piece.isOpen = !piece.isOpen;
     const isOpen = piece.isOpen;
-    const openAngle = Math.PI * 0.55;
+    const openAngle = BuildingManager.DOOR_OPEN_ANGLE;
 
     let swingMultiplier = 1;
     if (isOpen) {
@@ -1084,8 +1153,10 @@ export class BuildingManager {
       if (!isSwingDoorPiece(piece.type)) continue;
       const n = new THREE.Vector3(0, 0, 1).applyQuaternion(piece.quaternion);
       const isGlass = piece.type === BuildingPieceType.GLASS_DOOR_1X3;
+      const isDouble = shapeOf(piece.type) === BuildingPieceType.WOOD_DOOR_DOUBLE;
       const half =
-        piece.type === BuildingPieceType.WOOD_DOOR_DOUBLE ? 0.9 : piece.type === BuildingPieceType.DOOR_GRAND_SIDELITES_2X2 ? 0.46 : isGlass ? 0.43 : 0.42;
+        isDouble ? 0.9 : piece.type === BuildingPieceType.DOOR_GRAND_SIDELITES_2X2 ? 0.46
+          : piece.type === BuildingPieceType.WOOD_DOOR_ARCH ? -ARCH_DOOR_HINGE_X : isGlass ? 0.43 : 0.42;
       out.push({
         id: piece.id,
         x: piece.position.x,
@@ -1098,7 +1169,7 @@ export class BuildingManager {
         // Swing multiplier 1 puts the open leaves on the door's -Z side (see rebuildDoorPhysicsCollider)
         swing: piece.isOpen ? -(piece.lastSwingMultiplier || 1) : 0,
         // Leaf length: one leaf spans the opening, a double door's two leaves half of it each
-        reach: piece.type === BuildingPieceType.WOOD_DOOR_DOUBLE ? half : half * 2,
+        reach: isDouble ? half : half * 2,
       });
     }
     return out;
@@ -1152,7 +1223,7 @@ export class BuildingManager {
           const c = piece.staticBody.collider(i);
           if (c && c.isValid()) {
             NPC_GHOST_COLLIDERS.delete(c.handle);
-            this.physics.world.removeCollider(c, false);
+            this.physics.removeStaticCollider(c, false);
           }
         }
       }
@@ -1171,23 +1242,42 @@ export class BuildingManager {
 
       const isSingleDoorType = isDoorPiece(piece.type) && getWallSize(piece.type)[0] < 2;
 
-      if (piece.type === BuildingPieceType.GLASS_DOOR_1X3) {
+      if (piece.type === BuildingPieceType.WOOD_DOOR_ARCH) {
+        const frameDesc = this.meshColliderDesc(getArchedDoorFrame().geometry, colGroup);
+        this.physics.createStaticCollider(frameDesc, piece.staticBody);
+        const sensor = this.physics.rapier.ColliderDesc.cuboid(0.8, 1.2, 1.3)
+          .setSensor(true).setCollisionGroups(sensorColGroup);
+        const trigger = this.physics.createStaticCollider(sensor, piece.staticBody);
+        (trigger as any).userData = { isDoorSensor: true, pieceId: piece.id };
+
+        const leaf = getArchedDoorPanelCollider().getAttribute('position').array as Float32Array;
+        const desc = this.physics.rapier.ColliderDesc.convexHull(leaf)!
+          .setFriction(0.6).setCollisionGroups(colGroup);
+        if (piece.isOpen) {
+          const angle = BuildingManager.DOOR_OPEN_ANGLE * swingMultiplier;
+          const rotation = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), angle);
+          const offset = new THREE.Vector3(-ARCH_DOOR_HINGE_X, 0, 0).applyQuaternion(rotation);
+          desc.setRotation(rotation).setTranslation(ARCH_DOOR_HINGE_X + offset.x, 0, offset.z);
+        }
+        piece.staticCollider = this.physics.createStaticCollider(desc, piece.staticBody);
+        if (piece.isOpen) NPC_GHOST_COLLIDERS.add(piece.staticCollider.handle);
+      } else if (piece.type === BuildingPieceType.GLASS_DOOR_1X3) {
         // Greenhouse door, 3m panel: transom above a 0.86 x 2.25m opening (leaf centre y = -0.355)
         const transomDesc = this.physics.rapier.ColliderDesc.cuboid(0.5, 0.36, WALL_THICKNESS / 2.0)
           .setTranslation(0, 1.14, 0)
           .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-        this.physics.world.createCollider(transomDesc, piece.staticBody);
+        this.physics.createStaticCollider(transomDesc, piece.staticBody);
         for (const x of [-0.47, 0.47]) {
           const jamb = this.physics.rapier.ColliderDesc.cuboid(0.03, 1.5, WALL_THICKNESS / 2.0)
             .setTranslation(x, 0, 0)
             .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-          this.physics.world.createCollider(jamb, piece.staticBody);
+          this.physics.createStaticCollider(jamb, piece.staticBody);
         }
 
         const sensorDesc = this.physics.rapier.ColliderDesc.cuboid(0.8, 1.5, 1.3)
           .setSensor(true)
           .setCollisionGroups(sensorColGroup);
-        const sensorCollider = this.physics.world.createCollider(sensorDesc, piece.staticBody);
+        const sensorCollider = this.physics.createStaticCollider(sensorDesc, piece.staticBody);
         (sensorCollider as any).userData = { isDoorSensor: true, pieceId: piece.id };
 
         if (piece.isOpen) {
@@ -1198,36 +1288,36 @@ export class BuildingManager {
             .setTranslation(-0.43, -0.355, offsetZ)
             .setRotation({ x: openQuat.x, y: openQuat.y, z: openQuat.z, w: openQuat.w })
             .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-          piece.staticCollider = this.physics.world.createCollider(desc, piece.staticBody);
+          piece.staticCollider = this.physics.createStaticCollider(desc, piece.staticBody);
           NPC_GHOST_COLLIDERS.add(piece.staticCollider.handle);
         } else {
           const desc = this.physics.rapier.ColliderDesc.cuboid(0.43, 1.12, 0.03)
             .setTranslation(0, -0.355, 0)
             .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-          piece.staticCollider = this.physics.world.createCollider(desc, piece.staticBody);
+          piece.staticCollider = this.physics.createStaticCollider(desc, piece.staticBody);
         }
       } else if (isSingleDoorType) {
         // Permanent outer frame colliders (top header, left jamb, right jamb)
         const topHeaderDesc = this.physics.rapier.ColliderDesc.cuboid(0.50, 0.06, WALL_THICKNESS / 2.0)
           .setTranslation(0, 0.94, 0)
           .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-        this.physics.world.createCollider(topHeaderDesc, piece.staticBody);
+        this.physics.createStaticCollider(topHeaderDesc, piece.staticBody);
 
         const leftJambDesc = this.physics.rapier.ColliderDesc.cuboid(0.04, 0.94, WALL_THICKNESS / 2.0)
           .setTranslation(-0.46, -0.06, 0)
           .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-        this.physics.world.createCollider(leftJambDesc, piece.staticBody);
+        this.physics.createStaticCollider(leftJambDesc, piece.staticBody);
 
         const rightJambDesc = this.physics.rapier.ColliderDesc.cuboid(0.04, 0.94, WALL_THICKNESS / 2.0)
           .setTranslation(0.46, -0.06, 0)
           .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-        this.physics.world.createCollider(rightJambDesc, piece.staticBody);
+        this.physics.createStaticCollider(rightJambDesc, piece.staticBody);
 
         // Door proximity collision sensor trigger
         const sensorDesc = this.physics.rapier.ColliderDesc.cuboid(0.8, 1.2, 1.3)
           .setSensor(true)
           .setCollisionGroups(sensorColGroup);
-        const sensorCollider = this.physics.world.createCollider(sensorDesc, piece.staticBody);
+        const sensorCollider = this.physics.createStaticCollider(sensorDesc, piece.staticBody);
         (sensorCollider as any).userData = { isDoorSensor: true, pieceId: piece.id };
 
         // Moving door leaf panel collider
@@ -1239,38 +1329,38 @@ export class BuildingManager {
             .setTranslation(-0.42, -0.06, offsetZ)
             .setRotation({ x: openQuat.x, y: openQuat.y, z: openQuat.z, w: openQuat.w })
             .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-          piece.staticCollider = this.physics.world.createCollider(desc, piece.staticBody);
+          piece.staticCollider = this.physics.createStaticCollider(desc, piece.staticBody);
           NPC_GHOST_COLLIDERS.add(piece.staticCollider.handle);
         } else {
           const desc = this.physics.rapier.ColliderDesc.cuboid(0.42, 0.94, 0.03)
             .setTranslation(0, -0.06, 0)
             .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-          piece.staticCollider = this.physics.world.createCollider(desc, piece.staticBody);
+          piece.staticCollider = this.physics.createStaticCollider(desc, piece.staticBody);
         }
       } else if (piece.type === BuildingPieceType.DOOR_GRAND_SIDELITES_2X2) {
         // Grand entry door: 2.0m wide unit with stationary sidelites and center swinging door
         const topHeaderDesc = this.physics.rapier.ColliderDesc.cuboid(1.0, 0.06, WALL_THICKNESS / 2.0)
           .setTranslation(0, 0.94, 0)
           .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-        this.physics.world.createCollider(topHeaderDesc, piece.staticBody);
+        this.physics.createStaticCollider(topHeaderDesc, piece.staticBody);
 
         // Stationary left sidelite wall & glass barrier
         const leftSideliteDesc = this.physics.rapier.ColliderDesc.cuboid(0.25, 0.94, WALL_THICKNESS / 2.0)
           .setTranslation(-0.75, -0.06, 0)
           .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-        this.physics.world.createCollider(leftSideliteDesc, piece.staticBody);
+        this.physics.createStaticCollider(leftSideliteDesc, piece.staticBody);
 
         // Stationary right sidelite wall & glass barrier
         const rightSideliteDesc = this.physics.rapier.ColliderDesc.cuboid(0.25, 0.94, WALL_THICKNESS / 2.0)
           .setTranslation(0.75, -0.06, 0)
           .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-        this.physics.world.createCollider(rightSideliteDesc, piece.staticBody);
+        this.physics.createStaticCollider(rightSideliteDesc, piece.staticBody);
 
         // Proximity sensor trigger for center opening
         const sensorDesc = this.physics.rapier.ColliderDesc.cuboid(1.2, 1.2, 1.3)
           .setSensor(true)
           .setCollisionGroups(sensorColGroup);
-        const sensorCollider = this.physics.world.createCollider(sensorDesc, piece.staticBody);
+        const sensorCollider = this.physics.createStaticCollider(sensorDesc, piece.staticBody);
         (sensorCollider as any).userData = { isDoorSensor: true, pieceId: piece.id };
 
         // Center door leaf collider (width 0.92, half-extent 0.46)
@@ -1282,62 +1372,56 @@ export class BuildingManager {
             .setTranslation(-0.46, -0.06, offsetZ)
             .setRotation({ x: openQuat.x, y: openQuat.y, z: openQuat.z, w: openQuat.w })
             .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-          piece.staticCollider = this.physics.world.createCollider(desc, piece.staticBody);
+          piece.staticCollider = this.physics.createStaticCollider(desc, piece.staticBody);
           NPC_GHOST_COLLIDERS.add(piece.staticCollider.handle);
         } else {
           const desc = this.physics.rapier.ColliderDesc.cuboid(0.46, 0.94, 0.03)
             .setTranslation(0, -0.06, 0)
             .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-          piece.staticCollider = this.physics.world.createCollider(desc, piece.staticBody);
+          piece.staticCollider = this.physics.createStaticCollider(desc, piece.staticBody);
         }
-      } else if (piece.type === BuildingPieceType.WOOD_DOOR_DOUBLE) {
+      } else if (shapeOf(piece.type) === BuildingPieceType.WOOD_DOOR_DOUBLE) {
         // Permanent outer frame colliders
         const topHeaderDesc = this.physics.rapier.ColliderDesc.cuboid(1.0, 0.06, WALL_THICKNESS / 2.0)
           .setTranslation(0, 0.94, 0)
           .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-        this.physics.world.createCollider(topHeaderDesc, piece.staticBody);
+        this.physics.createStaticCollider(topHeaderDesc, piece.staticBody);
 
         const leftJambDesc = this.physics.rapier.ColliderDesc.cuboid(0.05, 0.94, WALL_THICKNESS / 2.0)
           .setTranslation(-0.95, -0.06, 0)
           .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-        this.physics.world.createCollider(leftJambDesc, piece.staticBody);
+        this.physics.createStaticCollider(leftJambDesc, piece.staticBody);
 
         const rightJambDesc = this.physics.rapier.ColliderDesc.cuboid(0.05, 0.94, WALL_THICKNESS / 2.0)
           .setTranslation(0.95, -0.06, 0)
           .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-        this.physics.world.createCollider(rightJambDesc, piece.staticBody);
+        this.physics.createStaticCollider(rightJambDesc, piece.staticBody);
 
         // Door proximity collision sensor trigger
         const sensorDesc = this.physics.rapier.ColliderDesc.cuboid(1.3, 1.2, 1.3)
           .setSensor(true)
           .setCollisionGroups(sensorColGroup);
-        const sensorCollider = this.physics.world.createCollider(sensorDesc, piece.staticBody);
+        const sensorCollider = this.physics.createStaticCollider(sensorDesc, piece.staticBody);
         (sensorCollider as any).userData = { isDoorSensor: true, pieceId: piece.id };
 
         if (piece.isOpen) {
-          const leftRotY = swingMultiplier === 1 ? -Math.PI / 2 : Math.PI / 2;
-          const rightRotY = swingMultiplier === 1 ? Math.PI / 2 : -Math.PI / 2;
-          const offsetZ = swingMultiplier === 1 ? -0.45 : 0.45;
-
-          const leftQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), leftRotY);
-          const leftDesc = this.physics.rapier.ColliderDesc.cuboid(0.45, 0.94, 0.03)
-            .setTranslation(-0.90, -0.06, offsetZ)
-            .setRotation({ x: leftQuat.x, y: leftQuat.y, z: leftQuat.z, w: leftQuat.w })
-            .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-          NPC_GHOST_COLLIDERS.add(this.physics.world.createCollider(leftDesc, piece.staticBody).handle);
-
-          const rightQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), rightRotY);
-          const rightDesc = this.physics.rapier.ColliderDesc.cuboid(0.45, 0.94, 0.03)
-            .setTranslation(0.90, -0.06, offsetZ)
-            .setRotation({ x: rightQuat.x, y: rightQuat.y, z: rightQuat.z, w: rightQuat.w })
-            .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-          piece.staticCollider = this.physics.world.createCollider(rightDesc, piece.staticBody);
-          NPC_GHOST_COLLIDERS.add(piece.staticCollider.handle);
+          const axis = new THREE.Vector3(0, 1, 0);
+          const angle = BuildingManager.DOOR_OPEN_ANGLE * swingMultiplier;
+          for (const side of [-1, 1]) {
+            const rotation = new THREE.Quaternion().setFromAxisAngle(axis, -side * angle);
+            const offset = new THREE.Vector3(-side * 0.45, -0.06, 0).applyQuaternion(rotation);
+            const desc = this.physics.rapier.ColliderDesc.cuboid(0.45, 0.94, 0.03)
+              .setTranslation(side * 0.9 + offset.x, offset.y, offset.z)
+              .setRotation(rotation)
+              .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
+            piece.staticCollider = this.physics.createStaticCollider(desc, piece.staticBody);
+            NPC_GHOST_COLLIDERS.add(piece.staticCollider.handle);
+          }
         } else {
           const desc = this.physics.rapier.ColliderDesc.cuboid(0.90, 0.94, 0.03)
             .setTranslation(0, -0.06, 0)
             .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-          piece.staticCollider = this.physics.world.createCollider(desc, piece.staticBody);
+          piece.staticCollider = this.physics.createStaticCollider(desc, piece.staticBody);
         }
       }
 
@@ -1354,39 +1438,27 @@ export class BuildingManager {
    * allowing player passage through doorways and clean raycast selection/targeting of placed windows.
    */
   public rebuildWallCollidersAroundPiece(piece: BuiltPiece): void {
-    const isOpening = isDoorPiece(piece.type) || isDoorwayPiece(piece.type) || isWindowPiece(piece.type);
-    const isWall = isSolidWallPiece(piece.type);
-
-    if (!isOpening && !isWall) return;
-
-    const wallsToRebuild: BuiltPiece[] = [];
-    if (isWall) {
-      wallsToRebuild.push(piece);
-    } else if (isOpening) {
-      for (const other of this.pieces.values()) {
-        if (!isSolidWallPiece(other.type)) continue;
-        const dy = Math.abs(other.position.y - piece.position.y);
-        if (dy > 2.5) continue;
-        const delta = piece.position.clone().sub(other.position);
-        const wallNormal = new THREE.Vector3(0, 0, 1).applyQuaternion(other.quaternion);
-        if (Math.abs(delta.dot(wallNormal)) > 0.35) continue;
-        const wallTangent = new THREE.Vector3(1, 0, 0).applyQuaternion(other.quaternion);
-        const localX = Math.abs(delta.dot(wallTangent));
-        const wHalfW = getWallHalfWidth(other.type);
-        const oHalfW = getWallHalfWidth(piece.type);
-        if (localX < wHalfW + oHalfW) {
-          wallsToRebuild.push(other);
-        }
+    if (isSolidWallPiece(piece.type)) {
+      this.rebuildSolidWallCollider(piece);
+    } else if (isWindowOrDoorPiece(piece.type)) {
+      const radius = getWallHalfWidth(piece.type) + WALL_OPENING_NEIGHBOUR_MARGIN;
+      for (const wall of this.getPiecesTouchingRadius(piece.position, radius)) {
+        if (isSolidWallPiece(wall.type) && findWallOpenings(wall, [piece]).length) this.rebuildSolidWallCollider(wall);
       }
     }
+  }
 
-    for (const wall of wallsToRebuild) {
-      this.rebuildSolidWallCollider(wall);
-    }
+  private meshColliderDesc(geometry: THREE.BufferGeometry, collisionGroups: number): RAPIER.ColliderDesc {
+    const vertices = geometry.getAttribute('position').array as Float32Array;
+    const index = geometry.getIndex();
+    const indices = index ? new Uint32Array(index.array) : Uint32Array.from({ length: vertices.length / 3 }, (_, i) => i);
+    return this.physics.rapier.ColliderDesc.trimesh(vertices, indices, RAPIER.TriMeshFlags.FIX_INTERNAL_EDGES)
+      .setFriction(0.6).setCollisionGroups(collisionGroups);
   }
 
   public rebuildSolidWallCollider(wall: BuiltPiece): void {
     if (!wall || !isSolidWallPiece(wall.type) || !wall.staticBody || !wall.staticBody.isValid()) return;
+    if (wall.worldBoundingBox) this.onNavigationChanged?.(wall.worldBoundingBox);
 
     // Remove existing colliders on the solid wall body
     try {
@@ -1394,7 +1466,7 @@ export class BuildingManager {
       for (let i = num - 1; i >= 0; i--) {
         const c = wall.staticBody.collider(i);
         if (c && c.isValid()) {
-          this.physics.world.removeCollider(c, false);
+          this.physics.removeStaticCollider(c, false);
         }
       }
     } catch (e) {
@@ -1404,47 +1476,39 @@ export class BuildingManager {
     const colGroup = this.physics.packCollisionGroups(COLLISION_GROUPS.ENVIRONMENT, 0xffff);
     const wallHalfW = getWallHalfWidth(wall.type);
     const wallHalfH = getWallHalfHeight(wall.type);
-    const wallTangent = new THREE.Vector3(1, 0, 0).applyQuaternion(wall.quaternion);
-    const wallNormal = new THREE.Vector3(0, 0, 1).applyQuaternion(wall.quaternion);
-
-    // Find all doors/doorways/windows cutting this wall
-    const overlappingOpenings: Array<{ minX: number; maxX: number; minY: number; maxY: number }> = [];
-    for (const other of this.pieces.values()) {
-      if (!isDoorPiece(other.type) && !isDoorwayPiece(other.type) && !isWindowPiece(other.type)) continue;
-      const dy = Math.abs(other.position.y - wall.position.y);
-      if (dy > wallHalfH + getWallHalfHeight(other.type) + 0.5) continue;
-      const delta = other.position.clone().sub(wall.position);
-      if (Math.abs(delta.dot(wallNormal)) > 0.35) continue;
-
-      const otherTangent = new THREE.Vector3(1, 0, 0).applyQuaternion(other.quaternion);
-      if (Math.abs(otherTangent.dot(wallTangent)) < 0.707) continue;
-
-      const localX = delta.dot(wallTangent);
-      const localY = delta.y;
-      const oHalfW = getWallHalfWidth(other.type);
-      const oHalfH = getWallHalfHeight(other.type);
-
-      const oMinX = localX - oHalfW;
-      const oMaxX = localX + oHalfW;
-      const oMinY = localY - oHalfH;
-      const oMaxY = localY + oHalfH;
-
-      // Check overlap with wall rectangular bounds [-wallHalfW, wallHalfW] x [-wallHalfH, wallHalfH]
-      if (oMaxX > -wallHalfW + 0.02 && oMinX < wallHalfW - 0.02 && oMaxY > -wallHalfH + 0.02 && oMinY < wallHalfH - 0.02) {
-        overlappingOpenings.push({
-          minX: Math.max(-wallHalfW, oMinX),
-          maxX: Math.min(wallHalfW, oMaxX),
-          minY: Math.max(-wallHalfH, oMinY),
-          maxY: Math.min(wallHalfH, oMaxY),
-        });
+    const nearby = this.getPiecesTouchingRadius(wall.position, wallHalfW + WALL_OPENING_NEIGHBOUR_MARGIN);
+    const openings = findWallOpenings(wall, nearby.filter((p) => isWindowOrDoorPiece(p.type)));
+    if (openings.some(({ outline }) => outline.vertices.length > 4)) {
+      const mesh = new MeshBuffers();
+      emitWall(mesh, solveWall(describeWallSeg(wall), []), openings, { edge: 0, faceKey: () => '' });
+      wall.staticCollider = undefined;
+      if (mesh.indices.length > 0) {
+        const inverse = wall.quaternion.clone().invert();
+        const vertex = new THREE.Vector3();
+        for (let i = 0; i < mesh.positions.length; i += 3) {
+          vertex.fromArray(mesh.positions, i).sub(wall.position).applyQuaternion(inverse).toArray(mesh.positions, i);
+        }
+        const desc = this.physics.rapier.ColliderDesc.trimesh(
+          Float32Array.from(mesh.positions), Uint32Array.from(mesh.indices), RAPIER.TriMeshFlags.FIX_INTERNAL_EDGES,
+        ).setFriction(0.6).setCollisionGroups(colGroup);
+        wall.staticCollider = this.physics.createStaticCollider(desc, wall.staticBody);
+        (wall.staticCollider as any).userData = { pieceId: wall.id, pieceType: wall.type };
       }
+      return;
     }
+
+    const overlappingOpenings = openings.map(({ outline }) => ({
+      minX: Math.max(-wallHalfW, outline.minX),
+      maxX: Math.min(wallHalfW, outline.maxX),
+      minY: Math.max(-wallHalfH, outline.minZ - wall.position.y),
+      maxY: Math.min(wallHalfH, outline.maxZ - wall.position.y),
+    }));
 
     // If no openings overlap, generate standard full solid wall cuboid
     if (overlappingOpenings.length === 0) {
       const desc = this.physics.rapier.ColliderDesc.cuboid(wallHalfW, wallHalfH, WALL_THICKNESS / 2.0)
         .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-      wall.staticCollider = this.physics.world.createCollider(desc, wall.staticBody);
+      wall.staticCollider = this.physics.createStaticCollider(desc, wall.staticBody);
       (wall.staticCollider as any).userData = { pieceId: wall.id, pieceType: wall.type };
       return;
     }
@@ -1576,7 +1640,7 @@ export class BuildingManager {
       const desc = this.physics.rapier.ColliderDesc.cuboid(spanW / 2, spanH / 2, WALL_THICKNESS / 2.0)
         .setTranslation(centerX, centerY, 0)
         .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-      const c = this.physics.world.createCollider(desc, wall.staticBody);
+      const c = this.physics.createStaticCollider(desc, wall.staticBody);
       (c as any).userData = { pieceId: wall.id, pieceType: wall.type };
 
       if (!wall.staticCollider) {
@@ -1597,10 +1661,10 @@ export class BuildingManager {
     // 1. Remove from physics
     try {
       if (piece.staticCollider && piece.staticCollider.isValid()) {
-        this.physics.world.removeCollider(piece.staticCollider, true);
+        this.physics.removeStaticCollider(piece.staticCollider, true);
       }
       if (piece.staticBody && piece.staticBody.isValid()) {
-        this.physics.world.removeRigidBody(piece.staticBody);
+        this.physics.removeRigidBody(piece.staticBody);
       }
     } catch (err) {
       console.warn('[BuildingManager] Physics collider removal error:', err);
@@ -1608,7 +1672,7 @@ export class BuildingManager {
 
     // 2. Remove from 3D Scene. Template geometry is shared and stays cached; only procedural roofs
     // own a per-piece geometry, which must be freed here or it stays on the GPU forever.
-    this.group.remove(piece.meshGroup);
+    piece.meshGroup.removeFromParent();
     if (isProceduralRoofPiece(piece.type)) {
       piece.meshGroup.traverse((o) => {
         const mesh = o as THREE.Mesh;
@@ -1624,6 +1688,7 @@ export class BuildingManager {
     this.staticBatch.removePiece(piece);
     this.cachedPiecesArray = null;
     this.revision++;
+    if (pieceTraits(piece.type)?.kind === 'roof' || piece.type === BuildingPieceType.WOOD_WALL_WINDOW_BAY) this.roofMapRevision++;
 
     // 4. Sound & Particles
     const isWood = piece.type !== BuildingPieceType.STONE_FOUNDATION_2X2;
@@ -1637,6 +1702,8 @@ export class BuildingManager {
 
     // Rebuild physics colliders for any solid walls if a door was demolished
     this.rebuildWallCollidersAroundPiece(piece);
+    const oldBounds = this.roofBoundsBeforePreview.get(piece) ?? piece.worldBoundingBox;
+    if (oldBounds) this.onNavigationChanged?.(oldBounds);
 
     return true;
   }
@@ -1723,7 +1790,7 @@ export class BuildingManager {
         .setFriction(0.6)
         .setRestitution(0.0)
         .setCollisionGroups(colGroup);
-      return this.physics.world.createCollider(colliderDesc, body);
+      return this.physics.createStaticCollider(colliderDesc, body);
     }
 
     // Glass doorway 1x3: transom header over a walk-through opening, flanked by slim posts
@@ -1731,14 +1798,18 @@ export class BuildingManager {
       const header = this.physics.rapier.ColliderDesc.cuboid(0.5, 0.3, WALL_THICKNESS / 2.0)
         .setTranslation(0, 1.2, 0)
         .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-      this.physics.world.createCollider(header, body);
+      this.physics.createStaticCollider(header, body);
       for (const x of [-0.46, 0.46]) {
         const post = this.physics.rapier.ColliderDesc.cuboid(0.04, 1.2, WALL_THICKNESS / 2.0)
           .setTranslation(x, -0.3, 0)
           .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-        if (x > 0) return this.physics.world.createCollider(post, body);
-        this.physics.world.createCollider(post, body);
+        if (x > 0) return this.physics.createStaticCollider(post, body);
+        this.physics.createStaticCollider(post, body);
       }
+    }
+
+    if (type === BuildingPieceType.WOOD_WALL_DOORWAY_ARCH_1X2 || type === BuildingPieceType.WOOD_WALL_DOORWAY_ARCH_2X2) {
+      return this.physics.createStaticCollider(this.meshColliderDesc(getPieceMeshTemplate(type).geometry, colGroup), body);
     }
 
     // Glass greenhouse pieces collide exactly like their wooden twins
@@ -1791,6 +1862,13 @@ export class BuildingManager {
         break;
       }
 
+      case BuildingPieceType.WOOD_WALL_WINDOW_BAY: {
+        const points = BAY_FOOTPRINT.flatMap(([x, z]) => [x, -0.75, z, x, BAY_EAVE_Y, z]);
+        points.push(-BAY_RIDGE_X, 0.75, BAY_FOOTPRINT[0][1], BAY_RIDGE_X, 0.75, BAY_FOOTPRINT[0][1]);
+        colliderDesc = this.physics.rapier.ColliderDesc.convexHull(new Float32Array(points))!
+          .setFriction(0.6).setRestitution(0).setCollisionGroups(colGroup);
+        break;
+      }
       case BuildingPieceType.WOOD_WALL_WINDOW_ROUND: {
         colliderDesc = this.physics.rapier.ColliderDesc.cuboid(0.5, 0.5, WALL_THICKNESS / 2.0)
           .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
@@ -1952,40 +2030,22 @@ export class BuildingManager {
         break;
       }
 
-      case BuildingPieceType.WOOD_WALL_DOORWAY_2X2: {
-        const lintelDesc = this.physics.rapier.ColliderDesc.cuboid(1.0, 0.15, WALL_THICKNESS / 2.0)
-          .setTranslation(0, 0.85, 0)
-          .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-        this.physics.world.createCollider(lintelDesc, body);
-
-        const leftDesc = this.physics.rapier.ColliderDesc.cuboid(0.1, 0.85, WALL_THICKNESS / 2.0)
-          .setTranslation(-0.9, -0.15, 0)
-          .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-        this.physics.world.createCollider(leftDesc, body);
-
-        const rightDesc = this.physics.rapier.ColliderDesc.cuboid(0.1, 0.85, WALL_THICKNESS / 2.0)
-          .setTranslation(0.9, -0.15, 0)
-          .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-        return this.physics.world.createCollider(rightDesc, body);
-      }
-
+      case BuildingPieceType.WOOD_WALL_DOORWAY_2X2:
       case BuildingPieceType.WOOD_WALL_DOORWAY_1X2: {
-        const lintelDesc = this.physics.rapier.ColliderDesc.cuboid(0.5, 0.15, WALL_THICKNESS / 2.0)
-          .setTranslation(0, 0.85, 0)
-          .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-        this.physics.world.createCollider(lintelDesc, body);
-
-        const leftDesc = this.physics.rapier.ColliderDesc.cuboid(0.06, 0.85, WALL_THICKNESS / 2.0)
-          .setTranslation(-0.44, -0.15, 0)
-          .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-        this.physics.world.createCollider(leftDesc, body);
-
-        const rightDesc = this.physics.rapier.ColliderDesc.cuboid(0.06, 0.85, WALL_THICKNESS / 2.0)
-          .setTranslation(0.44, -0.15, 0)
-          .setFriction(0.6).setRestitution(0.0).setCollisionGroups(colGroup);
-        return this.physics.world.createCollider(rightDesc, body);
+        const [width, height] = getWallSize(type);
+        const { halfWidth, top } = doorwayClearance(width, height);
+        const headerHalf = (height / 2 - top) / 2;
+        const jambHalf = (width / 2 - halfWidth) / 2;
+        const postHalf = (top + height / 2) / 2;
+        const cuboid = (hw: number, hh: number, x: number, y: number) =>
+          this.physics.rapier.ColliderDesc.cuboid(hw, hh, WALL_THICKNESS / 2)
+            .setTranslation(x, y, 0).setFriction(0.6).setCollisionGroups(colGroup);
+        this.physics.createStaticCollider(cuboid(width / 2, headerHalf, 0, top + headerHalf), body);
+        this.physics.createStaticCollider(cuboid(jambHalf, postHalf, -halfWidth - jambHalf, top - postHalf), body);
+        return this.physics.createStaticCollider(cuboid(jambHalf, postHalf, halfWidth + jambHalf, top - postHalf), body);
       }
 
+      case BuildingPieceType.WOOD_DOOR_ARCH:
       case BuildingPieceType.WOOD_DOOR_SINGLE:
       case BuildingPieceType.DOOR_WHITE_2PANEL_1X2:
       case BuildingPieceType.DOOR_COTTAGE_WINDOW_1X2:
@@ -2041,7 +2101,7 @@ export class BuildingManager {
       }
     }
 
-    return this.physics.world.createCollider(colliderDesc, body);
+    return this.physics.createStaticCollider(colliderDesc, body);
   }
 
   /**
@@ -2322,6 +2382,7 @@ export class BuildingManager {
     }
     this.wallPaintingSystem.clearAllCustomizations();
     this.continuousWallSystem.dispose();
+    this.houseLod.clear();
   }
 
   public dispose(): void {
@@ -2329,6 +2390,7 @@ export class BuildingManager {
     this.continuousWallSystem.dispose();
     this.greenhouseBatch.dispose();
     this.staticBatch.dispose();
+    this.houseLod.dispose();
     if (this.group.parent) {
       this.group.parent.remove(this.group);
     }

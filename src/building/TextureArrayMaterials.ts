@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { unpatchedShaderHooks } from './BuildCutaway';
+import { compileRoofSnow, injectRoofSnow } from './RoofSnow';
 
 /**
  * Texture-array stand-ins for the plain textured Lambert materials of buildings (wood, shingles,
@@ -46,7 +47,7 @@ interface Pool {
   /** Shared by every material of this pool, so a regrown array reaches all their programs */
   uniform: { value: THREE.DataArrayTexture };
   layers: Map<THREE.Texture, { layer: number; version: number }>;
-  materials: Map<THREE.Side, THREE.MeshLambertMaterial>;
+  materials: Map<string, THREE.MeshLambertMaterial>;
   dummyMap: THREE.DataTexture;
 }
 
@@ -105,7 +106,7 @@ function isMergeable(m: THREE.Material): m is THREE.MeshLambertMaterial {
   if (l.clippingPlanes && l.clippingPlanes.length) return false;
   // Its own shader patch would be lost (the cutaway's, wrapped around it, is fine)
   const own = unpatchedShaderHooks(m);
-  if (own.compile !== THREE.Material.prototype.onBeforeCompile) return false;
+  if (own.compile !== THREE.Material.prototype.onBeforeCompile && own.compile !== compileRoofSnow) return false;
   if (own.key !== THREE.Material.prototype.customProgramCacheKey) return false;
   if (l.map && !isPlainMap(l.map)) return false;
   return true;
@@ -217,10 +218,12 @@ function layerOf(pool: Pool, tex: THREE.Texture): number | null {
   return layer;
 }
 
-function poolMaterial(pool: Pool, side: THREE.Side): THREE.MeshLambertMaterial {
-  let mat = pool.materials.get(side);
+function poolMaterial(pool: Pool, side: THREE.Side, skipInteriorShade: boolean): THREE.MeshLambertMaterial {
+  const key = `${side}|${skipInteriorShade}`;
+  let mat = pool.materials.get(key);
   if (mat) return mat;
   mat = new THREE.MeshLambertMaterial({ map: pool.dummyMap, vertexColors: true, side });
+  if (skipInteriorShade) mat.defines = { SKIP_INTERIOR_SHADE: 1 };
   const size = `${pool.width}x${pool.height}`;
   mat.name = `BuildingTextureArray_${size}`;
   const uniform = pool.uniform;
@@ -229,6 +232,7 @@ function poolMaterial(pool: Pool, side: THREE.Side): THREE.MeshLambertMaterial {
   mat.onBeforeCompile = function (this: THREE.Material, shader, renderer) {
     // The global night-light / waterline patch every lit material gets
     THREE.Material.prototype.onBeforeCompile.call(this, shader, renderer);
+    if (skipInteriorShade) injectRoofSnow(shader);
     shader.uniforms.uTexLayers = uniform;
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `#include <common>\nattribute float ${TEX_LAYER_ATTRIBUTE};\nflat varying float vTexLayer;`)
@@ -251,7 +255,7 @@ function poolMaterial(pool: Pool, side: THREE.Side): THREE.MeshLambertMaterial {
   // The half-texel constant differs per array size
   mat.customProgramCacheKey = () => `building-texture-array-${size}`;
   arrayMaterials.add(mat);
-  pool.materials.set(side, mat);
+  pool.materials.set(key, mat);
   return mat;
 }
 
@@ -284,7 +288,8 @@ export function textureArraySlot(m: THREE.Material): TextureArraySlot | null {
   } else {
     pool = defaultPoolKey ? pools.get(defaultPoolKey)! : getPool(512, 512, THREE.SRGBColorSpace);
   }
-  return { material: poolMaterial(pool, m.side), layer, color: m.color };
+  const skipInteriorShade = m.defines?.SKIP_INTERIOR_SHADE === 1;
+  return { material: poolMaterial(pool, m.side, skipInteriorShade), layer, color: m.color };
 }
 
 /** Diagnostics: layers and memory of the arrays. */

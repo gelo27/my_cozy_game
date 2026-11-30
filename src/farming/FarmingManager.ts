@@ -99,7 +99,6 @@ export class FarmingManager {
    * carry a sprout all the way to ripe. No animation time passes.
    */
   public fastForward(seconds: number): void {
-    let changed = false;
     for (const field of this.fields.getAll()) {
       const crop = field.crop;
       if (!crop) continue;
@@ -108,11 +107,10 @@ export class FarmingManager {
         const rate = crop.isWatered ? 1 : UNWATERED_GROWTH_SPEED;
         const need = Math.max(0, crop.stageDuration - crop.growthTimer) / rate;
         const used = Math.min(left, need + 1e-3);
-        if (this.advanceCrop(crop, used)) changed = true;
+        if (this.advanceCrop(crop, used)) this.fields.markCropsDirty(field.id);
         left -= used;
       }
     }
-    if (changed) this.fields.markCropsDirty();
   }
 
   public update(dt: number): void {
@@ -129,8 +127,9 @@ export class FarmingManager {
       if (raining && !crop.isWatered && crop.stage < 3 && !this.fields.isSheltered(field)) {
         crop.isWatered = true;
         crop.waterCount += 1;
+        this.fields.onWorkStateChanged?.(field.id);
       }
-      if (this.advanceCrop(crop, dt)) this.fields.markCropsDirty();
+      if (this.advanceCrop(crop, dt)) this.fields.markCropsDirty(field.id);
     }
     this.fields.update(dt, this.animTime);
     this.flights.update(dt, this.getCollector?.() ?? null);
@@ -175,7 +174,7 @@ export class FarmingManager {
     const field = this.fields.get(id);
     if (!field || field.crop) return false;
     field.crop = this.newCrop(cropType);
-    this.fields.markCropsDirty();
+    this.fields.markCropsDirty(id);
     audioEngine.at(field.center).playPlantSeed();
     return true;
   }
@@ -186,6 +185,7 @@ export class FarmingManager {
     if (!field?.crop || field.crop.isWatered || field.crop.stage >= 3) return false;
     field.crop.isWatered = true;
     field.crop.waterCount += 1;
+    this.fields.onWorkStateChanged?.(id);
     audioEngine.at(field.center).playWatering();
     if (this.particleManager) {
       for (const [ox, oz] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
@@ -205,7 +205,7 @@ export class FarmingManager {
     if (!field?.crop || field.crop.stage < 3) return null;
     const cropType = field.crop.cropType;
     field.crop = null;
-    this.fields.markCropsDirty();
+    this.fields.markCropsDirty(id);
     audioEngine.at(field.center).playHarvest();
     // A field always returns some seed (2-4), so it can be sown again
     const bonusSeeds = 2 + Math.floor(Math.random() * 3);
@@ -227,10 +227,18 @@ export class FarmingManager {
     if (field.crop.stage >= 3) return this.harvest(id, give) !== null;
     const cropType = field.crop.cropType;
     field.crop = null;
-    this.fields.markCropsDirty();
+    this.fields.markCropsDirty(id);
     this.puffField(field, 6);
     this.sendToPlayer(field.center, [{ itemId: CROP_DEFINITIONS[cropType].seedItemId, amount: FIELD_SEED_COST, look: 'seeds', cropType }], give);
     return true;
+  }
+
+  /** Restore the underlying terrain and deliver the crop or seed immediately. */
+  public clearForGrading(field: FarmField, give: GiveItem): void {
+    const crop = field.crop;
+    if (crop && crop.stage >= 3) this.harvest(field.id, give, false);
+    if (!this.fields.removeField(field.id)) return;
+    if (crop && crop.stage < 3) give(CROP_DEFINITIONS[crop.cropType].seedItemId, FIELD_SEED_COST);
   }
 
   private sendToPlayer(center: THREE.Vector3, pieces: FlightItem[], give: GiveItem, extra: FlightItem[] = []): void {

@@ -3,6 +3,7 @@ import { injectNightLights } from './NightLighting';
 import { injectWaterline } from '../scene/WaterDetails';
 import { TerrainTileType } from '../terrain/types/TerrainTypes';
 import { WORLD_HALF, WORLD_SIZE } from './WorldSettings';
+import { injectSnowGlints } from './SnowGlints';
 
 /**
  * Fallen snow on things standing outdoors (tree crowns, bushes, rocks): the faces that look up
@@ -10,8 +11,7 @@ import { WORLD_HALF, WORLD_SIZE } from './WorldSettings';
  * painted with snow tiles they wear a full cap whatever the weather (the snow mask below).
  *
  * Opt-in per material (a global patch would also whiten floors indoors, characters and animals).
- * Worked out per vertex into one varying; the fragment pays a single mix, and nothing at all is
- * computed while there is no snow (no fallen snow and no snow tile anywhere on the map).
+ * Coverage is worked out per vertex. Only snow-covered fragments can show crystal glints.
  */
 const N = WORLD_SIZE;
 
@@ -106,13 +106,18 @@ interface PatchableShader {
   fragmentShader: string;
 }
 
+export function bindSnowUniforms(uniforms: Record<string, THREE.IUniform>): void {
+  uniforms.uSnowCover = snow.cover;
+  uniforms.uSnowMaskOn = snow.maskOn;
+  uniforms.tSnowMask = snow.mask;
+}
+
 /** Adds the snow cap to a lit built-in shader (after any other vertex patches). Safe to call twice. */
-export function injectSnowCover(shader: PatchableShader): void {
+export function injectSnowCover(shader: PatchableShader, strength = '1.0'): void {
   if (shader.vertexShader.includes('uSnowCover')) return;
   if (!shader.vertexShader.includes('#include <project_vertex>') || !shader.fragmentShader.includes('#include <color_fragment>')) return;
-  shader.uniforms.uSnowCover = snow.cover;
-  shader.uniforms.uSnowMaskOn = snow.maskOn;
-  shader.uniforms.tSnowMask = snow.mask;
+  bindSnowUniforms(shader.uniforms);
+  injectSnowGlints(shader);
   shader.vertexShader = shader.vertexShader
     .replace('#include <common>', '#include <common>\nuniform float uSnowCover;\nuniform float uSnowMaskOn;\nuniform sampler2D tSnowMask;\nvarying float vSnowK;')
     .replace(
@@ -144,15 +149,20 @@ export function injectSnowCover(shader: PatchableShader): void {
     );
   shader.fragmentShader = shader.fragmentShader
     .replace('#include <common>', '#include <common>\nvarying float vSnowK;')
-    .replace('#include <color_fragment>', '#include <color_fragment>\ndiffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.82, 0.87, 0.95), vSnowK * 0.92);');
+    .replace('#include <color_fragment>', `#include <color_fragment>
+float objectSnow = vSnowK * 0.92 * (${strength});
+if (objectSnow > 0.001) {
+  vec3 snowTint = vec3(0.82, 0.87, 0.95) + snowObjectGlint(-vViewPosition);
+  diffuseColor.rgb = mix(diffuseColor.rgb, snowTint, objectSnow);
+}`);
 }
 
 /** For a plain material with no onBeforeCompile of its own: night lights, waterline and snow. */
-export function withSnowCover<T extends THREE.Material>(mat: T): T {
+export function withSnowCover<T extends THREE.Material>(mat: T, strength?: string): T {
   mat.onBeforeCompile = (shader) => {
-    injectNightLights(shader);
+    injectNightLights(shader, { playerShadow: true });
     injectWaterline(shader);
-    injectSnowCover(shader);
+    injectSnowCover(shader, strength);
   };
   return mat;
 }

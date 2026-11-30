@@ -146,6 +146,16 @@ function stations(a: number, b: number, step: number): number[] {
 
 const V = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
 
+function gutters(cfg: ProceduralRoofConfig): [THREE.Vector3, THREE.Vector3, THREE.Vector3][] {
+  const { minX, maxX, minZ, maxZ } = cfg;
+  const y = -GUTTER_H / 2;
+  if (cfg.roofType === 'shed') {
+    return [[V(minX - EAVE_OVERHANG, y, minZ), V(maxX + EAVE_OVERHANG, y, minZ), V(0, 0, -1)]];
+  }
+  const z0 = minZ - EAVE_OVERHANG, z1 = maxZ + EAVE_OVERHANG;
+  return [[V(minX, y, z0), V(minX, y, z1), V(-1, 0, 0)], [V(maxX, y, z0), V(maxX, y, z1), V(1, 0, 0)]];
+}
+
 function buildGable(b: RoofBuilder, cfg: ProceduralRoofConfig): void {
   const { minX, maxX, minZ, maxZ, height: h } = cfg;
   const midX = (minX + maxX) / 2;
@@ -160,8 +170,6 @@ function buildGable(b: RoofBuilder, cfg: ProceduralRoofConfig): void {
   const nR = V(h / slopeLen, halfSpan / slopeLen, 0);
 
   // --- Gutters along both eaves, ridge beam on top
-  b.beam(V(minX, -GUTTER_H / 2, z0), V(minX, -GUTTER_H / 2, z1), GUTTER_W, GUTTER_H);
-  b.beam(V(maxX, -GUTTER_H / 2, z0), V(maxX, -GUTTER_H / 2, z1), GUTTER_W, GUTTER_H);
   b.beam(V(midX, h, z0), V(midX, h, z1), RIDGE_W, RIDGE_H);
   b.finial(V(midX, h + RIDGE_H / 2, z0));
   b.finial(V(midX, h + RIDGE_H / 2, z1));
@@ -210,7 +218,6 @@ function buildShed(b: RoofBuilder, cfg: ProceduralRoofConfig): void {
   const glassLift = RAFTER_H / 2;
 
   // Gutter on the low edge, wall-plate header on the high edge
-  b.beam(V(x0, -GUTTER_H / 2, minZ), V(x1, -GUTTER_H / 2, minZ), GUTTER_W, GUTTER_H);
   b.beam(V(x0, h, maxZ), V(x1, h, maxZ), RIDGE_H, RIDGE_W, V(0, 0, 1));
 
   // Rafters every ~0.5m across X, end rafters heavier
@@ -248,10 +255,20 @@ function buildShed(b: RoofBuilder, cfg: ProceduralRoofConfig): void {
 }
 
 export class GreenhouseRoofGenerator {
+  /** Lower outside corners of the gutters, with their outward direction. */
+  public static dripEdges(cfg: ProceduralRoofConfig): [THREE.Vector3, THREE.Vector3, THREE.Vector3][] {
+    return gutters(cfg).map(([a, b, out]) => {
+      a.addScaledVector(out, GUTTER_W / 2).y -= GUTTER_H / 2;
+      b.addScaledVector(out, GUTTER_W / 2).y -= GUTTER_H / 2;
+      return [a, b, out];
+    });
+  }
+
   /** Glass (group 0) + frame (group 1) geometry for a glass roof config ('gable' or 'shed'). */
   public static createGeometry(config: Partial<ProceduralRoofConfig>): THREE.BufferGeometry {
     const cfg: ProceduralRoofConfig = { ...DEFAULT_ROOF_CONFIG, ...config };
     const b = new RoofBuilder();
+    for (const [a, c] of gutters(cfg)) b.beam(a, c, GUTTER_W, GUTTER_H);
     if (cfg.roofType === 'shed') buildShed(b, cfg);
     else buildGable(b, cfg);
     return b.build();

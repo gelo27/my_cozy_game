@@ -5,6 +5,7 @@ import type { WallPaintingSystem } from './WallPaintingSystem';
 import { DEFAULT_ROOF_STYLE, PROCEDURAL_ROOF_MATERIALS, getRoofShingleMaterial } from './ProceduralRoofSystem';
 import { houseGableEdges, normalizeFootprint } from './HouseRoofGeometry';
 import { DORMER_GLASS } from './config/BuildingMaterials';
+import { garlandFacadeBase, garlandFacadeMaterial } from './GarlandFacadeLight';
 
 /**
  * Materials of a procedural roof: its own shingle style, white trim, and frontons / attic walls in
@@ -69,6 +70,15 @@ function roofMesh(roof: BuiltPiece): THREE.Mesh | null {
   return found;
 }
 
+export function getRoofAtticFinish(roof: BuiltPiece): { material: THREE.MeshLambertMaterial; width: number; height: number } {
+  const mesh = roofMesh(roof);
+  const material = Array.isArray(mesh?.material) ? mesh.material[2] : undefined;
+  const tile = mesh?.userData.atticTile as { width: number; height: number } | undefined;
+  const base = material && (garlandFacadeBase(material) ?? material);
+  return { material: (base as THREE.MeshLambertMaterial | undefined) ?? PROCEDURAL_ROOF_MATERIALS.gableWall,
+    width: tile?.width ?? 1, height: tile?.height ?? 1 };
+}
+
 /**
  * Applies the roof's style and the attic finish. Attic UVs come out of the generator in metres;
  * they are scaled to the wall finish's tile size, remembered so repeated calls stay exact.
@@ -90,6 +100,7 @@ export function dressRoof(roof: BuiltPiece, paint: WallPaintingSystem, near: Nea
     tile = paint.getTileSize(wallpaper);
   }
 
+  attic = garlandFacadeMaterial(attic);
   const shingle = getRoofShingleMaterial(roof.roofStyle ?? DEFAULT_ROOF_STYLE);
   const current = mesh.material as THREE.Material[];
   if (!Array.isArray(current) || current[0] !== shingle || current[1] !== PROCEDURAL_ROOF_MATERIALS.woodTrim || current[2] !== attic || current[3] !== DORMER_GLASS) {

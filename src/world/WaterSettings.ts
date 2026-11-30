@@ -15,6 +15,9 @@ export interface WaterSettings {
   opacity: number;
   shallowColor: number;
   deepColor: number;
+  pondShallowColor: number;
+  pondDeepColor: number;
+  pondFogColor: number;
   /** Exponent of the depth -> colour blend: higher = deep colour appears sooner. */
   depthFalloff: number;
   /** Normal-map slope strength near the camera / far away. */
@@ -33,18 +36,6 @@ export interface WaterSettings {
   /** Sun glint brightness and tightness. */
   glint: number;
   glintSharpness: number;
-  /** Sparkles: tiny wave facets that flash the sun into the eye. Brightness (0 = off), share of
-   *  the facets in the glint path that flash at a time (0..1), facet size (m) and how far from
-   *  the glint the path reaches (in wave slope). */
-  sparkle: number;
-  sparkleDensity: number;
-  sparkleSize: number;
-  sparkleSpread: number;
-  /** Star sprites over the brightest sparkles (WaterSparkles.ts): brightness (0 = off),
-   *  size (px at 1080p) and share of the points in the path that flash at a time (0..1). */
-  sparkleStars: number;
-  sparkleStarSize: number;
-  sparkleStarDensity: number;
   /** Shore foam. */
   foamColor: number;
   foamAmount: number;
@@ -87,6 +78,9 @@ export const WATER_DEFAULTS: Readonly<WaterSettings> = {
   opacity: 0.75,
   shallowColor: fromLinear(0.05, 0.5, 0.47),
   deepColor: fromLinear(0.006, 0.11, 0.25),
+  pondShallowColor: 0x8eab66,
+  pondDeepColor: 0x446b46,
+  pondFogColor: 0x729663,
   depthFalloff: 0.35,
   waveNear: 0.35,
   waveFar: 0.08,
@@ -98,13 +92,6 @@ export const WATER_DEFAULTS: Readonly<WaterSettings> = {
   fresnel: 0.3,
   glint: 2.2,
   glintSharpness: 260,
-  sparkle: 6,
-  sparkleDensity: 0.4,
-  sparkleSize: 0.15,
-  sparkleSpread: 0.4,
-  sparkleStars: 4,
-  sparkleStarSize: 26,
-  sparkleStarDensity: 0.4,
   foamColor: fromLinear(0.85, 0.92, 0.95),
   foamAmount: 1,
   foamLine: 0.09,

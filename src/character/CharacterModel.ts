@@ -4,6 +4,8 @@ import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.j
 import { CHARACTER_CONFIG } from '../config/constants';
 import { createTool, loadToolModel, type ToolModelId } from './ToolModels';
 import { FarmingMeshGenerator } from '../farming/FarmingMeshGenerator';
+import { BakedLocomotion } from './BakedLocomotion';
+import type { NpcAtlasRegion, NpcRenderPart } from './NpcAppearance';
 
 export interface AnimationState {
   isGrounded: boolean;
@@ -11,6 +13,12 @@ export interface AnimationState {
   isSprinting: boolean;
   isCrouching: boolean;
   isDashing: boolean;
+  isSkating?: boolean;
+  skateDrive?: number;
+  skateBrake?: number;
+  skatePhase?: number;
+  skateShoreStep?: number;
+  skateSpin?: number;
   isClimbing?: boolean;
   isClimbingMoving?: boolean;
   isHoldingObject?: boolean;
@@ -42,6 +50,8 @@ const slingTmpB = new THREE.Vector3();
 
 /** Leg bones whose meshes are sampled to measure how fast each clip moves the feet over the ground. */
 const LEG_BONES = ['leg_1_right', 'leg_1_left'];
+const SKATE_BLADE_Y = -0.033;
+const SKATE_BLADE_HEIGHT = 0.023;
 /** Ground speed fallbacks (m/s) measured on the exported clips, used if measuring fails. */
 const FALLBACK_GROUND_SPEED = { WALK: 0.63, RUN: 2.9 };
 /** WALK is stretched up to this playback rate before RUN takes over. */
@@ -113,12 +123,48 @@ export class CharacterModel {
   // Custom Model & Materials
   private customModelGroup: THREE.Group;
   private materials: THREE.Material[] = [];
+  private readonly npcParts: NpcRenderPart[] = [];
+  private readonly npcAccessories = new Map<string, NpcRenderPart>();
+
+  public get npcRenderParts(): readonly NpcRenderPart[] {
+    return this.npcParts;
+  }
+
+  public setNpcPartAtlas(meshName: string, atlas: NpcAtlasRegion | null): boolean {
+    const part = this.npcParts.find(({ mesh }) => mesh.name === meshName);
+    if (!part) return false;
+    part.atlas = atlas ?? undefined;
+    return true;
+  }
+
+  /** Adds one rigid mesh to a named joint. Pass null to clear the accessory slot. */
+  public setNpcAccessory(slot: string, joint: string, mesh: THREE.Mesh | null, atlas?: NpcAtlasRegion): boolean {
+    const parent = this.rig?.getObjectByName(joint);
+    if (mesh && (!parent || mesh.parent)) return false;
+    const old = this.npcAccessories.get(slot);
+    if (old) {
+      old.mesh.removeFromParent();
+      this.npcParts.splice(this.npcParts.indexOf(old), 1);
+      this.npcAccessories.delete(slot);
+    }
+    if (mesh && parent) {
+      parent.add(mesh);
+      const part = { mesh, atlas };
+      this.npcAccessories.set(slot, part);
+      this.npcParts.push(part);
+    }
+    return true;
+  }
 
   // Three.js Animation Mixer & clip state machine
   private mixer: THREE.AnimationMixer | null = null;
   private actions: Map<string, THREE.AnimationAction> = new Map();
   private currentLocomotion: LocomotionClip | null = null;
   private oneShot: THREE.AnimationAction | null = null;
+  private bakedLocomotion: BakedLocomotion | null = null;
+  private bakedPoseInterval: number | null = null;
+  private bakedPoseRemaining = 0;
+  private mixerPoseUntil = 0;
   /** Clip times (s) where a foot touches down, per gait clip (measured from the clip itself). */
   private readonly footPlants = new Map<LocomotionClip, number[]>();
   private gaitClip: LocomotionClip | null = null;
@@ -126,6 +172,7 @@ export class CharacterModel {
   /** Called when a foot touches the ground while walking/running; intensity ~0.35 sneak, 0.6 walk, 1 run. */
   public onFootstep: ((intensity: number) => void) | null = null;
   // Ground speed (m/s) at which each clip's feet stay planted, measured once the model loads
+  private static gaitCalibration?: { walk: number; run: number; plants: Map<LocomotionClip, number[]> };
   private walkGroundSpeed: number = FALLBACK_GROUND_SPEED.WALK;
   private runGroundSpeed: number = FALLBACK_GROUND_SPEED.RUN;
 
@@ -138,6 +185,11 @@ export class CharacterModel {
 
   /** Seated on a scooter: thighs forward, hands on the handlebar (layered over IDLE). */
   public isRiding = false;
+  private skatePhase = 0;
+  private skatePoseWeight = 0;
+  private skatePushWeight = 0;
+  private skateBrakeWeight = 0;
+  private skates: THREE.Group[] | null = null;
   private rig: THREE.Object3D | null = null;
   private bodyPartCache: { bone: THREE.Object3D; min: THREE.Vector3; max: THREE.Vector3 }[] | null = null;
 
@@ -352,6 +404,7 @@ export class CharacterModel {
       });
       mesh.material = lambertMat;
       this.materials.push(lambertMat);
+      this.npcParts.push({ mesh });
       this.waterEffectsProjection?.applyProjectedCaustics(lambertMat);
     });
 
@@ -374,6 +427,7 @@ export class CharacterModel {
     }
 
     this.setupAnimations(cloned, data.animations);
+    this.bakedLocomotion = BakedLocomotion.bind(cloned, data.scene);
 
     // Clean previous children in container and add cloned model
     while (this.customModelGroup.children.length > 0) {
@@ -418,8 +472,15 @@ export class CharacterModel {
       if (e.action === this.oneShot) this.cancelOneShot();
     });
 
-    this.walkGroundSpeed = this.measureGroundSpeed(root, 'WALK') ?? FALLBACK_GROUND_SPEED.WALK;
-    this.runGroundSpeed = this.measureGroundSpeed(root, 'RUN') ?? FALLBACK_GROUND_SPEED.RUN;
+    if (!CharacterModel.gaitCalibration) {
+      const walk = this.measureGroundSpeed(root, 'WALK') ?? FALLBACK_GROUND_SPEED.WALK;
+      const run = this.measureGroundSpeed(root, 'RUN') ?? FALLBACK_GROUND_SPEED.RUN;
+      CharacterModel.gaitCalibration = { walk, run, plants: new Map(this.footPlants) };
+    }
+    const gait = CharacterModel.gaitCalibration;
+    this.walkGroundSpeed = gait.walk;
+    this.runGroundSpeed = gait.run;
+    for (const [clip, plants] of gait.plants) this.footPlants.set(clip, plants);
 
     this.playLocomotion('IDLE', true);
   }
@@ -520,6 +581,7 @@ export class CharacterModel {
     const next = this.actions.get(name);
     if (!next) return;
 
+    this.resumeLiveLocomotion();
     const prev = this.currentLocomotion ? this.actions.get(this.currentLocomotion) : undefined;
     this.currentLocomotion = name;
     if (this.oneShot) return; // resumed when the one-shot finishes
@@ -527,6 +589,7 @@ export class CharacterModel {
     // Rolling between the upright and lying-flat swim poses needs a longer blend
     const swimBlend = name.startsWith('SWIM') || !!prev?.getClip().name.startsWith('SWIM');
     const fade = swimBlend ? SWIM_FADE : LOCOMOTION_FADE;
+    this.keepLivePoseFor(fade);
     if (prev && prev !== next) prev.fadeOut(fade);
     next.reset().setEffectiveWeight(1).fadeIn(fade).play();
   }
@@ -551,6 +614,8 @@ export class CharacterModel {
   private playOneShot(name: OneShotClip, duration: number, startAt = 0, fade = ONE_SHOT_FADE): void {
     const action = this.actions.get(name);
     if (!action) return;
+    this.resumeLiveLocomotion();
+    this.keepLivePoseFor(fade);
 
     if (this.oneShot && this.oneShot !== action) this.oneShot.fadeOut(fade);
     const locomotion = this.currentLocomotion ? this.actions.get(this.currentLocomotion) : undefined;
@@ -561,6 +626,55 @@ export class CharacterModel {
     action.timeScale = (action.getClip().duration - startAt) / duration;
     action.setEffectiveWeight(1).fadeIn(fade).play();
     this.oneShot = action;
+  }
+
+  private keepLivePoseFor(duration: number): void {
+    if (this.mixer) this.mixerPoseUntil = Math.max(this.mixerPoseUntil, this.mixer.time + duration);
+  }
+
+  private resumeLiveLocomotion(): void {
+    if (this.bakedPoseInterval === null) return;
+    this.bakedPoseInterval = null;
+    this.bakedLocomotion?.invalidate();
+    const mixer = this.mixer;
+    const action = this.currentLocomotion ? this.actions.get(this.currentLocomotion) : undefined;
+    if (!mixer || !action) return;
+    const time = action.time;
+    const rate = action.timeScale;
+    // Reset the mixer's property bindings before it writes over the baked pose.
+    mixer.stopAllAction();
+    action.setEffectiveWeight(1).setEffectiveTimeScale(rate).play();
+    action.time = time;
+    mixer.update(0);
+  }
+
+  /** Zero suppresses pose writes while the clip clock keeps driving footsteps. */
+  private updateBakedLocomotion(dt: number, interval: number | null): boolean {
+    const name = this.currentLocomotion;
+    const mixer = this.mixer;
+    const baked = this.bakedLocomotion;
+    if (interval === null || !mixer || !baked || this.oneShot || this.isRiding ||
+      mixer.time < this.mixerPoseUntil || (name !== 'IDLE' && name !== 'WALK' && name !== 'RUN')) return false;
+    const action = this.actions.get(name);
+    if (!action) return false;
+    const clip = action.getClip();
+    const pose = baked.getClip(clip);
+    if (!pose) return false;
+
+    action.time = (action.time + dt * action.timeScale) % clip.duration;
+    if (interval > 0) {
+      this.bakedPoseRemaining -= dt;
+      // Refresh on entry, then offset the deadlines so a crowd spreads its writes over frames.
+      if (this.bakedPoseInterval !== interval) {
+        baked.apply(pose, action.time / clip.duration);
+        this.bakedPoseRemaining = interval * (1 + (this.group.id % 16) / 16);
+      } else if (this.bakedPoseRemaining <= 0) {
+        baked.apply(pose, action.time / clip.duration);
+        this.bakedPoseRemaining = interval + this.bakedPoseRemaining % interval;
+      }
+    }
+    this.bakedPoseInterval = interval;
+    return true;
   }
 
   private selectLocomotion(state: AnimationState): LocomotionClip {
@@ -584,7 +698,7 @@ export class CharacterModel {
       if (onGroundClip && this.airborneTime < FALL_DELAY) return this.currentLocomotion!;
       return 'FALL';
     }
-    if (!state.isMoving) return 'IDLE';
+    if (state.isSkating || !state.isMoving) return 'IDLE';
     return this.selectGait(state.speed);
   }
 
@@ -981,7 +1095,8 @@ export class CharacterModel {
     dt: number,
     state: AnimationState,
     targetMoveAngle: number | null,
-    accelerationRatio: number = 0
+    accelerationRatio: number = 0,
+    bakedPoseInterval: number | null = null
   ): void {
     let turnDelta = 0;
 
@@ -1039,6 +1154,10 @@ export class CharacterModel {
       targetPitchLean = THREE.MathUtils.lerp(underwaterPitch, surfacePitch, surfaceFactor);
     } else if (state.isClimbing) {
       targetPitchLean = 0.15;
+    } else if (state.isSkating) {
+      targetPitchLean = THREE.MathUtils.lerp(state.isMoving ? 0.12 : 0.025, -0.07, state.skateBrake ?? 0);
+    } else if (state.skateShoreStep) {
+      targetPitchLean = 0.07 + 0.14 * Math.sin(state.skateShoreStep * Math.PI);
     } else if (state.isGrounded) {
       if (state.isDashing) {
         targetPitchLean = 0.26;
@@ -1061,6 +1180,9 @@ export class CharacterModel {
         -0.22,
         0.22
       );
+    }
+    if (state.isSkating) {
+      targetRollLean = THREE.MathUtils.clamp(-turnDelta * 1.2, -0.28, 0.28);
     }
 
     const leanAlpha = 1.0 - Math.exp(-12.0 * dt);
@@ -1144,6 +1266,12 @@ export class CharacterModel {
       const rate = footLocked <= RUN_RATE_KNEE ? footLocked : RUN_RATE_KNEE + (footLocked - RUN_RATE_KNEE) * RUN_RATE_ABOVE_KNEE;
       runAction.timeScale = THREE.MathUtils.clamp(rate, 0.3, MAX_LOCOMOTION_TIME_SCALE);
     }
+    if (state.skateShoreStep === 1 && !this.oneShot && this.currentLocomotion === 'RUN' && runAction) {
+      // Bring the first running foot down during the recovery step at the edge of the ice.
+      const plant = this.footPlants.get('RUN')?.[0] ?? 0;
+      const duration = runAction.getClip().duration;
+      runAction.time = THREE.MathUtils.euclideanModulo(plant - 0.13 * runAction.timeScale, duration);
+    }
     if (state.isSwimming) {
       const swimSpeed = state.velocity3D ? state.velocity3D.length() : currentSpeed;
       const strokeScale = THREE.MathUtils.clamp(swimSpeed / SWIM_CLIP_SPEED, 0.7, 1.8);
@@ -1153,14 +1281,15 @@ export class CharacterModel {
       }
     }
 
-    // The mixer only writes a bone when the clip's value changed since its last write, so the
-    // riding offset of the previous frame must be undone first, or it is applied twice (arms flip up)
-    this.restoreRidingPose();
-    if (this.mixer) {
-      this.mixer.update(dt);
+    // Restore the previous frame's limb offsets before the mixer writes the next base pose.
+    this.restoreLimbPose();
+    if (!this.updateBakedLocomotion(dt, bakedPoseInterval)) {
+      this.resumeLiveLocomotion();
+      this.mixer?.update(dt);
     }
     this.detectFootsteps(state);
     if (this.isRiding) this.applyRidingPose();
+    if (state.isSkating || this.skates || state.skateSpin !== undefined) this.updateSkatingPose(dt, state);
   }
 
   /** Fires onFootstep each time the playing gait clip passes one of its foot-plant moments. */
@@ -1196,47 +1325,111 @@ export class CharacterModel {
   private static readonly _parentQ = new THREE.Quaternion();
   private static readonly _rootQ = new THREE.Quaternion();
   private static readonly _rootInv = new THREE.Quaternion();
-  private static readonly _xAxis = new THREE.Vector3(1, 0, 0);
+  private static readonly _limbAngles = new THREE.Euler();
 
-  /**
-   * Rotates limb bones about the character's own sideways axis on top of whatever the mixer posed.
-   * Working in model space keeps this independent of the rig's odd bone rolls.
-   */
-  /** Bones' mixer pose before the riding offset was layered on (restored before the next mixer update). */
-  private readonly ridingBase = new Map<THREE.Object3D, THREE.Quaternion>();
+  private readonly limbBase = new Map<THREE.Object3D, THREE.Quaternion>();
+  private readonly posedLimbs = new Set<THREE.Object3D>();
 
-  private readonly ridingBaseCache = new Map<THREE.Object3D, THREE.Quaternion>();
-  private newBase(bone: THREE.Object3D): THREE.Quaternion {
-    const q = new THREE.Quaternion();
-    this.ridingBaseCache.set(bone, q);
-    return q;
-  }
-
-  private restoreRidingPose(): void {
-    for (const [bone, q] of this.ridingBase) bone.quaternion.copy(q);
-    this.ridingBase.clear();
+  private restoreLimbPose(): void {
+    for (const bone of this.posedLimbs) bone.quaternion.copy(this.limbBase.get(bone)!);
+    this.posedLimbs.clear();
   }
 
   private applyRidingPose(): void {
     if (!this.rig) return;
     this.rig.updateMatrixWorld(true);
-    const rootQ = this.group.getWorldQuaternion(CharacterModel._rootQ);
-    const rootInv = CharacterModel._rootInv.copy(rootQ).invert();
-    const pose: [string, number][] = [
-      ['leg_1_right', -1.05],
-      ['leg_1_left', -1.05],
-      ['arm_1_right', -1.15],
-      ['arm_1_left', -1.15],
-    ];
-    for (const [name, angle] of pose) {
-      const bone = this.rig.getObjectByName(name);
-      if (!bone?.parent) continue;
-      this.ridingBase.set(bone, (this.ridingBaseCache.get(bone) ?? this.newBase(bone)).copy(bone.quaternion));
-      // R_world = root * R_model * root^-1; local' = parent^-1 * R_world * parent * local
-      const world = CharacterModel._poseQ.setFromAxisAngle(CharacterModel._xAxis, angle).premultiply(rootQ).multiply(rootInv);
-      const parentQ = bone.parent.getWorldQuaternion(CharacterModel._parentQ);
-      bone.quaternion.premultiply(parentQ).premultiply(world).premultiply(parentQ.invert());
+    const root = this.group.getWorldQuaternion(CharacterModel._rootQ);
+    this.poseLimb('leg_1_right', root, -1.05, 0, 0);
+    this.poseLimb('leg_1_left', root, -1.05, 0, 0);
+    this.poseLimb('arm_1_right', root, -1.15, 0, 0);
+    this.poseLimb('arm_1_left', root, -1.15, 0, 0);
+  }
+
+  /** Apply model-space rotations independent of the rig's bone rolls. */
+  private poseLimb(name: string, root: THREE.Quaternion, pitch: number, yaw: number, roll: number): void {
+    const bone = this.rig?.getObjectByName(name);
+    if (!bone?.parent) return;
+    let base = this.limbBase.get(bone);
+    if (!base) this.limbBase.set(bone, base = new THREE.Quaternion());
+    base.copy(bone.quaternion);
+    this.posedLimbs.add(bone);
+    const rotation = CharacterModel._poseQ.setFromEuler(CharacterModel._limbAngles.set(pitch, yaw, roll));
+    const parent = bone.parent.getWorldQuaternion(CharacterModel._parentQ);
+    rotation.premultiply(root).multiply(CharacterModel._rootInv.copy(root).invert());
+    bone.quaternion.premultiply(parent).premultiply(rotation).premultiply(parent.invert());
+  }
+
+  private updateSkatingPose(dt: number, state: AnimationState): void {
+    if (!this.rig) return;
+    const skating = !!state.isSkating && !this.isRiding;
+    const onSkates = (skating || state.skateSpin !== undefined) && !this.isRiding;
+    if (onSkates && !this.skates) this.skates = this.createSkates();
+    for (const skate of this.skates ?? []) skate.visible = onSkates;
+
+    const blend = 1 - Math.exp(-14 * dt);
+    this.skatePoseWeight = THREE.MathUtils.lerp(this.skatePoseWeight, skating && !this.oneShot ? 1 : 0, blend);
+    const drive = state.skateDrive ?? 0;
+    this.skatePushWeight = THREE.MathUtils.lerp(this.skatePushWeight, drive, blend);
+    this.skateBrakeWeight = THREE.MathUtils.lerp(this.skateBrakeWeight, state.skateBrake ?? 0, blend);
+    const weight = this.skatePoseWeight;
+    this.customModelGroup.position.y = onSkates ? 0.048 : 0;
+    this.customModelGroup.rotation.y = state.skateSpin ?? 0;
+    if (weight < 0.005 || this.oneShot || this.isRiding || state.skateSpin !== undefined) return;
+
+    if (drive > 0.12) this.skatePhase = state.skatePhase ?? 0;
+    const stride = Math.sin(this.skatePhase * Math.PI) * this.skatePushWeight;
+    const brake = this.skateBrakeWeight;
+    const root = this.group.getWorldQuaternion(CharacterModel._rootQ);
+    this.poseLimb('leg_1_right', root, (-0.08 + 0.42 * Math.max(0, stride)) * weight,
+      (0.12 + 0.22 * brake) * weight, (0.08 + 0.28 * Math.max(0, stride)) * weight);
+    this.poseLimb('leg_1_left', root, (-0.08 + 0.42 * Math.max(0, -stride)) * weight,
+      (-0.12 - 0.22 * brake) * weight, (-0.08 - 0.28 * Math.max(0, -stride)) * weight);
+    this.poseLimb('arm_1_right', root, (-0.14 - 0.3 * stride) * weight, 0, (0.24 + 0.14 * brake) * weight);
+    if (!state.activeWeapon) {
+      this.poseLimb('arm_1_left', root, (-0.14 + 0.3 * stride) * weight, 0, (-0.24 - 0.14 * brake) * weight);
     }
+  }
+
+  public getSkateBladePositions(right: THREE.Vector3, left: THREE.Vector3): boolean {
+    const rightSkate = this.skates?.[0];
+    const leftSkate = this.skates?.[1];
+    if (!rightSkate?.visible || !leftSkate?.visible || !this.group.visible) return false;
+    const contactY = SKATE_BLADE_Y - SKATE_BLADE_HEIGHT / 2;
+    rightSkate.localToWorld(right.set(0, contactY, 0));
+    leftSkate.localToWorld(left.set(0, contactY, 0));
+    return true;
+  }
+
+  private createSkates(): THREE.Group[] {
+    if (!this.rig) return [];
+    const scale = this.rig.scale.x;
+    const mountGeometry = new THREE.BoxGeometry(0.11, 0.031, 0.24);
+    const bladeGeometry = new THREE.BoxGeometry(0.026, SKATE_BLADE_HEIGHT, 0.28);
+    const mountMaterial = new THREE.MeshLambertMaterial({ color: 0x365872 });
+    const bladeMaterial = new THREE.MeshStandardMaterial({ color: 0xb9e7f4, metalness: 0.35, roughness: 0.24 });
+    const skates: THREE.Group[] = [];
+    for (const part of this.bodyParts() ?? []) {
+      if (!LEG_BONES.includes(part.bone.name)) continue;
+      const rest = this.partRest(part.bone.name)!;
+      // Fit the mount under the sole in the upright rest pose, then attach it to the leg.
+      const sole = new THREE.Box3(part.min, part.max).applyMatrix4(
+        new THREE.Matrix4().compose(rest.p, rest.q, new THREE.Vector3(scale, scale, scale))
+      );
+      const skate = new THREE.Group();
+      skate.quaternion.copy(rest.q).invert();
+      sole.getCenter(skate.position);
+      skate.position.y = sole.min.y;
+      skate.position.sub(rest.p).applyQuaternion(skate.quaternion).divideScalar(scale);
+      skate.scale.setScalar(1 / scale);
+      const mount = new THREE.Mesh(mountGeometry, mountMaterial);
+      mount.position.y = -0.009;
+      const blade = new THREE.Mesh(bladeGeometry, bladeMaterial);
+      blade.position.y = SKATE_BLADE_Y;
+      skate.add(mount, blade);
+      part.bone.add(skate);
+      skates.push(skate);
+    }
+    return skates;
   }
 
   /** The fishing rod's tip in world space; false when the rod is not in hand. */

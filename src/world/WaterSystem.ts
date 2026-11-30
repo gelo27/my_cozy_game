@@ -3,13 +3,15 @@ import * as THREE from 'three';
 import { SEA_FLOOR_Y, WORLD_SIZE, worldSettings } from './WorldSettings';
 import type { TerrainSystem } from './TerrainSystem';
 import { injectCaustics } from '../scene/WaterEffects';
+import { maskWaterForScreenSpaceLighting } from '../scene/ScreenSpaceLighting';
 import { WATER_DETAIL_GLSL, WATER_RIPPLE_GLSL, rippleUniforms, updateWaterDetails } from '../scene/WaterDetails';
 import { waterSettings } from './WaterSettings';
-import { WaterSparkles } from './WaterSparkles';
+import { riverWorld } from './rivers/RiverWorld';
 import {
   WATER_LIGHT_GLSL,
   WATER_NORMAL_GLSL,
   SEA_SURFACE_GLSL,
+  setWaterBoatHull,
   WATER_SURFACE_GLSL,
   setWaterTerrain,
   updateWaterSurface,
@@ -34,12 +36,11 @@ const HEIGHT_REFRESH = 0.25;
  */
 export class WaterSystem {
   public readonly mesh: THREE.Mesh;
-  /** Star sprites over the sun's sparkles on the sea. */
-  public readonly sparkles: WaterSparkles;
   private readonly seabed: THREE.Mesh;
   private readonly material: THREE.MeshLambertMaterial;
   private readonly uOpacity = { value: 1 };
   private terrain: TerrainSystem | null = null;
+  private boatHull: THREE.Object3D | null = null;
   private terrainRevision = -1;
   private terrainLevel = NaN;
   private heightTimer = 0;
@@ -54,6 +55,7 @@ export class WaterSystem {
     mat.customProgramCacheKey = () => 'sea-water';
     mat.onBeforeCompile = (shader) => {
       injectNightLights(shader);
+      maskWaterForScreenSpaceLighting(shader);
       Object.assign(shader.uniforms, waterSurfaceUniforms, rippleUniforms);
       shader.uniforms.uOpacity = this.uOpacity;
       shader.vertexShader = shader.vertexShader
@@ -72,9 +74,10 @@ ${SEA_SURFACE_GLSL}`
         )
         .replace(
           '#include <map_fragment>',
-          `vec4 estuary = texture2D(uEstuary, wsBedUv(vSeaW.xz)) * wsInIsland(vSeaW.xz);
+          `if (wsInsideBoat(vSeaW)) discard;
+vec4 estuary = texture2D(uEstuary, wsBedUv(vSeaW.xz)) * wsInIsland(vSeaW.xz);
 if (estuary.a >= 0.5) discard;
-diffuseColor = wsSeaSurface(vSeaW, estuary.rg, uOpacity);`
+diffuseColor = wsSeaSurface(vSeaW, estuary.rg, uOpacity, wsPondTint(vSeaW.xz));`
         )
         .replace('#include <normal_fragment_maps>', WATER_NORMAL_GLSL)
         .replace('#include <lights_fragment_end>', `#include <lights_fragment_end>\n${WATER_LIGHT_GLSL}`);
@@ -113,7 +116,6 @@ diffuseColor.rgb *= texture2D(uBedSand, vCauPos.xz * 0.5).rgb
     this.seabed.position.y = SEA_FLOOR_Y + 0.03;
     this.seabed.frustumCulled = false;
     scene.add(this.seabed);
-    this.sparkles = new WaterSparkles(scene);
   }
 
   /** The terrain whose heights give the water its depth colour and shore lines. */
@@ -123,8 +125,30 @@ diffuseColor.rgb *= texture2D(uBedSand, vCauPos.xz * 0.5).rgb
     this.bedSand.value = terrain.sandLayer;
   }
 
+  public setBoatHull(hull: THREE.Object3D | null): void {
+    this.boatHull = hull;
+    setWaterBoatHull(hull);
+  }
+
+  /** The opaque sea can occlude land across it, as long as it also clears the camera's near plane. */
+  public terrainOcclusionLevel(camera: THREE.PerspectiveCamera): number | null {
+    if (!this.mesh.visible || this.material.transparent || waterSettings.transparent) return null;
+    const seaLevel = this.mesh.position.y;
+    const { x, y, z } = camera.position;
+    // Only use the plane when it covers the camera's view, even after a teleport or camera cut.
+    const offset = Math.max(Math.abs(x - this.mesh.position.x), Math.abs(z - this.mesh.position.z));
+    if (offset + camera.far >= OCEAN_SIZE / 2) return null;
+    const p = camera.projectionMatrix.elements;
+    const nearReach = camera.near * Math.hypot(1, (1 + Math.abs(p[8])) / p[0], (1 + Math.abs(p[9])) / p[5]);
+    if (Math.abs(y - seaLevel) <= nearReach + 0.01) return null;
+    const inlandLevel = riverWorld.riverSurfaceAt(x, z);
+    if (inlandLevel > seaLevel && y < inlandLevel) return null;
+    return seaLevel;
+  }
+
   public update(dt: number, camera?: THREE.Vector3): void {
     const ws = waterSettings;
+    setWaterBoatHull(this.boatHull);
     updateWaterSurface(dt);
     this.uOpacity.value = ws.opacity;
     if (this.material.transparent !== ws.transparent) {
@@ -134,6 +158,9 @@ diffuseColor.rgb *= texture2D(uBedSand, vCauPos.xz * 0.5).rgb
     }
     updateWaterDetails(dt);
     this.mesh.position.y = worldSettings.waterLevel;
+    const bedY = this.terrain?.seaFloorY ?? SEA_FLOOR_Y;
+    this.seabed.position.y = bedY + 0.03;
+    waterSurfaceUniforms.uWsSeaFloorY.value = bedY;
     if (camera) {
       this.mesh.position.x = this.seabed.position.x = camera.x;
       this.mesh.position.z = this.seabed.position.z = camera.z;
@@ -142,9 +169,11 @@ diffuseColor.rgb *= texture2D(uBedSand, vCauPos.xz * 0.5).rgb
     const level = worldSettings.waterLevel;
     if (this.terrain && (this.terrain.revision !== this.terrainRevision || level !== this.terrainLevel) && this.heightTimer <= 0) {
       this.heightTimer = HEIGHT_REFRESH;
+      const changes = this.terrain.takeWaterHeightChanges();
+      const local = this.terrainRevision >= 0 && this.terrainLevel === level;
       this.terrainRevision = this.terrain.revision;
       this.terrainLevel = level;
-      setWaterTerrain(this.terrain.heights, level);
+      setWaterTerrain(this.terrain.heights, level, local ? changes ?? undefined : undefined);
     }
   }
 }

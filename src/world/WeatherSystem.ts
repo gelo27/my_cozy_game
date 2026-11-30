@@ -6,6 +6,9 @@ import { SkyDome, SkyParams } from './SkyDome';
 import { riverWorld } from './rivers/RiverWorld';
 import { WeatherDirector } from './WeatherDirector';
 import { currentSeason } from './Seasons';
+import { pondTint } from './PondTint';
+import { waterSettings } from './WaterSettings';
+import { auroraSettings, setAuroraSettings } from './AuroraSettings';
 
 export type WeatherType = 'clear' | 'cloudy' | 'rain' | 'storm' | 'fog' | 'snow' | 'blizzard';
 
@@ -214,6 +217,7 @@ export class WeatherSystem {
   private skyFlat = 0;
   /** 0..1, how far the camera is under the sea, a river or a lake (fog and sky turn to water). */
   public underwater = 0;
+  private readonly pondFog = new THREE.Color();
   /** Depth of the water above the camera (m), 0 above water. */
   private underDepth = 0;
   public readonly sunDir = new THREE.Vector3(0, 1, 0);
@@ -234,12 +238,14 @@ export class WeatherSystem {
     moonCloud: 1,
     sunset: 0,
     rainbow: 0,
+    aurora: 0,
   };
   /** 1 right after a real rain, fading to 0 over about a game hour: a rainbow can show while it lasts. */
   private rainMemory = 0;
   /** Whether this rain gets a rainbow at all (rolled once per rain, so it isn't after every shower). */
   private rainbowRoll = false;
   private rainbow = 0;
+  private auroraPreviewNight = -1;
   /** The current change is an automatic one (slow, phased) rather than set by hand. */
   private smooth = false;
   /** 0..1 eased storm share (wind on the drops). */
@@ -332,6 +338,13 @@ export class WeatherSystem {
   public devRainbow(): void {
     this.rainMemory = 1;
     this.rainbowRoll = true;
+    this.setWeather('clear');
+  }
+
+  public devAurora(): void {
+    setAuroraSettings({ enabled: true });
+    worldSettings.timeOfDay = 0;
+    this.auroraPreviewNight = worldSettings.day;
     this.setWeather('clear');
   }
 
@@ -501,6 +514,16 @@ export class WeatherSystem {
     sp.cover = cur.cover;
     sp.day = daylight;
     sp.night = this.nightFactor * (1 - cur.cover * 0.7);
+    sp.aurora = 0;
+    if (auroraSettings.enabled && auroraSettings.intensity > 0 && this.nightFactor > 0.65 && cur.cover < 0.72) {
+      // Number a night by the morning it ends on, so it keeps the same roll across midnight.
+      const nightDay = worldSettings.day + (t >= 12 ? 1 : 0);
+      const roll = (Math.imul(nightDay + 1, 0x9e3779b9) >>> 0) / 0x100000000;
+      if (nightDay === this.auroraPreviewNight || roll < auroraSettings.frequency) {
+        sp.aurora = auroraSettings.intensity * THREE.MathUtils.smoothstep(this.nightFactor, 0.65, 0.97)
+          * (1 - THREE.MathUtils.smoothstep(cur.cover, 0.32, 0.72));
+      }
+    }
     sp.flash = this.flash;
     // A thick overcast hides the moon: full moonlit edges on clear nights, about half when cloudy,
     // a faint hint in rain and almost nothing in a storm
@@ -535,13 +558,16 @@ export class WeatherSystem {
     // it turns the same colour, so nothing above the surface shows through the water
     const surface = riverWorld.waterLevelAt3(cameraPos.x, cameraPos.y, cameraPos.z);
     const below = surface - cameraPos.y;
+    const camInCave = this.isCaveAt?.(cameraPos) ? 1 : 0;
     this.underDepth = Math.max(0, below);
     this.underwater += ((below > 0.02 ? 1 : 0) - this.underwater) * (1 - Math.exp(-dt * 25));
-    if (this.underwater > 0.001) this.applyUnderwater(this.underwater, daylight);
+    if (this.underwater > 0.001) {
+      const pond = camInCave || this.caveFactor > 0.5 ? 0 : pondTint.sample(cameraPos.x, cameraPos.z);
+      this.applyUnderwater(this.underwater, daylight, pond);
+    }
     this.skyDome.mesh.visible = this.underwater < 0.5;
     // In a cave the sky seen down a long tunnel is just the fog: no sky gradient, sun or clouds
     // (also when only the camera is down there: the editor's fly camera, the doorway fade)
-    const camInCave = this.isCaveAt?.(cameraPos) ? 1 : 0;
     this.skyFlat += (Math.max(camInCave, this.caveFactor) - this.skyFlat) * (1 - Math.exp(-dt * 4));
     const flat = Math.max(camInCave, Math.min(1, this.skyFlat * 1.25));
     this.skyDome.setFlat(this.fog.color, flat > 0.001 ? flat : 0);
@@ -562,10 +588,12 @@ export class WeatherSystem {
     }
   }
 
-  private applyUnderwater(k: number, daylight: number): void {
+  private applyUnderwater(k: number, daylight: number, pond: number): void {
     const deep = Math.min(1, this.underDepth / 12);
     const light = (0.25 + daylight * 0.75) * (1 - deep * 0.55) * (1 - this.caveMix);
-    const c = WeatherSystem._c.setRGB(0.06, 0.32, 0.38).multiplyScalar(light);
+    const c = WeatherSystem._c.setRGB(0.06, 0.32, 0.38);
+    if (pond > 0) c.lerp(this.pondFog.setHex(waterSettings.pondFogColor), pond);
+    c.multiplyScalar(light);
     this.fog.color.lerp(c, k);
     this.fog.density += (0.075 + deep * 0.03 - this.fog.density) * k;
     this.sky.lerp(c, k);

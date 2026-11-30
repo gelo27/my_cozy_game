@@ -1,0 +1,12 @@
+import type * as THREE from 'three';
+
+export interface NpcAtlasRegion {
+  readonly texture: THREE.Texture;
+  /** Normalized offset X/Y and size X/Y, in that order. */
+  readonly uv: THREE.Vector4;
+}
+
+export interface NpcRenderPart {
+  readonly mesh: THREE.Mesh;
+  atlas?: NpcAtlasRegion;
+}
