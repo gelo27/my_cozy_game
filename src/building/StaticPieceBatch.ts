@@ -233,13 +233,13 @@ export class StaticPieceBatch {
         const facadeBase = garlandFacadeBase(material);
         const slot = textureArraySlot(facadeBase ?? material);
         const drawWith = slot ? slot.material : material;
-        const id = `${drawWith.uuid}|${parent.id}|${interior ? 'i' : 's'}`;
+        const facade = facadeBase !== undefined;
+        const id = `${drawWith.uuid}|${parent.id}|${interior ? 'i' : 's'}|${facade}`;
         let b = buckets.get(id);
         if (!b) {
-          b = { material: drawWith, interior, parent, array: !!slot, facade: false, sources: [] };
+          b = { material: drawWith, interior, parent, array: !!slot, facade, sources: [] };
           buckets.set(id, b);
         }
-        b.facade ||= facadeBase !== undefined;
         b.sources.push({ mesh, start, count, material: facadeBase ?? material, slot });
       });
     }

@@ -58,11 +58,21 @@ const LINE_TOL = 0.02;
 /** Walls must run along the seed wall or across it, within this |cos| */
 const AXIS_COS = 0.9995;
 
-export function findHouseOutline(seed: BuiltPiece, near: Near, atLevel?: number): HouseOutlineResult {
-  if (!isSolidWallPiece(seed.type)) return { ok: false, reason: 'build.houseRoof.noWall' };
+export function isBlueprintWall(piece: BuiltPiece): boolean {
+  return isSolidWallPiece(piece.type) || isGlassWallPiece(piece.type);
+}
+
+export function findBlueprintOutline(wall: BuiltPiece, near: Near): HouseOutlineResult {
+  return findHouseOutline(wall, near, segOf(wall).yTop, isBlueprintWall);
+}
+
+export function findHouseOutline(
+  seed: BuiltPiece, near: Near, atLevel?: number, isWall = (piece: BuiltPiece) => isSolidWallPiece(piece.type),
+): HouseOutlineResult {
+  if (!isWall(seed)) return { ok: false, reason: 'build.houseRoof.noWall' };
 
   // 1. Every wall (and window / door panel) joined to the seed, at any storey
-  const seedSeg = describeWallSeg(seed);
+  const seedSeg = segOf(seed);
   const segs = new Map<string, WallSeg>([[seed.id, seedSeg]]);
   const queue = [seedSeg];
   while (queue.length > 0 && segs.size < MAX_WALLS) {
@@ -77,7 +87,7 @@ export function findHouseOutline(seed: BuiltPiece, near: Near, atLevel?: number)
     }
   }
   const all = Array.from(segs.values());
-  const walls = all.filter((s) => isSolidWallPiece(s.piece.type));
+  const walls = all.filter(s => isWall(s.piece));
 
   // 2. The top storey (or the storey asked for): walls whose tops are level with it
   const level = atLevel ?? Math.max(...walls.map((s) => s.yTop));
@@ -97,7 +107,7 @@ export function findHouseOutline(seed: BuiltPiece, near: Near, atLevel?: number)
     });
   };
   for (const o of all) {
-    if (isSolidWallPiece(o.piece.type)) continue;
+    if (isWall(o.piece)) continue;
     if (o.yBase < storeyBase - SAME_LEVEL || o.yTop > level + SAME_LEVEL || inWall(o)) continue;
     top.push(o);
   }

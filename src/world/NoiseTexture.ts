@@ -37,6 +37,23 @@ export function sharedNoiseTexture(): THREE.DataTexture {
 /** The uniform every material using NOISE_TEX_GLSL shares (assign it as `uNoiseTex`). */
 export const noiseTexUniform: THREE.IUniform<THREE.DataTexture> = { value: sharedNoiseTexture() };
 
+/** CPU equivalent of texNoise for sampling a single direction without a GPU readback. */
+export function sampleSharedNoise(x: number, y: number): number {
+  const data = noiseTexUniform.value.image.data;
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const x0 = THREE.MathUtils.euclideanModulo(ix, NOISE_SIZE);
+  const y0 = THREE.MathUtils.euclideanModulo(iy, NOISE_SIZE);
+  const x1 = (x0 + 1) % NOISE_SIZE;
+  const y1 = (y0 + 1) % NOISE_SIZE;
+  const { lerp, smoothstep } = THREE.MathUtils;
+  const tx = smoothstep(x - ix, 0, 1);
+  const ty = smoothstep(y - iy, 0, 1);
+  const row0 = lerp(data[(y0 * NOISE_SIZE + x0) * 4], data[(y0 * NOISE_SIZE + x1) * 4], tx);
+  const row1 = lerp(data[(y1 * NOISE_SIZE + x0) * 4], data[(y1 * NOISE_SIZE + x1) * 4], tx);
+  return lerp(row0, row1, ty) / 255;
+}
+
 /**
  * GLSL helpers (vertex or fragment, once per shader). Needs the `uNoiseTex` uniform.
  * `texNoise(p)`: smooth value noise in 0..1 with unit lattice cells, like the old hash noise.

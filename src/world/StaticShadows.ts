@@ -209,19 +209,24 @@ export class StaticShadows {
       addBlock({ x0: x - b, z0: z - b, x1: x + b, z1: z + b, k: 1 });
     });
     this.rocks.forEachIntact((pos, radius) => addDisc({ x: pos.x, z: pos.z, r: radius * 1.1, k: 0.45 }));
-    this.bridges.forEachBridge(({ a, b, width }) => {
+    this.bridges.forEachBridge(({ a, b, width, platform }) => {
       const span = bridgeSpan(a, b);
       const alongX = (b.x - a.x) / span, alongZ = (b.z - a.z) / span;
-      const x = (a.x + b.x) / 2, z = (a.z + b.z) / 2;
-      const halfSpan = span / 2, halfWidth = width / 2;
-      const extentX = Math.abs(alongX) * halfSpan + Math.abs(alongZ) * halfWidth;
-      const extentZ = Math.abs(alongZ) * halfSpan + Math.abs(alongX) * halfWidth;
-      const caster: BridgeCaster = {
-        x, z, alongX, alongZ, halfSpan, halfWidth, k: 0.6,
-        x0: x - extentX, z0: z - extentZ, x1: x + extentX, z1: z + extentZ,
+      const addDeck = (x: number, z: number, halfSpan: number, halfWidth: number) => {
+        const extentX = Math.abs(alongX) * halfSpan + Math.abs(alongZ) * halfWidth;
+        const extentZ = Math.abs(alongZ) * halfSpan + Math.abs(alongX) * halfWidth;
+        const caster: BridgeCaster = {
+          x, z, alongX, alongZ, halfSpan, halfWidth, k: 0.6,
+          x0: x - extentX, z0: z - extentZ, x1: x + extentX, z1: z + extentZ,
+        };
+        n++;
+        this.bucketRange(caster.x0, caster.z0, caster.x1, caster.z1, (c) => this.buckets[c].bridges.push(caster));
       };
-      n++;
-      this.bucketRange(caster.x0, caster.z0, caster.x1, caster.z1, (c) => this.buckets[c].bridges.push(caster));
+      addDeck((a.x + b.x) / 2, (a.z + b.z) / 2, span / 2, width / 2);
+      if (platform) {
+        const halfDepth = platform.depth / 2;
+        addDeck(b.x + halfDepth * alongX, b.z + halfDepth * alongZ, halfDepth, width / 2 + platform.overhang);
+      }
     });
     for (const piece of this.buildings.getAllPieces()) {
       const bb = piece.worldBoundingBox;

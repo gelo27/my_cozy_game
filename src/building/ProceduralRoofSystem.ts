@@ -23,6 +23,8 @@ export interface ProceduralRoofConfig {
   footprint?: Array<[number, number]>;
   /** Dormers standing on the roof's slopes */
   dormers?: RoofDormer[];
+  /** IDs of the gable walls with an attic window */
+  gableWindows?: number[];
 
   // Constraints & dimensions
   minSize?: number;
@@ -64,6 +66,7 @@ export interface RoofBuffers {
   positions: Float32Array;
   normals: Float32Array;
   uvs: Float32Array;
+  fittedAtticUvs: Float32Array;
   snow: RoofSnowAttributes;
   indices: Uint32Array;
   groups: Array<{ start: number; count: number; materialIndex: number }>;
@@ -203,13 +206,13 @@ export const PROCEDURAL_ROOF_MATERIALS = {
  * Procedural roof geometry (shape in RoofGeometry):
  * - Material 0: shingles and raised ridge / hip caps
  * - Material 1: white trim (fascia, rake boards, underside, attic ceiling)
- * - Material 2: frontons and attic walls (follow the outer finish of the wall below)
- * - Material 3: dormer window glass (opaque)
+ * - Material 2: frontons and attic walls
+ * - Material 3: roof window glass (opaque)
  */
 export class ProceduralRoofGenerator {
   public static generateBuffers(config: Partial<ProceduralRoofConfig>): RoofBuffers {
     const cfg: ProceduralRoofConfig = { ...DEFAULT_ROOF_CONFIG, ...config };
-    const { buckets, snow } = emitRoof(solveRoofShape(cfg), cfg.uvScale ?? 1);
+    const { buckets, snow, fittedAtticUvs } = emitRoof(solveRoofShape(cfg), cfg.uvScale ?? 1, cfg.gableWindows);
 
     const counts = buckets.map((bk) => bk.p.length / 3);
     const total = counts.reduce((a, c) => a + c, 0);
@@ -230,6 +233,7 @@ export class ProceduralRoofGenerator {
       positions,
       normals,
       uvs,
+      fittedAtticUvs,
       snow,
       indices,
       groups: [
@@ -259,6 +263,7 @@ export class ProceduralRoofGenerator {
     geometry.setAttribute('position', new THREE.BufferAttribute(buffers.positions, 3));
     geometry.setAttribute('normal', new THREE.BufferAttribute(buffers.normals, 3));
     geometry.setAttribute('uv', new THREE.BufferAttribute(buffers.uvs, 2));
+    geometry.userData.fittedAtticUvs = buffers.fittedAtticUvs;
     buffers.snow.apply(geometry, buffers.positions.length / 3);
     geometry.setIndex(new THREE.BufferAttribute(buffers.indices, 1));
     for (const g of buffers.groups) geometry.addGroup(g.start, g.count, g.materialIndex);
@@ -291,6 +296,7 @@ export class ProceduralRoofGenerator {
     }
 
     buffers.snow.apply(geometry, buffers.positions.length / 3);
+    geometry.userData.fittedAtticUvs = buffers.fittedAtticUvs;
     geometry.clearGroups();
     for (const g of buffers.groups) geometry.addGroup(g.start, g.count, g.materialIndex);
     geometry.computeBoundingBox();

@@ -93,6 +93,10 @@ export function createLightPineFloorTexture(): FloorTexture {
   return plankFloor(PINE);
 }
 
+export function createStairOakTexture(): FloorTexture {
+  return renderFloor((u, v) => wood(u, v, 0.2, [193, 147, 98], 7));
+}
+
 export function createDarkWalnutFloorTexture(): FloorTexture {
   return plankFloor(WALNUT);
 }

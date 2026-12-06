@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
-    "test": "node --test scripts/save-system.test.mjs scripts/road-graph.test.mjs scripts/worker-simulation.test.mjs"
+    "test": "node --test scripts/save-system.test.mjs scripts/road-graph.test.mjs scripts/worker-simulation.test.mjs scripts/stairs.test.mjs scripts/npc-doors.test.mjs scripts/fireplace.test.mjs scripts/cabin-blueprint.test.mjs"
   },
   "dependencies": {
     "@dimforge/rapier3d-compat": "^0.20.0",

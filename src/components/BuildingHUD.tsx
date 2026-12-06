@@ -1,6 +1,6 @@
 import { t, useLang, localName } from '../i18n/i18n';
 import type { TKey } from '../i18n/en';
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   LayoutGrid,
   Square,
@@ -33,11 +33,18 @@ import {
   LampCeiling,
   Warehouse,
   Landmark,
+  Flame,
+  BrickWall,
+  X,
+  ScrollText,
+  FilePlus2,
 } from 'lucide-react';
 import { BuildingPieceType, BuildingTelemetry, DormerAction, HouseRoofKind, PieceCategory } from '../building/types/BuildingTypes';
 import { DORMER_STYLES } from '../building/RoofDormers';
+import { STARTER_BLUEPRINT_ID } from '../building/BuildingBlueprint';
 import { BUILDING_PIECES } from '../building/config/BuildingPiecesConfig';
 import { DEFAULT_ROOF_STYLE, ROOF_STYLES, RoofStyle } from '../building/ProceduralRoofSystem';
+import { DEFAULT_ROOF_ATTIC_FINISH, ROOF_ATTIC_FINISHES } from '../building/WallpaperCatalog';
 import { InputManager } from '../input/InputManager';
 import { AimStatus, Chip, Crosshair, ModeBar, PrimaryAction, Shelf, ShelfCard, ShelfSection, ToolButton, ToolColumn } from './buildui/BuildUI';
 
@@ -57,6 +64,10 @@ interface BuildingHUDProps {
   onToggleBuildMode: () => void;
   onTogglePaintMode?: () => void;
   onSelectPiece: (type: BuildingPieceType) => void;
+  onSelectBlueprint: (id: string) => void;
+  onStartBlueprintSelection: () => void;
+  onCancelBlueprintTool: () => void;
+  onSaveSelectedBlueprint: (name: string) => void;
   onRotatePiece: () => void;
   onToggleSnap: () => void;
   onDemolish: () => void;
@@ -67,6 +78,8 @@ interface BuildingHUDProps {
   onConfirmAll?: () => void;
   /** Restyles the selected roof and sets the style for new ones */
   onSetRoofStyle?: (style: RoofStyle) => void;
+  onSetRoofAtticFinish?: (finish: string) => void;
+  onToggleGableWindowTool?: () => void;
   /** Picks the whole-house roof tool: the next wall clicked gets that roof over its house */
   onSelectHouseRoofTool?: (kind: HouseRoofKind) => void;
   /** Dormer panel of the selected roof */
@@ -279,21 +292,21 @@ const PIECE_ITEMS: PieceItemConfig[] = [
     category: PieceCategory.STAIRS,
     slot: 1,
     icon: <TrendingUp className="w-5 h-5" />,
-    dimBadge: '2x2м (В: 2м)',
+    dimBadge: '2×4 м · ↑ 2 м',
   },
   {
     type: BuildingPieceType.WOOD_STAIRS_2X1,
     category: PieceCategory.STAIRS,
     slot: 2,
     icon: <TrendingUp className="w-5 h-5" />,
-    dimBadge: '2x1м (В: 1м)',
+    dimBadge: '2×2 м · ↑ 1 м',
   },
   {
     type: BuildingPieceType.WOOD_STAIRS_2X3,
     category: PieceCategory.STAIRS,
     slot: 3,
     icon: <TrendingUp className="w-5 h-5" />,
-    dimBadge: '2x3м (В: 3м)',
+    dimBadge: '2×4 м · ↑ 3 м',
   },
 
   // Roofs (Sims 4 Procedural System - Gable, Hip & Shed)
@@ -380,7 +393,21 @@ const PIECE_ITEMS: PieceItemConfig[] = [
     category: PieceCategory.RAILINGS,
     slot: 4,
     icon: <TrendingUp className="w-5 h-5" />,
-    dimBadge: '2х2м (Сходи)',
+    dimBadge: '↑ 2 м',
+  },
+  {
+    type: BuildingPieceType.WOOD_STAIR_RAILING_2X1,
+    category: PieceCategory.RAILINGS,
+    slot: 5,
+    icon: <TrendingUp className="w-5 h-5" />,
+    dimBadge: '↑ 1 м',
+  },
+  {
+    type: BuildingPieceType.WOOD_STAIR_RAILING_2X3,
+    category: PieceCategory.RAILINGS,
+    slot: 6,
+    icon: <TrendingUp className="w-5 h-5" />,
+    dimBadge: '↑ 3 м',
   },
 
   // Greenhouse (glasshouse)
@@ -428,6 +455,8 @@ const PIECE_ITEMS: PieceItemConfig[] = [
   },
 
   // Furniture
+  { type: BuildingPieceType.ROOF_STONE_CHIMNEY, category: PieceCategory.ROOFS, icon: <BrickWall className="w-5 h-5" />, dimBadge: '0.9×0.8 м' },
+  { type: BuildingPieceType.FURN_STONE_FIREPLACE, category: PieceCategory.FURNITURE, icon: <Flame className="w-5 h-5" />, dimBadge: '1.9×1.9 м' },
   { type: BuildingPieceType.FURN_DINING_TABLE, category: PieceCategory.FURNITURE, icon: <Table2 className="w-5 h-5" />, dimBadge: '1.6×0.9м' },
   { type: BuildingPieceType.FURN_COFFEE_TABLE, category: PieceCategory.FURNITURE, icon: <Table2 className="w-4 h-4" />, dimBadge: '1.0×0.6м' },
   { type: BuildingPieceType.FURN_WOOD_CHAIR, category: PieceCategory.FURNITURE, icon: <Armchair className="w-4 h-4" />, dimBadge: 'Стілець' },
@@ -460,11 +489,51 @@ const CATEGORY_TABS: { id: PieceCategory | 'ALL'; name: string; icon: React.Reac
 
 const CARD_LABEL = 'text-[9px] font-bold leading-[1.15] text-center px-1 w-full line-clamp-2 break-words';
 
+function BlueprintNameForm({ count, onSave, onCancel }: { count: number; onSave(name: string): void; onCancel(): void }) {
+  const [name, setName] = useState('');
+  return (
+    <form
+      className="flex flex-wrap items-center gap-2 px-1 text-xs"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (name.trim()) onSave(name);
+      }}
+      onKeyDown={(event) => {
+        event.stopPropagation();
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          onCancel();
+        }
+      }}
+    >
+      <label className="flex min-w-32 flex-1 items-center gap-2 text-[#7a5a35]">
+        <span className="shrink-0">{t('build.blueprint.count', { count })}</span>
+        <input
+          className="min-w-0 flex-1 rounded-lg border border-[#e9dcc3] bg-white px-2 py-1.5 text-[#4a3b2a]"
+          autoFocus
+          aria-label={t('build.blueprint.name')}
+          placeholder={t('build.blueprint.name')}
+          value={name}
+          maxLength={48}
+          onChange={event => setName(event.target.value)}
+        />
+      </label>
+      <button type="submit" disabled={!name.trim()} className="rounded-lg bg-amber-500 px-3 py-1.5 font-bold text-white disabled:opacity-50">
+        {t('build.blueprint.save')}
+      </button>
+    </form>
+  );
+}
+
 export const BuildingHUD: React.FC<BuildingHUDProps> = ({
   telemetry,
   onToggleBuildMode,
   onTogglePaintMode,
   onSelectPiece,
+  onSelectBlueprint,
+  onStartBlueprintSelection,
+  onCancelBlueprintTool,
+  onSaveSelectedBlueprint,
   onRotatePiece,
   onToggleSnap,
   onDemolish,
@@ -472,12 +541,14 @@ export const BuildingHUD: React.FC<BuildingHUDProps> = ({
   onConfirmWalls,
   onConfirmAll,
   onSetRoofStyle,
+  onSetRoofAtticFinish,
+  onToggleGableWindowTool,
   onSelectHouseRoofTool,
   onDormerAction,
 }) => {
-  useLang();
+  const lang = useLang();
   const { selectedPieceType, snappingEnabled, isValidPlacement, aimingAtPieceId } = telemetry;
-  const [activeCategory, setActiveCategory] = useState<PieceCategory | 'ALL'>('ALL');
+  const [activeCategory, setActiveCategory] = useState<PieceCategory | 'ALL' | 'BLUEPRINTS'>('ALL');
   const [open, setOpen] = useState(true);
   const roofStyle = telemetry.currentRoofStyle ?? DEFAULT_ROOF_STYLE;
   const touch = typeof document !== 'undefined' && document.documentElement.classList.contains('touch-ui');
@@ -488,26 +559,48 @@ export const BuildingHUD: React.FC<BuildingHUDProps> = ({
   );
   const unconfirmed =
     (telemetry.unconfirmedWallsCount ?? 0) + (telemetry.unconfirmedFloorsCount ?? 0) + (telemetry.unconfirmedFoundationsCount ?? 0);
-  const inHand = !!selectedPieceType || !!telemetry.houseRoofTool || !!telemetry.dormer?.tool;
+  const { activeBlueprintId, savedBlueprints, blueprintSelectionStage } = telemetry;
+  const blueprintSelected = !!activeBlueprintId;
+  const namingBlueprint = blueprintSelectionStage === 'name';
+  const blueprintName = activeBlueprintId === STARTER_BLUEPRINT_ID
+    ? t('build.blueprint.cabin')
+    : savedBlueprints?.find(blueprint => blueprint.id === activeBlueprintId)?.name;
+  useEffect(() => {
+    if (namingBlueprint) setOpen(true);
+  }, [namingBlueprint]);
+  const inHand = blueprintSelected || !!selectedPieceType || !!telemetry.houseRoofTool || !!telemetry.dormer?.tool || !!telemetry.gableWindowTool;
   const selectedItem = PIECE_ITEMS.find((i) => i.type === selectedPieceType);
 
   // One line under the crosshair about what is aimed at
   let status: { tone: 'ok' | 'bad' | 'info'; text: string; icon?: React.ReactNode };
-  if (telemetry.houseRoofTool) status = { tone: 'info', text: t('bui.houseRoof'), icon: <Home className="w-3.5 h-3.5" /> };
-  else if (selectedPieceType)
+  if (blueprintSelectionStage) status = {
+    tone: telemetry.blueprintCanMark ? 'ok' : 'info',
+    text: namingBlueprint ? t('build.blueprint.name')
+      : telemetry.placementReason ?? t('build.blueprint.outlineReady'),
+  };
+  else if (telemetry.houseRoofTool) status = { tone: 'info', text: t('bui.houseRoof'), icon: <Home className="w-3.5 h-3.5" /> };
+  else if (telemetry.gableWindowTool) status = { tone: 'info', text: t('build.gableWindow.aim') };
+  else if (selectedPieceType || blueprintSelected)
     status = isValidPlacement
-      ? { tone: 'ok', text: t('bui.ready'), icon: <CheckCircle2 className="w-3.5 h-3.5" /> }
+      ? { tone: 'ok', text: t(blueprintSelected ? 'build.blueprint.ready' : 'bui.ready'), icon: <CheckCircle2 className="w-3.5 h-3.5" /> }
       : { tone: 'bad', text: telemetry.placementReason || t('build.blocked'), icon: <AlertCircle className="w-3.5 h-3.5" /> };
   else if (telemetry.selectedWallId) status = { tone: 'info', text: t('bui.selected') };
   else if (aimingAtPieceId) status = { tone: 'bad', text: t(touch ? 'bui.targetTouch' : 'bui.target'), icon: <Trash2 className="w-3.5 h-3.5" /> };
   else status = { tone: 'info', text: t('bui.pickPiece') };
 
   const showRoofStyles =
-    activeCategory === PieceCategory.ROOFS || (!!selectedPieceType && selectedPieceType.startsWith('ROOF_')) || !!telemetry.isRoofSelected;
+    activeCategory === PieceCategory.ROOFS || (!!selectedPieceType && selectedPieceType.startsWith('ROOF_')) || !!telemetry.isRoofSelected || !!telemetry.houseRoofTool;
 
   const sectionTitle = 'font-bold text-[#a08d70] uppercase tracking-wider text-[10px] mr-1';
   const extra = (
     <>
+      {namingBlueprint && (
+        <BlueprintNameForm
+          count={telemetry.blueprintDraftSize ?? 0}
+          onSave={onSaveSelectedBlueprint}
+          onCancel={onCancelBlueprintTool}
+        />
+      )}
       {showRoofStyles && onSetRoofStyle && (
         <ShelfSection>
           <div className="flex items-center gap-1.5 flex-wrap">
@@ -518,6 +611,34 @@ export const BuildingHUD: React.FC<BuildingHUDProps> = ({
                 {t(`build.roofStyle.${style}`)}
               </Chip>
             ))}
+          </div>
+        </ShelfSection>
+      )}
+      {showRoofStyles && onSetRoofAtticFinish && (
+        <ShelfSection>
+          <label className="flex items-center gap-2">
+            <span className={sectionTitle}>{t('build.roofAtticFinish')}</span>
+            <select
+              className="min-w-0 rounded-md border border-[#ded1b8] bg-[#fffaf0] px-2 py-1 text-xs text-[#584629]"
+              value={telemetry.currentRoofAtticFinish ?? DEFAULT_ROOF_ATTIC_FINISH}
+              onChange={(event) => onSetRoofAtticFinish(event.target.value)}
+            >
+              {ROOF_ATTIC_FINISHES.map((finish) => (
+                <option key={finish.id} value={finish.id}>
+                  {lang === 'uk' ? finish.ukrainianName : finish.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        </ShelfSection>
+      )}
+      {telemetry.canPlaceGableWindow && onToggleGableWindowTool && (
+        <ShelfSection>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <Chip active={telemetry.gableWindowTool} onClick={onToggleGableWindowTool}>
+              {t(telemetry.gableWindowTool ? 'build.gableWindow.done' : 'build.gableWindow.tool')}
+            </Chip>
+            {telemetry.gableWindowTool && <span className="text-[#a08d70]">{t('build.gableWindow.hint')}</span>}
           </div>
         </ShelfSection>
       )}
@@ -587,30 +708,53 @@ export const BuildingHUD: React.FC<BuildingHUDProps> = ({
       </AimStatus>
 
       <ToolColumn>
-        <ToolButton label={t('bui.rotate')} hotkey="R" onClick={onRotatePiece}>
+        <ToolButton label={t('bui.rotate')} hotkey="R" disabled={!!blueprintSelectionStage} onClick={onRotatePiece}>
           <RotateCw className="w-5 h-5" />
         </ToolButton>
-        <ToolButton label={t('bui.snap')} hotkey="V" active={snappingEnabled} onClick={onToggleSnap}>
+        <ToolButton label={t('bui.snap')} hotkey="V" active={snappingEnabled && !blueprintSelected} disabled={blueprintSelected || !!blueprintSelectionStage} onClick={onToggleSnap}>
           <Magnet className="w-5 h-5" />
         </ToolButton>
-        <ToolButton label={t('bui.demolish')} hotkey="X" tone="danger" disabled={!aimingAtPieceId} onClick={onDemolish}>
-          <Trash2 className="w-5 h-5" />
-        </ToolButton>
+        {blueprintSelected || blueprintSelectionStage ? (
+          <ToolButton label={t('build.blueprint.cancel')} hotkey="Esc" onClick={onCancelBlueprintTool}>
+            <X className="w-5 h-5" />
+          </ToolButton>
+        ) : (
+          <ToolButton label={t('bui.demolish')} hotkey="X" tone="danger" disabled={!aimingAtPieceId} onClick={onDemolish}>
+            <Trash2 className="w-5 h-5" />
+          </ToolButton>
+        )}
       </ToolColumn>
 
-      <PrimaryAction label={t('bui.place')} disabled={!inHand || (!!selectedPieceType && !isValidPlacement)} onPress={onPlace}>
-        <Hammer className="w-7 h-7" />
-      </PrimaryAction>
+      {!namingBlueprint && (
+        <PrimaryAction
+          label={t(blueprintSelectionStage ? 'build.blueprint.chooseHouse' : 'bui.place')}
+          disabled={blueprintSelectionStage ? !telemetry.blueprintCanMark : !inHand || ((!!selectedPieceType || blueprintSelected) && !isValidPlacement)}
+          onPress={onPlace}
+        >
+          {blueprintSelectionStage ? <FilePlus2 className="w-6 h-6" /> : <Hammer className="w-7 h-7" />}
+        </PrimaryAction>
+      )}
 
       <Shelf
-        tabs={CATEGORY_TABS.map((tab) => ({ id: tab.id, label: t(tab.name as TKey), icon: tab.icon }))}
+        tabs={[
+          { id: 'BLUEPRINTS', label: t('build.blueprint.tab'), icon: <ScrollText className="w-3.5 h-3.5" /> },
+          ...CATEGORY_TABS.map((tab) => ({ id: tab.id, label: t(tab.name as TKey), icon: tab.icon })),
+        ]}
         active={activeCategory}
-        onTab={(id) => setActiveCategory(id as PieceCategory | 'ALL')}
+        onTab={(id) => {
+          if (id !== 'BLUEPRINTS' && blueprintSelectionStage) onCancelBlueprintTool();
+          setActiveCategory(id as typeof activeCategory);
+        }}
         open={open}
         onToggle={() => setOpen((v) => !v)}
         extra={extra}
         current={
-          selectedItem && (
+          blueprintSelected ? (
+            <span className="shrink-0 hidden sm:flex items-center gap-1.5 h-9 px-3 rounded-full bg-amber-100 text-xs font-bold text-[#7a5a35]">
+              <Home className="w-4 h-4" />
+              <span className="truncate max-w-[12rem]">{blueprintName}</span>
+            </span>
+          ) : selectedItem && (
             <span className="shrink-0 hidden sm:flex items-center gap-1.5 h-9 px-3 rounded-full bg-amber-100 text-xs font-bold text-[#7a5a35] [&_svg]:w-4 [&_svg]:h-4">
               {selectedItem.icon}
               <span className="truncate max-w-[12rem]">{localName(BUILDING_PIECES[selectedItem.type])}</span>
@@ -618,6 +762,28 @@ export const BuildingHUD: React.FC<BuildingHUDProps> = ({
           )
         }
       >
+        {activeCategory === 'BLUEPRINTS' && (
+          <>
+            <ShelfCard accent selected={!!blueprintSelectionStage} title={t('build.blueprint.capture')} onClick={onStartBlueprintSelection}>
+              <FilePlus2 className="w-6 h-6 text-amber-700 mt-1" />
+              <span className={CARD_LABEL}>{t('build.blueprint.capture')}</span>
+            </ShelfCard>
+            <ShelfCard
+              accent selected={activeBlueprintId === STARTER_BLUEPRINT_ID}
+              title={t('build.blueprint.cabin')} onClick={() => onSelectBlueprint(STARTER_BLUEPRINT_ID)}
+            >
+              <Home className="w-6 h-6 text-amber-700 mt-1" />
+              <span className={CARD_LABEL}>{t('build.blueprint.cabin')}</span>
+              <span className="text-[9px] text-[#7a5a35]">4 × 4 m</span>
+            </ShelfCard>
+            {savedBlueprints?.map(({ id, name }) => (
+              <ShelfCard key={id} selected={activeBlueprintId === id} title={name} onClick={() => onSelectBlueprint(id)}>
+                <Home className="w-6 h-6 text-[#7a5a35] mt-1" />
+                <span className={CARD_LABEL}>{name}</span>
+              </ShelfCard>
+            ))}
+          </>
+        )}
         {filteredPieces.map((item) => {
           const def = BUILDING_PIECES[item.type];
           return (

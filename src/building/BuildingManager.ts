@@ -1,4 +1,5 @@
-import { BAY_EAVE_Y, BAY_RIDGE_X, BAY_FOOTPRINT } from './config/BuildingConstants';
+import { BAY_EAVE_Y, BAY_RIDGE_X, BAY_FOOTPRINT, RECTANGULAR_WINDOW_FRAME } from './config/BuildingConstants';
+import { STAIR_RAIL_HEIGHT, STAIR_RAIL_WIDTH, STAIR_WIDTH, stairFlight, stairRailing, stairSlopeHull } from './config/StairDimensions';
 import * as THREE from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
 import type { HouseRoofKind } from './types/BuildingTypes';
@@ -21,6 +22,8 @@ import {
   getWallSize,
   pieceTraits,
 } from './types/BuildingTypes';
+import { CABIN_FRAME } from './CabinBlueprint';
+import type { BlueprintPart } from './BuildingBlueprint';
 import { GreenhouseBatch } from './GreenhouseBatch';
 import { setGlassSheltered } from '../scene/GlassMatcap';
 import { houseRoofRects } from './RoofFootprint';
@@ -36,7 +39,9 @@ import { outlineFillKind, OutlineFillKind, floorTileUnderWall, planCeiling, CEIL
 import { isSolidWallPiece as isSolidWall } from './types/BuildingTypes';
 import type { TKey } from '../i18n/en';
 import { dressRoof, resetRoofAtticTile } from './RoofDressing';
+import { DEFAULT_ROOF_ATTIC_FINISH, normalizeRoofAtticFinish } from './WallpaperCatalog';
 import { solveBaseRoofShape } from './RoofGeometry';
+import { fitGableWindow, pickGable } from './GableWindows';
 import { DORMER_SNAP, layOutDormers, pickRoofTop, planContains, slopeOutAt, type DormerFailure, type RoofDormer } from './RoofDormers';
 import { PhysicsWorld, NPC_GHOST_COLLIDERS } from '../physics/PhysicsWorld';
 import { COLLISION_GROUPS } from '../config/constants';
@@ -49,7 +54,7 @@ import { MeshBuffers } from './continuous/MeshBuffers';
 import { ARCH_DOOR_HINGE_X, doorwayClearance } from './OpeningContour';
 import { getArchedDoorFrame, getArchedDoorPanelCollider } from './config/meshes/OpeningGeometry';
 import { WallPaintingSystem, WallCellHitInfo, PaintChangeScope } from './WallPaintingSystem';
-import { computeFlippedWalls } from './WallSides';
+import { computeFlippedWalls, isWindowFrameFlipped } from './WallSides';
 import { setWallPieceFlipped } from './config/DefaultWallMaterials';
 import { isFurniturePiece } from './furniture/FurnitureCatalog';
 import { exportBuildingScene, importBuildingScene, downloadBuildingSceneAsJson } from './BuildingSerialization';
@@ -150,11 +155,9 @@ export class BuildingManager {
   // flushPendingRegeneration() (called from the game loop) does the actual rebuild.
   /** `revision` the outer/inner wall sides were last worked out for */
   private wallSidesRevision = -1;
-  /** `revision` the roofs' frontons last matched their walls for; paint changes force a re-check */
-  private roofDressingRevision = -1;
-  private roofDressingDirty = false;
   /** Shingle style new roofs get */
   public defaultRoofStyle: RoofStyle = DEFAULT_ROOF_STYLE;
+  public defaultRoofAtticFinish = DEFAULT_ROOF_ATTIC_FINISH;
 
   // Greenhouse pieces are merged per chunk into a few shared meshes (see GreenhouseBatch);
   // "live" ones (a roof whose resize arrows are being dragged) stay as their own mesh meanwhile.
@@ -230,7 +233,6 @@ export class BuildingManager {
   private markPaintDirty(changed: PaintChangeScope): void {
     this.continuousWallSystem.repaint(changed.pieceIds);
     this.houseLod.invalidateShells(changed.pieceIds);
-    this.roofDressingDirty = true; // frontons follow the outer finish of their walls
   }
 
   /** Rebuilds the baked chunks marked dirty since the last call. Cheap no-op when nothing changed. */
@@ -245,7 +247,6 @@ export class BuildingManager {
       }
     }
     this.continuousWallSystem.flush();
-    this.updateRoofDressing();
     if (this.dirtyGreenhouse) {
       this.dirtyGreenhouse = false;
       this.greenhouseBatch.rebuild(this.pieces.values(), (id) => this.liveGreenhouseIds.has(id));
@@ -272,17 +273,8 @@ export class BuildingManager {
     }
   }
 
-  private updateRoofDressing(): void {
-    if (this.roofDressingRevision === this.revision && !this.roofDressingDirty) return;
-    this.roofDressingRevision = this.revision;
-    this.roofDressingDirty = false;
-    for (const piece of this.pieces.values()) {
-      if (isProceduralRoofPiece(piece.type)) this.dressRoof(piece);
-    }
-  }
-
   private dressRoof(piece: BuiltPiece): void {
-    if (dressRoof(piece, this.wallPaintingSystem, (c, r) => this.getPiecesNear(c, r))) {
+    if (dressRoof(piece, this.wallPaintingSystem)) {
       this.staticBatch.markPiece(piece);
       this.houseLod.invalidateShells([piece.id]);
     }
@@ -454,6 +446,14 @@ export class BuildingManager {
     return true;
   }
 
+  public setRoofAtticFinish(pieceId: string, finish: string): boolean {
+    const piece = this.pieces.get(pieceId);
+    if (!piece || !isProceduralRoofPiece(piece.type) || isGlassRoofPiece(piece.type)) return false;
+    piece.roofAtticFinish = normalizeRoofAtticFinish(finish);
+    this.dressRoof(piece);
+    return true;
+  }
+
   /**
    * Works out which side of every wall faces outdoors whenever the building changed, and re-skins the
    * walls whose outer side moved (siding outside, wainscoting inside).
@@ -461,7 +461,8 @@ export class BuildingManager {
   private updateWallSides(): void {
     if (this.wallSidesRevision === this.revision) return;
     this.wallSidesRevision = this.revision;
-    const flipped = computeFlippedWalls(this.getAllPieces(), (c, r) => this.getPiecesNear(c, r));
+    const pieces = this.getAllPieces();
+    const flipped = computeFlippedWalls(pieces, (c, r) => this.getPiecesNear(c, r));
     const changed = this.wallPaintingSystem.setFlippedWalls(flipped);
     if (changed.length) this.houseLod.invalidateShells(changed);
     for (const id of changed) {
@@ -470,6 +471,20 @@ export class BuildingManager {
       setWallPieceFlipped(piece.meshGroup, flipped.has(id));
       if (piece.isConfirmed) this.continuousWallSystem.repaint([id]);
     }
+    const turnedWindows: string[] = [];
+    for (const piece of pieces) {
+      const frame = piece.meshGroup.getObjectByName(RECTANGULAR_WINDOW_FRAME);
+      if (!frame) continue;
+      const wallCandidates = this.getPiecesNear(piece.position, 5);
+      const yaw = isWindowFrameFlipped(piece, wallCandidates, flipped) ? Math.PI : 0;
+      if (frame.rotation.y === yaw) continue;
+      frame.rotation.y = yaw;
+      frame.updateMatrix();
+      frame.updateMatrixWorld(true);
+      this.staticBatch.markPiece(piece);
+      turnedWindows.push(piece.id);
+    }
+    if (turnedWindows.length) this.houseLod.invalidateShells(turnedWindows);
   }
 
   /**
@@ -495,6 +510,9 @@ export class BuildingManager {
       }
     }
     if (sourcePiece.roofStyle && targetPiece.roofConfig) this.setRoofStyle(targetPieceId, sourcePiece.roofStyle);
+    if (sourcePiece.roofConfig && targetPiece.roofConfig) {
+      this.setRoofAtticFinish(targetPieceId, sourcePiece.roofAtticFinish ?? DEFAULT_ROOF_ATTIC_FINISH);
+    }
 
     const copiedWallpapers = this.wallPaintingSystem.copyPieceStyle(sourcePieceId, targetPieceId);
     if (copiedWallpapers) {
@@ -556,7 +574,8 @@ export class BuildingManager {
     position: THREE.Vector3,
     quaternion: THREE.Quaternion,
     customId?: string,
-    skipAudioParticles: boolean = false
+    skipAudioParticles: boolean = false,
+    fromSave: boolean = false,
   ): BuiltPiece | null {
     if (!this.physics.isInitialized()) return null;
 
@@ -564,7 +583,7 @@ export class BuildingManager {
     if (!pieceDef) return null;
 
     // Reject placement if the piece would penetrate below the construction platform surface
-    if (isPieceBelowSurface(type, position, quaternion)) {
+    if (!fromSave && isPieceBelowSurface(type, position, quaternion)) {
       return null;
     }
 
@@ -632,6 +651,7 @@ export class BuildingManager {
       worldBoundingBox,
       roofConfig: isProceduralRoofPiece(type) ? getDefaultRoofConfig(type) : undefined,
       roofStyle: isProceduralRoofPiece(type) && !isGlassRoofPiece(type) ? this.defaultRoofStyle : undefined,
+      roofAtticFinish: isProceduralRoofPiece(type) && !isGlassRoofPiece(type) ? this.defaultRoofAtticFinish : undefined,
     };
 
     this.pieces.set(id, builtPiece);
@@ -771,6 +791,33 @@ export class BuildingManager {
   private roofCfg(piece: BuiltPiece): ProceduralRoofConfig {
     if (!piece.roofConfig) piece.roofConfig = getDefaultRoofConfig(piece.type) as ProceduralRoofConfig;
     return piece.roofConfig;
+  }
+
+  public hasRoofGables(piece: BuiltPiece): boolean {
+    const cfg = piece.roofConfig;
+    return cfg?.roofType === 'gable' && solveBaseRoofShape(cfg).attic.some((wall) => wall.gableId !== undefined);
+  }
+
+  public toggleGableWindow(pieceId: string, rayOrigin: THREE.Vector3, rayDir: THREE.Vector3): 'added' | 'removed' | 'noFit' | null {
+    const piece = this.shingleRoof(pieceId);
+    const cfg = piece?.roofConfig;
+    if (!piece || cfg?.roofType !== 'gable') return null;
+    const inverse = piece.quaternion.clone().invert();
+    const origin = rayOrigin.clone().sub(piece.position).applyQuaternion(inverse);
+    const direction = rayDir.clone().applyQuaternion(inverse).normalize();
+    const shape = solveBaseRoofShape(cfg);
+    const top = pickRoofTop(shape.top, origin, direction);
+    const maxDistance = top ? Math.min(25, top.distanceTo(origin)) : 25;
+    const wall = pickGable(shape, new THREE.Ray(origin, direction), maxDistance);
+    if (wall?.gableId === undefined) return null;
+
+    const ids = cfg.gableWindows ?? [];
+    const removing = ids.includes(wall.gableId);
+    if (!removing && !fitGableWindow(wall)) return 'noFit';
+    const next = removing ? ids.filter((id) => id !== wall.gableId) : [...ids, wall.gableId];
+    this.updateRoofConfig(pieceId, { gableWindows: next.length ? next : undefined });
+    this.houseLod.invalidateShells([pieceId]);
+    return removing ? 'removed' : 'added';
   }
 
   public getRoofDormers(pieceId: string): RoofDormer[] {
@@ -1146,7 +1193,7 @@ export class BuildingManager {
    * (matches the frame colliders in rebuildDoorPhysicsCollider).
    */
   public getDoorOpenings(): {
-    id: string; x: number; y: number; z: number; nx: number; nz: number; half: number; body: RAPIER.RigidBody | null; swing: number; reach: number;
+    id: string; x: number; y: number; z: number; nx: number; nz: number; half: number; body: RAPIER.RigidBody | null; closedLeaf?: number;
   }[] {
     const out = [];
     for (const piece of this.pieces.values()) {
@@ -1166,10 +1213,7 @@ export class BuildingManager {
         nz: n.z,
         half,
         body: piece.staticBody ?? null,
-        // Swing multiplier 1 puts the open leaves on the door's -Z side (see rebuildDoorPhysicsCollider)
-        swing: piece.isOpen ? -(piece.lastSwingMultiplier || 1) : 0,
-        // Leaf length: one leaf spans the opening, a double door's two leaves half of it each
-        reach: isDouble ? half : half * 2,
+        closedLeaf: piece.isOpen ? undefined : piece.staticCollider?.handle,
       });
     }
     return out;
@@ -1652,7 +1696,7 @@ export class BuildingManager {
   /**
    * Demolishes an existing piece, releasing resources and physics colliders.
    */
-  public demolishPiece(id: string): boolean {
+  public demolishPiece(id: string, silent = false): boolean {
     const piece = this.pieces.get(id);
     if (!piece) return false;
 
@@ -1690,11 +1734,10 @@ export class BuildingManager {
     this.revision++;
     if (pieceTraits(piece.type)?.kind === 'roof' || piece.type === BuildingPieceType.WOOD_WALL_WINDOW_BAY) this.roofMapRevision++;
 
-    // 4. Sound & Particles
-    const isWood = piece.type !== BuildingPieceType.STONE_FOUNDATION_2X2;
-    audioEngine.at(piece.position, 4).playBuildDemolish();
-    if (this.particleManager) {
-      this.particleManager.emitBuildPuff(piece.position, isWood);
+    if (!silent) {
+      const isWood = piece.type !== BuildingPieceType.STONE_FOUNDATION_2X2;
+      audioEngine.at(piece.position, 4).playBuildDemolish();
+      this.particleManager?.emitBuildPuff(piece.position, isWood);
     }
 
     this.pieces.delete(id);
@@ -1783,8 +1826,21 @@ export class BuildingManager {
 
     let colliderDesc: RAPIER.ColliderDesc;
 
-    // Furniture: one box matching the visual mesh bounds (pivot is the box centre)
-    if (isFurniturePiece(type)) {
+    const flight = stairFlight(type);
+    const railing = stairRailing(type);
+    if (flight || railing) {
+      const points = flight
+        ? stairSlopeHull(flight, STAIR_WIDTH, -0.12, 0)
+        : stairSlopeHull(railing!, STAIR_RAIL_WIDTH, -0.025, STAIR_RAIL_HEIGHT + 0.0275);
+      colliderDesc = this.physics.rapier.ColliderDesc.convexHull(points)!
+        .setFriction(0.7)
+        .setRestitution(0)
+        .setCollisionGroups(colGroup);
+      return this.physics.createStaticCollider(colliderDesc, body);
+    }
+
+    // Freestanding furniture and the chimney use a single box centred on the visual pivot.
+    if (isFurniturePiece(type) || type === BuildingPieceType.ROOF_STONE_CHIMNEY) {
       const size = getPieceMeshTemplate(type).boundingBox.getSize(new THREE.Vector3());
       colliderDesc = this.physics.rapier.ColliderDesc.cuboid(size.x / 2, size.y / 2, size.z / 2)
         .setFriction(0.6)
@@ -1911,44 +1967,6 @@ export class BuildingManager {
       case BuildingPieceType.WOOD_WALL_WINDOW_2X4: {
         colliderDesc = this.physics.rapier.ColliderDesc.cuboid(HALF_SIZE, 2.0, WALL_THICKNESS / 2.0)
           .setFriction(0.6)
-          .setRestitution(0.0)
-          .setCollisionGroups(colGroup);
-        break;
-      }
-
-      case BuildingPieceType.WOOD_STAIRS_2X2: {
-        // Tilted smooth ramp collider matching the step slope (rising from -Z/-Y to +Z/+Y)
-        // This allows character controller to walk up and down fluidly without catching on step edges!
-        const rampLength = Math.sqrt(MODULE_SIZE * MODULE_SIZE + MODULE_SIZE * MODULE_SIZE);
-        const rampQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 4);
-        colliderDesc = this.physics.rapier.ColliderDesc.cuboid(HALF_SIZE, 0.08, rampLength / 2.0)
-          .setRotation({ x: rampQuat.x, y: rampQuat.y, z: rampQuat.z, w: rampQuat.w })
-          .setFriction(0.7)
-          .setRestitution(0.0)
-          .setCollisionGroups(colGroup);
-        break;
-      }
-
-      case BuildingPieceType.WOOD_STAIRS_2X1: {
-        // Tilted smooth ramp collider for 1-unit high stairs (atan2(1, 2) ≈ 26.565°)
-        const rampLength = Math.sqrt(MODULE_SIZE * MODULE_SIZE + 1.0 * 1.0);
-        const rampAngle = Math.atan2(1.0, MODULE_SIZE);
-        const rampQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -rampAngle);
-        colliderDesc = this.physics.rapier.ColliderDesc.cuboid(HALF_SIZE, 0.08, rampLength / 2.0)
-          .setRotation({ x: rampQuat.x, y: rampQuat.y, z: rampQuat.z, w: rampQuat.w })
-          .setFriction(0.7)
-          .setRestitution(0.0)
-          .setCollisionGroups(colGroup);
-        break;
-      }
-
-      case BuildingPieceType.WOOD_STAIRS_2X3: {
-        // Tilted smooth ramp collider matching 3m height / 3m length at 45° slope (same angle as 2x2)
-        const rampLength = Math.sqrt(3.0 * 3.0 + 3.0 * 3.0);
-        const rampQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 4);
-        colliderDesc = this.physics.rapier.ColliderDesc.cuboid(HALF_SIZE, 0.08, rampLength / 2.0)
-          .setRotation({ x: rampQuat.x, y: rampQuat.y, z: rampQuat.z, w: rampQuat.w })
-          .setFriction(0.7)
           .setRestitution(0.0)
           .setCollisionGroups(colGroup);
         break;
@@ -2081,20 +2099,6 @@ export class BuildingManager {
         break;
       }
 
-      case BuildingPieceType.WOOD_STAIR_RAILING_2X2: {
-        // 45-degree sloped barrier along stair slope (rises from -Z/-Y to +Z/+Y)
-        const rampLength = Math.sqrt(MODULE_SIZE * MODULE_SIZE + MODULE_SIZE * MODULE_SIZE);
-        const rampQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 4);
-        colliderDesc = this.physics.rapier.ColliderDesc.cuboid(0.06, 0.475, rampLength / 2.0)
-          .setTranslation(0, 0.55, 0)
-          .setRotation({ x: rampQuat.x, y: rampQuat.y, z: rampQuat.z, w: rampQuat.w })
-          .setFriction(0.6)
-          .setRestitution(0.0)
-          .setCollisionGroups(colGroup);
-        break;
-      }
-
-
       default: {
         colliderDesc = this.physics.rapier.ColliderDesc.cuboid(HALF_SIZE, HALF_SIZE, HALF_SIZE)
           .setCollisionGroups(colGroup);
@@ -2108,127 +2112,44 @@ export class BuildingManager {
    * Spawns a starter Norse longhouse foundation and frame at given coordinates.
    */
   public spawnStarterVikingCabin(origin: THREE.Vector3): BuiltPiece[] {
+    return this.placeBlueprint(CABIN_FRAME, origin, new THREE.Quaternion());
+  }
+
+  public placeBlueprint(
+    parts: readonly BlueprintPart[],
+    origin: THREE.Vector3,
+    rotation: THREE.Quaternion,
+    wallPainting?: Record<string, string>,
+  ): BuiltPiece[] {
+    const transforms = parts.map(part => ({
+      ...part,
+      position: part.position.clone().applyQuaternion(rotation).add(origin),
+      rotation: part.rotation.clone().premultiply(rotation),
+    }));
+    if (!this.physics.isInitialized() || transforms.some(part => isPieceBelowSurface(part.type, part.position, part.rotation))) return [];
+
     const placed: BuiltPiece[] = [];
-    let failed = false;
-    const place = (type: BuildingPieceType, position: THREE.Vector3, rotation: THREE.Quaternion) => {
-      if (failed) return;
-      const piece = this.placePiece(type, position, rotation, undefined, true);
-      if (piece) placed.push(piece);
-      else failed = true;
-    };
-    const rot0 = new THREE.Quaternion();
-    const rot90 = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2);
-    const rot180 = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI);
-    const rot270 = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), -Math.PI / 2);
-
-    // 2x2 Floor Grid (4 tiles = 4m x 4m)
-    for (let x = -1; x <= 1; x += 2) {
-      for (let z = -1; z <= 1; z += 2) {
-        place(
-          BuildingPieceType.WOOD_FLOOR_2X2,
-          new THREE.Vector3(origin.x + x * 1.0, origin.y + 0.06, origin.z + z * 1.0),
-          rot0
-        );
+    const ids = new Map<string, string>();
+    try {
+      for (const part of transforms) {
+        const piece = this.placePiece(part.type, part.position, part.rotation, undefined, true);
+        if (!piece) break;
+        placed.push(piece);
+        if (part.id) ids.set(part.id, piece.id);
+        if (part.roofConfig) this.updateRoofConfig(piece.id, structuredClone(part.roofConfig));
+        if (part.roofStyle) this.setRoofStyle(piece.id, part.roofStyle);
+        if (part.roofAtticFinish) this.setRoofAtticFinish(piece.id, part.roofAtticFinish);
       }
+      if (placed.length === transforms.length) {
+        if (wallPainting) this.wallPaintingSystem.applyBlueprintPaint(wallPainting, ids);
+        this.continuousWallSystem.confirmPieces(placed);
+        return placed;
+      }
+    } catch (error) {
+      console.warn('[BuildingManager] Cabin placement failed:', error);
     }
-
-    // Front wall with window and doorway with double door
-    place(
-      BuildingPieceType.WOOD_WALL_WINDOW_2X2,
-      new THREE.Vector3(origin.x - 1.0, origin.y + 1.0, origin.z + 2.0),
-      rot0
-    );
-    place(
-      BuildingPieceType.WOOD_WALL_DOORWAY_2X2,
-      new THREE.Vector3(origin.x + 1.0, origin.y + 1.0, origin.z + 2.0),
-      rot0
-    );
-    place(
-      BuildingPieceType.WOOD_DOOR_DOUBLE,
-      new THREE.Vector3(origin.x + 1.0, origin.y + 1.0, origin.z + 2.0),
-      rot0
-    );
-
-    // Back walls
-    place(
-      BuildingPieceType.WOOD_WALL_1X2,
-      new THREE.Vector3(origin.x - 1.5, origin.y + 1.0, origin.z - 2.0),
-      rot180
-    );
-    place(
-      BuildingPieceType.WOOD_WALL_1X2,
-      new THREE.Vector3(origin.x - 0.5, origin.y + 1.0, origin.z - 2.0),
-      rot180
-    );
-    place(
-      BuildingPieceType.WOOD_WALL_1X2,
-      new THREE.Vector3(origin.x + 0.5, origin.y + 1.0, origin.z - 2.0),
-      rot180
-    );
-    place(
-      BuildingPieceType.WOOD_WALL_1X2,
-      new THREE.Vector3(origin.x + 1.5, origin.y + 1.0, origin.z - 2.0),
-      rot180
-    );
-
-    // Left walls
-    place(
-      BuildingPieceType.WOOD_WALL_1X2,
-      new THREE.Vector3(origin.x - 2.0, origin.y + 1.0, origin.z - 1.5),
-      rot90
-    );
-    place(
-      BuildingPieceType.WOOD_WALL_1X2,
-      new THREE.Vector3(origin.x - 2.0, origin.y + 1.0, origin.z - 0.5),
-      rot90
-    );
-    place(
-      BuildingPieceType.WOOD_WALL_1X2,
-      new THREE.Vector3(origin.x - 2.0, origin.y + 1.0, origin.z + 0.5),
-      rot90
-    );
-    place(
-      BuildingPieceType.WOOD_WALL_1X2,
-      new THREE.Vector3(origin.x - 2.0, origin.y + 1.0, origin.z + 1.5),
-      rot90
-    );
-
-    // Right walls
-    place(
-      BuildingPieceType.WOOD_WALL_1X2,
-      new THREE.Vector3(origin.x + 2.0, origin.y + 1.0, origin.z - 1.5),
-      rot270
-    );
-    place(
-      BuildingPieceType.WOOD_WALL_1X2,
-      new THREE.Vector3(origin.x + 2.0, origin.y + 1.0, origin.z - 0.5),
-      rot270
-    );
-    place(
-      BuildingPieceType.WOOD_WALL_1X2,
-      new THREE.Vector3(origin.x + 2.0, origin.y + 1.0, origin.z + 0.5),
-      rot270
-    );
-    place(
-      BuildingPieceType.WOOD_WALL_1X2,
-      new THREE.Vector3(origin.x + 2.0, origin.y + 1.0, origin.z + 1.5),
-      rot270
-    );
-
-    // Procedural 2-Pitched Gable Roof crowning the starter cabin (Heartopia style)
-    place(
-      BuildingPieceType.ROOF_GABLE_4X4,
-      new THREE.Vector3(origin.x, origin.y + 2.0, origin.z),
-      rot0
-    );
-
-    if (failed) {
-      for (const piece of placed) this.demolishPiece(piece.id);
-      return [];
-    }
-    // Bake only this cabin, leaving any other pending construction untouched.
-    this.continuousWallSystem.confirmPieces(placed);
-    return placed;
+    for (const piece of placed.reverse()) this.demolishPiece(piece.id, true);
+    return [];
   }
 
   /**

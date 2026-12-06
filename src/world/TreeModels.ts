@@ -5,6 +5,7 @@ import { crownLeafTexture } from './CrownLeafTexture';
 import { loadTreeBillboards } from './TreeBillboards';
 import { addRingScallops } from './RingScallops';
 import { loadPineCrown, trunkWithCrown } from './PineCrownModel';
+import { injectPineGarland } from './PineGarlands';
 import { injectNightLights, FOLIAGE_NIGHT_LIGHTS } from './NightLighting';
 import { withVertexLightingQuality } from './VertexLightingQuality';
 import { injectWaterline } from '../scene/WaterDetails';
@@ -59,7 +60,7 @@ export const uHedgeBendCount = (bendStore.__hedgeBendCount ??= { value: 0 });
  * looking up from below the trunk showed straight through them) and leaf wind. The bush variant
  * also leans the few bushes something is pushing through; trees never pay for that loop.
  */
-function foliageMaterial(bend?: 'bush' | 'hedge', texturedCrown = false): THREE.MeshLambertMaterial {
+function foliageMaterial(bend?: 'bush' | 'hedge', texturedCrown = false, pine = false): THREE.MeshLambertMaterial {
   const mat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
   mat.onBeforeCompile = (shader) => {
     injectNightLights(shader, FOLIAGE_NIGHT_LIGHTS);
@@ -71,6 +72,7 @@ attribute float sway;
 uniform float uTreeWind;
 uniform float uLeafWind;`;
     let body = `#include <begin_vertex>
+      ${pine ? '#ifdef USE_INSTANCING_COLOR\nif (instanceColor.r <= 0.0)\n#endif' : ''}
       {
         // Each tree (instance) and each part of the crown flutters out of phase
         float ph = position.y * 0.9 + position.x * 0.7;
@@ -127,19 +129,21 @@ uniform int uBushBendCount;`;
           if (vCrownUv.z > 0.5) diffuseColor.rgb *= 0.30 + 0.92 * texture2D(tCrownLeaves, vCrownUv.xy).r;`);
     }
     shader.vertexShader = shader.vertexShader.replace('#include <common>', head).replace('#include <begin_vertex>', body);
+    if (pine) injectPineGarland(shader);
     injectSnowCover(shader);
   };
-  mat.customProgramCacheKey = () => texturedCrown ? 'tree-wind-crown-map' : bend ? `${bend}-wind-bend` : 'tree-wind';
+  mat.customProgramCacheKey = () => pine ? 'pine-wind-garland' : texturedCrown ? 'tree-wind-crown-map' : bend ? `${bend}-wind-bend` : 'tree-wind';
   return withVertexLightingQuality(mat);
 }
 
 export const TREE_MATERIAL = foliageMaterial();
+const PINE_MATERIAL = foliageMaterial(undefined, false, true);
 export const CROWN_LOD_MATERIAL = foliageMaterial(undefined, true);
 export const BUSH_MATERIAL = foliageMaterial('bush');
 const HEDGE_MATERIAL = foliageMaterial('hedge');
 /** The material a model type draws with. */
 export const foliageMaterialOf = (type: string): THREE.Material =>
-  type === HEDGE_TYPE ? HEDGE_MATERIAL : type === 'bush' ? BUSH_MATERIAL : TREE_MATERIAL;
+  type === 'tree_pine' ? PINE_MATERIAL : type === HEDGE_TYPE ? HEDGE_MATERIAL : type === 'bush' ? BUSH_MATERIAL : TREE_MATERIAL;
 /** Leaf options from the vegetation panel; seeds keep every rebuild the same tree. */
 const oakLeaves = (): CrownLeafOptions => ({
   count: veg.oakCount, spacing: veg.oakSpacing, size: veg.oakSize, offset: veg.oakOffset,

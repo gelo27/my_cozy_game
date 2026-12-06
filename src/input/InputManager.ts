@@ -33,6 +33,7 @@ export interface MovementInput {
   buildSnapToggleJustPressed: boolean;
   buildDemolishJustPressed: boolean;
   buildPlaceJustPressed: boolean;
+  buildCanvasTap?: THREE.Vector2;
   /** Shift was held on the placement click: keep the piece in hand */
   buildPlaceKeepPiece?: boolean;
   paintToggleJustPressed: boolean;
@@ -142,6 +143,8 @@ export class InputManager {
   };
 
   private cameraTouchId: number | null = null;
+  private buildTouch: { id: number; x: number; y: number; time: number } | null = null;
+  private buildCanvasTap?: THREE.Vector2;
   private lastTouchX = 0;
   private lastTouchY = 0;
 
@@ -290,6 +293,15 @@ export class InputManager {
   }
 
   private handleTouchStart = (e: TouchEvent) => {
+    if (this.isBuildMode && e.touches.length === 1) {
+      const target = e.target as HTMLElement | null;
+      const touch = e.changedTouches[0];
+      if (touch && !target?.closest('button, [role="button"], input, select, textarea, .pointer-events-auto')) {
+        this.buildTouch = { id: touch.identifier, x: touch.clientX, y: touch.clientY, time: performance.now() };
+      }
+    } else {
+      this.buildTouch = null;
+    }
     if (e.changedTouches.length > 0) {
       this.updateTouchNDC(e.changedTouches[0]);
     }
@@ -308,6 +320,11 @@ export class InputManager {
   };
 
   private handleTouchMove = (e: TouchEvent) => {
+    const start = this.buildTouch;
+    if (start && Array.from(e.changedTouches).some(touch =>
+      touch.identifier === start.id && Math.hypot(touch.clientX - start.x, touch.clientY - start.y) > 8)) {
+      this.buildTouch = null;
+    }
     if (e.changedTouches.length > 0) {
       this.updateTouchNDC(e.changedTouches[0]);
     }
@@ -328,6 +345,16 @@ export class InputManager {
   };
 
   private handleTouchEnd = (e: TouchEvent) => {
+    const start = this.buildTouch;
+    const tap = start && Array.from(e.changedTouches).find(touch => touch.identifier === start.id);
+    if (start && tap) {
+      this.buildTouch = null;
+      if (e.type === 'touchend' && this.isBuildMode && performance.now() - start.time <= 450 &&
+          Math.hypot(tap.clientX - start.x, tap.clientY - start.y) <= 8) {
+        this.updateTouchNDC(tap);
+        this.buildCanvasTap = this.mouseNDC.clone();
+      }
+    }
     if (e.changedTouches.length > 0) {
       this.updateTouchNDC(e.changedTouches[0]);
     }
@@ -379,6 +406,10 @@ export class InputManager {
   public setBuildMode(active: boolean): void {
     if (this.isBuildMode !== active) {
       this.isBuildMode = active;
+      if (!active) {
+        this.buildTouch = null;
+        this.buildCanvasTap = undefined;
+      }
       if (active) {
         this.exitPointerLock();
       } else if (!this.isPaintMode) {
@@ -539,6 +570,7 @@ export class InputManager {
       buildSnapToggleJustPressed,
       buildDemolishJustPressed,
       buildPlaceJustPressed,
+      buildCanvasTap: this.buildCanvasTap,
       buildPlaceKeepPiece: this.mouseBuildPlaceJustPressed && this.mouseBuildPlaceShift,
       paintToggleJustPressed,
       terrainToggleJustPressed,
@@ -564,6 +596,7 @@ export class InputManager {
     this.touchState.buildSnapToggleJustPressed = false;
     this.touchState.buildDemolishJustPressed = false;
     this.touchState.buildPlaceJustPressed = false;
+    this.buildCanvasTap = undefined;
     (this.touchState as any).paintToggleJustPressed = false;
     this.touchState.buildSelectSlot = undefined;
     this.mouseBuildPlaceJustPressed = false;

@@ -4,7 +4,6 @@ import type { TerrainSystem } from '../TerrainSystem';
 import { riverWorld } from './RiverWorld';
 import { WATER_DETAIL_GLSL, WATER_RIPPLE_GLSL, rippleUniforms } from '../../scene/WaterDetails';
 import { SEA_SURFACE_GLSL, WATER_LIGHT_GLSL, WATER_NORMAL_GLSL, WATER_SURFACE_GLSL, waterSurfaceUniforms } from '../WaterSurface';
-import { maskWaterForScreenSpaceLighting } from '../../scene/ScreenSpaceLighting';
 import { buildLakeGeometry, buildRiverGeometry } from './RiverMesh';
 import type { RiverDef, RiverSample, WaterfallInfo } from './RiverTypes';
 
@@ -278,7 +277,6 @@ export class RiverSystem {
     mat.customProgramCacheKey = () => (lake ? 'water-lake' : 'water-river');
     mat.onBeforeCompile = (shader) => {
       injectNightLights(shader);
-      maskWaterForScreenSpaceLighting(shader);
       shader.uniforms.uTime = this.uniforms.uTime;
       shader.uniforms.uDay = this.uniforms.uDay;
       Object.assign(shader.uniforms, waterSurfaceUniforms, rippleUniforms);
@@ -321,7 +319,9 @@ ${lake ? '' : SEA_SURFACE_GLSL}`
         )
         .replace(
           '#include <map_fragment>',
-          `if (wsInsideBoat(vRipW)) discard;
+           `mat2 seaWaveGrad = wsWaveGrad(vRipW.xz);
+mat2 riverWaveGrad = wsWaveGrad(vRiverUv);
+if (wsInsideBoat(vRipW)) discard;
 // The same water as the sea (WaterSurface.ts): depth colour from the terrain heights (river
 // beds are carved into the same terrain), normal-map waves, glints and shore lines
 vec2 riverBed = wsBed(vRipW.xz, wsInIsland(vRipW.xz));
@@ -337,15 +337,15 @@ float channelOpening = 0.0;
 if (lakeMix > 0.0) {
   vec3 joinField = texture2D(uEstuary, wsBedUv(vRipW.xz)).rgb;
   if (${lake ? 'joinField.b < 0.0' : 'joinField.b > 0.0'}) discard;
-  slope = wsCurrentWaves(vRipW.xz, joinField.rg, rDist, shade, wobble);
+  slope = wsCurrentWaves(vRipW.xz, seaWaveGrad, joinField.rg, rDist, shade, wobble);
   channelOpening = smoothstep(0.0, 0.35, length(joinField.rg));
 } else {
-  slope = wsWaves(wp, rDist, shade, wobble);
+  slope = wsWaves(wp, riverWaveGrad, rDist, shade, wobble);
 }
 ${lake ? '' : `if (lakeMix < 1.0) {
   float riverShade = shade, riverWobble = wobble;
   vec2 flowSlope = slope;
-  if (lakeMix > 0.0) flowSlope = wsWaves(wp, rDist, riverShade, riverWobble);
+  if (lakeMix > 0.0) flowSlope = wsWaves(wp, riverWaveGrad, rDist, riverShade, riverWobble);
   flowSlope = flowSlope.x * vec2(-vFlow.y, vFlow.x) + flowSlope.y * vFlow;
   slope = mix(flowSlope, slope, lakeMix);
   shade = mix(riverShade, shade, lakeMix);
@@ -400,7 +400,7 @@ ${lake ? '' : `if (vRiver.w > 0.0) {
   if (vRiver.w >= 0.82 && estuary.a < 0.5) discard;
   vec3 riverNormal = wsN;
   float riverFoam = wsFoam;
-  vec4 sea = wsSeaSurface(vRipW, estuary.rg, 1.0, pond);
+  vec4 sea = wsSeaSurface(vRipW, seaWaveGrad, estuary.rg, 1.0, pond);
   float blend = smoothstep(0.2, 0.8, vRiver.w);
   wsN = normalize(mix(riverNormal, wsN, blend));
   wsFoam = mix(riverFoam, wsFoam, blend);

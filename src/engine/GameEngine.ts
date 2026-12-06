@@ -22,8 +22,7 @@ import { DebugRenderer } from '../physics/DebugRenderer';
 import { InputManager } from '../input/InputManager';
 import { ParticleManager } from '../particles/ParticleManager';
 import { WaterEffects } from '../scene/WaterEffects';
-import { ScreenSpaceLighting } from '../scene/ScreenSpaceLighting';
-import { waterSettings } from '../world/WaterSettings';
+import { SunFlare } from '../scene/SunFlare';
 import { WaterParticleSystem } from '../particles/WaterParticleSystem';
 import { UnderwaterParticles } from '../particles/UnderwaterParticles';
 import { BuildingManager } from '../building/BuildingManager';
@@ -60,12 +59,12 @@ const TILE_SURFACE: Record<TerrainTileType, FootSurface> = {
   [TerrainTileType.GRASS]: 'grass',
   [TerrainTileType.DIRT_ROAD]: 'dirt',
   [TerrainTileType.ASPHALT_ROAD]: 'asphalt',
-  [TerrainTileType.STONE_COBBLE]: 'cobble',
-  [TerrainTileType.SIDEWALK_PAVERS]: 'concretePavers',
-  [TerrainTileType.CLINKER_HERRINGBONE]: 'clinker',
-  [TerrainTileType.GRANITE_SETTS]: 'graniteSetts',
-  [TerrainTileType.SANDSTONE_FLAGSTONE]: 'sandstone',
-  [TerrainTileType.LIMESTONE_PAVERS]: 'limestone',
+  [TerrainTileType.STONE_COBBLE]: 'asphalt',
+  [TerrainTileType.SIDEWALK_PAVERS]: 'asphalt',
+  [TerrainTileType.CLINKER_HERRINGBONE]: 'asphalt',
+  [TerrainTileType.GRANITE_SETTS]: 'asphalt',
+  [TerrainTileType.SANDSTONE_FLAGSTONE]: 'asphalt',
+  [TerrainTileType.LIMESTONE_PAVERS]: 'asphalt',
   [TerrainTileType.SAND_BEACH]: 'sand',
   [TerrainTileType.SNOW]: 'snow',
   [TerrainTileType.FALLEN_LEAVES]: 'leaves',
@@ -125,7 +124,6 @@ import { MopedController } from '../vehicle/MopedController';
 import { BoatController } from '../vehicle/BoatController';
 import { BulldozerController } from '../vehicle/BulldozerController';
 import { createBulldozerClearing } from '../vehicle/BulldozerClearing';
-import { buildLighthousePier } from '../world/Pier';
 import { getIslandSites } from '../world/IslandSites';
 import { WildlifeSystem } from '../wildlife/WildlifeSystem';
 import { StaticShadows } from '../world/StaticShadows';
@@ -150,6 +148,7 @@ import { WeatherSystem } from '../world/WeatherSystem';
 import { HEDGE_TYPE } from '../world/Hedge';
 import { PropSystem, PropInstance, PROP_GLOW_MATERIALS } from '../world/PropSystem';
 import { NightLighting, installGlobalNightLights, setGroundMist } from '../world/NightLighting';
+import { BuildingNightLightBaker } from '../building/GarlandFacadeLight';
 import { SaveSystem, AUTOSAVE_SLOT } from '../world/SaveSystem';
 import { setAlgaeDaylight } from '../world/AlgaeChains';
 import { setWebLight } from '../world/SpiderWebs';
@@ -340,8 +339,9 @@ export class GameEngine {
   private readonly stopWatchingGraphicsQuality: () => void;
   private renderSettings = loadRenderSettings();
   private roofGarlands: RoofGarlands | null = null;
+  private buildingNightLight: BuildingNightLightBaker | null = null;
   private roofDrips: RoofDrips | null = null;
-  private screenSpaceLighting: ScreenSpaceLighting | null = null;
+  private readonly sunFlare: SunFlare;
   private renderSettingsSaveTimer: number | undefined;
   /** 1 on land, fading to 0 when the player is far out at sea (no crickets there). */
   private landNear = 1;
@@ -456,6 +456,7 @@ export class GameEngine {
     this.renderer.setPixelRatio(this.maxPixelRatio);
     this.renderer.shadowMap.enabled = false;
     this.applyRenderSettings();
+    this.sunFlare = new SunFlare(this.renderer, this.scene);
     container.appendChild(this.renderer.domElement);
 
     this.camera = new ThirdPersonCamera(width / height);
@@ -470,7 +471,6 @@ export class GameEngine {
     this.stopWatchingGraphicsQuality = onUserSettingsChange(() => {
       if (graphicsQuality === userSettings.graphicsQuality) return;
       graphicsQuality = userSettings.graphicsQuality;
-      if (graphicsQuality === 'performance') this.releaseScreenSpaceLighting();
       const world = this.world;
       if (graphicsQuality === 'performance') world?.farmingManager.fields.resetCropBending();
       if (world && this.paused && graphicsQuality === 'standard') {
@@ -501,9 +501,12 @@ export class GameEngine {
     this.input.dispose();
     this.roofGarlands?.dispose();
     this.roofGarlands = null;
+    this.buildingNightLight?.dispose();
+    this.buildingNightLight = null;
     this.roofDrips?.dispose();
     this.roofDrips = null;
     this.world?.editor.dispose();
+    this.world?.props.pineGarlands.dispose();
     this.world?.gameplay.npcVoice.clear();
     this.world?.bridges.dispose();
     this.world?.bulldozer.dispose();
@@ -512,6 +515,7 @@ export class GameEngine {
     this.world?.npcRoadDebug.dispose();
     this.world?.npcRouteTester?.dispose();
     this.npcRenderer.dispose();
+    this.world?.character.buildAbility?.cleanup();
     this.world?.character.swimAbility?.waterParticles?.dispose();
     this.world?.skateTrails.dispose();
     this.footsteps.stopSkating(true);
@@ -521,7 +525,7 @@ export class GameEngine {
     caveAudio.dispose();
     this.wheatRustle.dispose();
     this.physics.dispose();
-    this.releaseScreenSpaceLighting();
+    this.sunFlare.dispose();
     this.renderer.dispose();
     this.renderer.domElement.parentElement?.removeChild(this.renderer.domElement);
   }
@@ -573,24 +577,14 @@ export class GameEngine {
     return this.renderSettings;
   }
 
-  public supportsScreenSpaceLighting(): boolean {
-    return !this.isMobile && this.renderer.extensions.has('EXT_color_buffer_float');
-  }
-
-  private releaseScreenSpaceLighting(): void {
-    this.screenSpaceLighting?.dispose();
-    this.screenSpaceLighting = null;
-  }
-
   public setRenderSettings(patch: Partial<RenderSettings>): void {
     const current = this.renderSettings;
     const next = normalizeRenderSettings(patch, current);
     if (current.toneMapping === next.toneMapping && current.exposure === next.exposure &&
-        current.outputColorSpace === next.outputColorSpace && current.ssgi === next.ssgi &&
+        current.outputColorSpace === next.outputColorSpace &&
         current.roofGarlands === next.roofGarlands) return;
 
     this.renderSettings = next;
-    if (!next.ssgi) this.releaseScreenSpaceLighting();
     this.applyRenderSettings();
     if (this.paused) this.pausedRedraw = true;
 
@@ -622,6 +616,21 @@ export class GameEngine {
     const inCave = w.exploration.inCave !== null;
     this.roofGarlands.update(dt, camera, w.weather.nightFactor, this.renderer.domElement.height, inCave);
     w.nightLighting.setRoofGarlandLights(inCave ? undefined : this.roofGarlands.lights);
+  }
+
+  private updatePineGarlands(w: GameWorld, dt: number): void {
+    w.props.updatePineGarlands(dt, w.weather.nightFactor, w.exploration.inCave === null);
+  }
+
+  private updateBuildingNightLight(w: GameWorld): void {
+    const buildings = w.character.buildAbility?.buildingManager;
+    if (!buildings) return;
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    this.buildingNightLight ??= new BuildingNightLightBaker(gl.getParameter(gl.MAX_3D_TEXTURE_SIZE));
+    this.buildingNightLight.update(
+      buildings, w.nightLighting.facadeLamps, w.exploration.inCave ? 0 : w.weather.nightFactor,
+      this.roofGarlands?.facadeBulbs,
+    );
   }
 
   private flushRenderSettings = (): void => {
@@ -910,6 +919,15 @@ export class GameEngine {
       // One full-screen UI at a time (UiScreens): the engine-side screens
       const build = character.buildAbility;
       build?.setBuildLocationGuard(() => !explorer.inCave);
+      if (build) {
+        build.configureBlueprints(terrain, (x0, z0, x1, z1) => {
+          let occupied = false;
+          farmingManager.fields.forEachInBounds(x0, z0, x1, z1, ({ gx, gz }) => {
+            occupied ||= gx < x1 && gz < z1 && gx + FIELD_CELLS > x0 && gz + FIELD_CELLS > z0;
+          });
+          return occupied;
+        });
+      }
       uiScreens.register('build', {
         isOpen: () => !!build?.isBuildModeActive,
         close: () => build?.isBuildModeActive && build.toggleBuildMode(),
@@ -925,13 +943,18 @@ export class GameEngine {
       uiScreens.register('editor', { isOpen: () => this.mode === 'editor', close: () => {} });
       // Nothing opens while asleep or during a doorway fade
       uiScreens.setBlocked(() => gameplay.sleeping || explorer.fading);
-      // Wooden jetty at the lighthouse with the motorboat moored alongside
-      // Keep the boat dock available even though the lighthouse landmark itself is retired.
       const lighthouse = getIslandSites().find((s) => s.kind === 'lighthouse')!;
-      const pier = buildLighthousePier(lighthouse, terrain, scene, physics);
-      const boat = new BoatController(physics, scene, terrain, pier.boatSpawn, pier.boatYaw);
+      const shore = new THREE.Vector3(lighthouse.x, terrain.getHeight(lighthouse.x, lighthouse.z), lighthouse.z);
+      const seaward = new THREE.Vector3(Math.sin(lighthouse.yaw), 0, Math.cos(lighthouse.yaw));
+      const boatSpawn = shore.clone();
+      for (let distance = 4; distance <= 106; distance++) {
+        boatSpawn.copy(shore).addScaledVector(seaward, distance);
+        if (terrain.getHeight(boatSpawn.x, boatSpawn.z) <= worldSettings.waterLevel - 2.2) break;
+      }
+      boatSpawn.addScaledVector(seaward, 5);
+      const boat = new BoatController(physics, scene, terrain, boatSpawn, lighthouse.yaw);
       water.setBoatHull(boat.model.hull);
-      boat.dock.copy(pier.end).lerp(pier.start, 0.25);
+      boat.shoreReturn.copy(shore);
       const wildlife = new WildlifeSystem(scene, terrain, props, weather);
       const shadows = new StaticShadows(terrain, props, forest, rocks, propTrees, buildingManager, bridges);
       shadows.orchard = orchard;
@@ -1179,6 +1202,8 @@ export class GameEngine {
         w.bridges.updateLod(camera.position);
         this.updateBuildingLod(w, camera, null);
         this.updateRoofGarlands(w, camera, 0);
+        this.updatePineGarlands(w, 0);
+        this.updateBuildingNightLight(w);
         this.drawScene(w, camera);
       }
       return;
@@ -1350,7 +1375,7 @@ export class GameEngine {
       this.cutawayTarget.set(p.x, p.y + 0.25, p.z);
       updateCutaway(dt, cutOn, tpCamera.camera.position, this.cutawayTarget, p.y - 0.75);
     }
-    w.weather.update(dt, tpCamera.camera.position);
+    w.weather.update(dt, tpCamera.camera);
     const camPos = tpCamera.camera.position;
     const caveSurface = riverWorld.caveLevelAt(camPos.x, camPos.y, camPos.z);
     const inCave = Boolean(w.exploration.inCave) || Number.isFinite(caveSurface);
@@ -1380,7 +1405,9 @@ export class GameEngine {
     const lightingPlayerPos = editing ? null : ride ? ride.getPosition() : character.getPosition();
     w.interiors.update(dt, lightingPlayerPos ?? camPos);
     this.updateRoofGarlands(w, tpCamera.camera, dt);
+    this.updatePineGarlands(w, dt);
     w.nightLighting.update(dt, tpCamera.camera, lightingPlayerPos, w.interiors);
+    this.updateBuildingNightLight(w);
     farmingManager.rainIntensity = w.weather.rainIntensity;
     farmingManager.meltWet = w.weather.melting && !w.exploration.inCave;
     this.updateAudio(dt, editing ? tpCamera.camera.position : ride ? ride.getPosition() : character.getPosition(), ride);
@@ -1616,12 +1643,10 @@ export class GameEngine {
   }
 
   private drawScene(w: GameWorld, camera: THREE.PerspectiveCamera): void {
-    if (this.renderSettings.ssgi && userSettings.graphicsQuality === 'standard' &&
-        w.weather.underwater < 0.5 && !waterSettings.transparent && this.supportsScreenSpaceLighting()) {
-      this.screenSpaceLighting ??= new ScreenSpaceLighting();
-      this.screenSpaceLighting.render(this.renderer, this.scene, camera);
-      return;
-    }
+    const weather = w.weather;
+    const flareStrength = w.exploration.inCave || weather.underwater >= 0.5
+      ? 0 : weather.sunFlareStrength;
+    this.sunFlare.update(camera, weather.sunDir, weather.sun.color, flareStrength);
     this.renderer.render(this.scene, camera);
   }
 

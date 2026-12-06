@@ -5,6 +5,7 @@ import { describeWallSeg } from './continuous/WallJoints';
 import { findHouseOutline } from './HouseOutline';
 import { isOutlineTile, planFloorOutlineWalls, outlineWallType } from './FloorOutlineWalls';
 import type { TKey } from '../i18n/en';
+import { floorBlocksPlacedStairs } from './StairClearance';
 
 /**
  * Fill along an outline, started from one piece:
@@ -103,7 +104,7 @@ export function planCeiling(tile: BuiltPiece, near: Near): CeilingPlan {
         const l = toLocal(c.clone().addScaledVector(right, a * (HALF_SIZE - 0.05)).addScaledVector(fwd, b * (HALF_SIZE - 0.05)));
         return inside(l.x, l.z);
       });
-      if (!ok || cellTaken(c, top, near)) continue;
+      if (!ok || cellTaken(c, top, tile.quaternion, near)) continue;
       tiles.push({ position: c, quaternion: tile.quaternion.clone() });
     }
   }
@@ -111,16 +112,15 @@ export function planCeiling(tile: BuiltPiece, near: Near): CeilingPlan {
 }
 
 /** A floor tile is already there, or stairs come up through this cell */
-function cellTaken(c: THREE.Vector3, top: number, near: Near): boolean {
-  for (const p of near(c, MODULE_SIZE)) {
+function cellTaken(c: THREE.Vector3, top: number, quaternion: THREE.Quaternion, near: Near): boolean {
+  for (const p of near(c, 4.5)) {
     const def = BUILDING_PIECES[p.type];
     if (!def) continue;
     const dx = Math.abs(p.position.x - c.x), dz = Math.abs(p.position.z - c.z);
     if (isOutlineTile(p.type) || def.category === PieceCategory.FLOORS) {
       if (dx < HALF_SIZE - 0.05 && dz < HALF_SIZE - 0.05 && Math.abs(tileTop(p) - top) < 0.3) return true;
     } else if (def.category === PieceCategory.STAIRS) {
-      const stairTop = p.position.y + def.dimensions.y / 2;
-      if (stairTop > top - 0.6 && p.position.y - def.dimensions.y / 2 < top && dx < HALF_SIZE + 0.4 && dz < HALF_SIZE + 0.4) return true;
+      if (floorBlocksPlacedStairs({ position: c, quaternion, width: MODULE_SIZE, length: MODULE_SIZE }, FLOOR_THICKNESS, p)) return true;
     }
   }
   return false;

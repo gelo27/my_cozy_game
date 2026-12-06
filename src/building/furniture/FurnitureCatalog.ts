@@ -23,6 +23,7 @@ export const FURNITURE_TYPES: BuildingPieceType[] = [
   BuildingPieceType.FURN_BOOKSHELF,
   BuildingPieceType.FURN_CHANDELIER,
   BuildingPieceType.FURN_TABLE_LAMP,
+  BuildingPieceType.FURN_STONE_FIREPLACE,
 ];
 
 // Re-exported for existing imports; both read PIECE_TRAITS

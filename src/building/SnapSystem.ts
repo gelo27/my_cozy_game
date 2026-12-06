@@ -6,8 +6,10 @@ import { FURNITURE_GRID_STEP, isCeilingFurniture, isFurniturePiece } from './fur
 import { PhysicsWorld } from '../physics/PhysicsWorld';
 import { COLLISION_GROUPS, BUILDING_CONFIG } from '../config/constants';
 
-import { CandidatePlacement, getFloorHalfSize, getStairsHalfHeight, getRailingHalfWidth, getRoofDimensions, getPlacedRoofExtent } from './SnapShapes';
+import { CandidatePlacement, getFloorHalfSize, getRailingHalfWidth, getRoofDimensions, getPlacedRoofExtent } from './SnapShapes';
 import { generateCandidatesForPair } from './SnapCandidates';
+import { STAIR_WIDTH, stairFlight, stairRailing } from './config/StairDimensions';
+import { floorBlocksStairs, footprintsOverlap } from './StairClearance';
 
 export { getRoofDimensions } from './SnapShapes';
 
@@ -27,6 +29,9 @@ export class SnapSystem {
 
   private tempRayOrigin = new THREE.Vector3();
   private tempRayDir = new THREE.Vector3();
+  private readonly roofProbeOrigin = new THREE.Vector3();
+  private readonly roofProbeDown = new THREE.Vector3(0, -1, 0);
+  private readonly roofProbeHit = { hit: null, point: new THREE.Vector3(), normal: new THREE.Vector3() };
 
   constructor() {}
 
@@ -108,9 +113,16 @@ export class SnapSystem {
       // Fallback to spatial proximity if userData not accessible
     }
 
-    // Furniture is placed freely on any upward surface (floor, ground, table top)
+    if (pieceType === BuildingPieceType.ROOF_STONE_CHIMNEY) {
+      return this.evaluateChimneyPlacement(hitPoint, hitNormal, hitPieceDirect, manualYaw, snappingEnabled,
+        existingPieces, playerPos, physics, buildingRaycastFilter, playerCollider);
+    }
+
+    // Furniture is placed freely on upward surfaces, with the fireplace anchored to a floor.
     if (isFurniturePiece(pieceType)) {
-      return this.evaluateFurniturePlacement(pieceType, hitPoint, hitNormal, manualYaw, snappingEnabled, existingPieces, playerPos);
+      const hasFloor = hitPieceDirect !== null && (this.isFloor(hitPieceDirect.type)
+        || hitPieceDirect.type === BuildingPieceType.STONE_FOUNDATION_2X2);
+      return this.evaluateFurniturePlacement(pieceType, hitPoint, hitNormal, manualYaw, snappingEnabled, existingPieces, playerPos, hasFloor);
     }
 
     // 2. Snapping Logic
@@ -575,7 +587,7 @@ export class SnapSystem {
   ): boolean {
     const isPreviewWall = this.isWall(previewType);
     const isPreviewFloor = this.isFloor(previewType);
-    const isPreviewStairs = previewType === BuildingPieceType.WOOD_STAIRS_2X2;
+    const previewFlight = stairFlight(previewType);
     const isPreviewRoof = this.isRoof(previewType);
     const prevHalfSize = isPreviewFloor ? getFloorHalfSize(previewType) : 1.0;
     const prevHalfW = isPreviewWall ? getWallHalfWidth(previewType) : 1.0;
@@ -597,8 +609,39 @@ export class SnapSystem {
         continue;
       }
 
-      // Fast rejection bounding sphere (3.0m)
-      if (dx > 3.0 || dz > 3.0 || dy > 3.0) continue;
+      const existingFlight = stairFlight(piece.type);
+      const reach = previewFlight || existingFlight ? 4.5 : 3;
+      if (dx > reach || dz > reach || dy > reach) continue;
+
+      if (previewFlight && this.isFloor(piece.type)) {
+        const floor = BUILDING_PIECES[piece.type].dimensions;
+        if (floorBlocksStairs({ position: p, quaternion: piece.quaternion, width: floor.x, length: floor.z }, floor.y,
+          { position: pos, quaternion: pQuat }, previewFlight)) return true;
+        continue;
+      }
+      if (existingFlight && isPreviewFloor) {
+        const floor = BUILDING_PIECES[previewType].dimensions;
+        if (floorBlocksStairs({ position: pos, quaternion: pQuat, width: floor.x, length: floor.z }, floor.y,
+          piece, existingFlight)) return true;
+        continue;
+      }
+      if (previewFlight && (existingFlight || isSolidWallPiece(piece.type))) {
+        const dim = BUILDING_PIECES[piece.type].dimensions;
+        if (dy < (previewFlight.rise + dim.y) / 2 - 0.015 && footprintsOverlap(
+          { position: pos, quaternion: pQuat, width: STAIR_WIDTH, length: previewFlight.run },
+          // A stair edge can meet the centreline of a wall on the same floor-grid line.
+          { position: p, quaternion: piece.quaternion, width: existingFlight ? STAIR_WIDTH : dim.x, length: existingFlight ? dim.z : 0 },
+        )) return true;
+        continue;
+      }
+      if (existingFlight && isSolidWallPiece(previewType)) {
+        const wall = BUILDING_PIECES[previewType].dimensions;
+        if (dy < (existingFlight.rise + wall.y) / 2 - 0.015 && footprintsOverlap(
+          { position: pos, quaternion: pQuat, width: wall.x, length: 0 },
+          { position: p, quaternion: piece.quaternion, width: STAIR_WIDTH, length: existingFlight.run },
+        )) return true;
+        continue;
+      }
 
       // 0. Window / Door / Doorway placement check
       if (isWindowOrDoorPiece(previewType)) {
@@ -699,11 +742,6 @@ export class SnapSystem {
         if (dx < 0.3 && dz < 0.3 && dy < 0.3) return true;
       }
 
-      // 4. Overlapping stairs
-      if (isPreviewStairs && this.isStairs(piece.type)) {
-        if (dx < 0.8 && dz < 0.8 && dy < 0.4) return true;
-      }
-
       // 6. Generic center collision (< 0.25m)
       if (dx * dx + dy * dy + dz * dz < 0.04) return true;
     }
@@ -773,6 +811,81 @@ export class SnapSystem {
     return true;
   }
 
+  /** Probe the footprint only while placing a chimney. Keep it upright and sink the base below the lowest roof corner. */
+  private evaluateChimneyPlacement(
+    hitPoint: THREE.Vector3,
+    hitNormal: THREE.Vector3,
+    support: BuiltPiece | null,
+    manualYaw: number,
+    snappingEnabled: boolean,
+    existingPieces: BuiltPiece[],
+    playerPos: THREE.Vector3,
+    physics: PhysicsWorld,
+    filter: number,
+    playerCollider?: RAPIER.Collider
+  ): SnapResult {
+    const type = BuildingPieceType.ROOF_STONE_CHIMNEY;
+    const { x, y: height, z } = BUILDING_PIECES[type].dimensions;
+    const quarter = Math.PI / 2;
+    const yaw = snappingEnabled ? Math.round(manualYaw / quarter) * quarter : manualYaw;
+    const rotation = new THREE.Euler(0, yaw, 0, 'YXZ');
+    const quaternion = new THREE.Quaternion().setFromEuler(rotation);
+    const position = hitPoint.clone();
+    if (snappingEnabled) {
+      position.x = Math.round(position.x / FURNITURE_GRID_STEP) * FURNITURE_GRID_STEP;
+      position.z = Math.round(position.z / FURNITURE_GRID_STEP) * FURNITURE_GRID_STEP;
+    }
+    const cos = Math.cos(yaw);
+    const sin = Math.sin(yaw);
+    const halfX = (x * Math.abs(cos) + z * Math.abs(sin)) / 2;
+    const halfZ = (x * Math.abs(sin) + z * Math.abs(cos)) / 2;
+    const isSolidRoof = (piece: BuiltPiece) => this.isRoof(piece.type) && !isGlassRoofPiece(piece.type);
+    let supported = support !== null && isSolidRoof(support) && hitNormal.y > 0.2;
+    let lowest = Infinity;
+    let highest = -Infinity;
+    const offsets = [[0, 0], [-x / 2, -z / 2], [-x / 2, z / 2], [x / 2, -z / 2], [x / 2, z / 2]];
+    if (supported) {
+      for (const [dx, dz] of offsets) {
+        this.roofProbeOrigin.set(position.x + dx * cos + dz * sin, hitPoint.y + 1.1, position.z - dx * sin + dz * cos);
+        const probe = physics.castRayAndGetNormal(this.roofProbeOrigin, this.roofProbeDown, 2.2,
+          playerCollider, filter, this.roofProbeHit);
+        const id = probe?.hit.collider.parent()?.userData as { pieceId?: string } | undefined;
+        if (!probe || probe.normal.y <= 0.2 || !existingPieces.some((piece) => piece.id === id?.pieceId && isSolidRoof(piece))) {
+          supported = false;
+          break;
+        }
+        lowest = Math.min(lowest, probe.point.y);
+        highest = Math.max(highest, probe.point.y);
+      }
+    }
+    const embed = 0.10;
+    supported &&= highest - lowest <= height - embed - 0.34;
+    position.y = (supported ? lowest - embed : hitPoint.y) + height / 2;
+
+    const footprint = new THREE.Box3(
+      new THREE.Vector3(position.x - halfX, position.y - height / 2, position.z - halfZ),
+      new THREE.Vector3(position.x + halfX, position.y + height / 2, position.z + halfZ)
+    ).expandByScalar(-0.02);
+    let reason: string | undefined;
+    if (!supported) reason = 'build.why.chimneyRoof';
+    else if (position.distanceTo(playerPos) > SnapSystem.MAX_PLACEMENT_DISTANCE) reason = 'build.why.tooFar';
+    else if (isPieceBelowSurface(type, position, quaternion)) reason = 'build.why.belowSurface';
+    else if (footprint.distanceToPoint(playerPos) < SnapSystem.PLAYER_COLLISION_RADIUS) reason = 'build.why.tooClose';
+    else if (existingPieces.some((piece) => !isSolidRoof(piece) && piece.worldBoundingBox?.intersectsBox(footprint))) reason = 'build.why.overlaps';
+
+    return {
+      isSnapped: supported && snappingEnabled,
+      snappedPosition: position,
+      snappedRotation: rotation,
+      snappedQuaternion: quaternion,
+      targetPieceId: supported ? support!.id : null,
+      targetSocket: null,
+      sourceSocket: null,
+      isValidPlacement: reason === undefined,
+      validationReason: reason,
+    };
+  }
+
   /**
    * Furniture placement: sits on the aimed surface, snaps to a 25cm grid and quarter turns while
    * snapping is on (V toggles free placement), and must not overlap walls or other furniture.
@@ -784,7 +897,8 @@ export class SnapSystem {
     manualYaw: number,
     snappingEnabled: boolean,
     existingPieces: BuiltPiece[],
-    playerPos: THREE.Vector3
+    playerPos: THREE.Vector3,
+    hasFloor: boolean
   ): SnapResult {
     const size = getPieceMeshTemplate(pieceType).boundingBox.getSize(new THREE.Vector3());
     const quarter = Math.PI / 2;
@@ -855,7 +969,8 @@ export class SnapSystem {
     const isBelowSurface = position.y - size.y / 2 < BUILDING_CONFIG.GROUND_SURFACE_Y + BUILDING_CONFIG.MIN_SURFACE_TOLERANCE;
 
     let reason: string | undefined;
-    if (!isFlatSurface) reason = hanging ? 'build.why.needCeiling' : 'build.why.needFlat';
+    if (pieceType === BuildingPieceType.FURN_STONE_FIREPLACE && (!hasFloor || !isFlatSurface)) reason = 'build.why.fireplaceFloor';
+    else if (!isFlatSurface) reason = hanging ? 'build.why.needCeiling' : 'build.why.needFlat';
     else if (overlapping) reason = 'build.why.overlaps';
     else if (playerInside) reason = 'build.why.tooClose';
     else if (!isWithinRange) reason = 'build.why.tooFar';
@@ -910,7 +1025,7 @@ export class SnapSystem {
   }
 
   public isStairRailing(type: BuildingPieceType): boolean {
-    return type === BuildingPieceType.WOOD_STAIR_RAILING_2X2;
+    return stairRailing(type) !== undefined;
   }
 
   public isRailing(type: BuildingPieceType): boolean {

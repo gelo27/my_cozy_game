@@ -40,7 +40,7 @@ function signedArea(poly: P2[]): number {
   return a / 2;
 }
 
-function pointInPolygon(poly: P2[], x: number, z: number): boolean {
+export function pointInPolygon(poly: P2[], x: number, z: number): boolean {
   let inside = false;
   for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
     const [xi, zi] = poly[i];
@@ -620,7 +620,7 @@ export function solveHouseRoofShape(cfg: ProceduralRoofConfig, footprint: P2[]):
       wallPts.push(new THREE.Vector3(pts[s][0] + HALF_WALL * o[0], yOf(hps[s]) - drop, pts[s][1] + HALF_WALL * o[1]));
     }
     wallPts.push(new THREE.Vector3(b[0] + HALF_WALL * (outs[inx][0] + o[0]), 0, b[1] + HALF_WALL * (outs[inx][1] + o[1])));
-    attic.push({ pts: wallPts, out: new THREE.Vector3(o[0], 0, o[1]) });
+    attic.push({ pts: wallPts, out: new THREE.Vector3(o[0], 0, o[1]), gableId: cfg.roofType === 'gable' ? i : undefined });
   }
 
   return {

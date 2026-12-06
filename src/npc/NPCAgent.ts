@@ -211,7 +211,9 @@ export class NPCAgent {
     } else {
       this.vy = this.grounded ? -1 : Math.max(this.vy - 25 * dt, -30);
     }
-    const desired = { x: moveX * this.speed * dt, y: this.vy * dt, z: moveZ * this.speed * dt };
+    const wp = this.path[this.pathIndex];
+    const travel = wp?.door ? Math.min(this.speed * dt, Math.hypot(wp.x - pos.x, wp.z - pos.z)) : this.speed * dt;
+    const desired = { x: moveX * travel, y: this.vy * dt, z: moveZ * travel };
     kcc.computeColliderMovement(collider, desired, RAPIER.QueryFilterFlags.EXCLUDE_SENSORS, this.moveGroups, notNpc);
     let m = kcc.computedMovement();
     this.grounded = !this.isSwimming && kcc.computedGrounded();
@@ -279,7 +281,8 @@ export class NPCAgent {
       const x = p.x + dx * t, z = p.z + dz * t;
       // A background step can cross several cells. Check the whole traversed segment
       // against current navigation data, including edits made since the route was planned.
-      const y = this.nav.routeHeight(p.x, p.z, p.y - NPC_FEET, x, z);
+      const door = wp.door ?? this.path[this.pathIndex - 1]?.door;
+      const y = this.nav.routeHeight(p.x, p.z, p.y - NPC_FEET, x, z, door);
       if (!Number.isFinite(y)) {
         this.clearPath();
         this.replanTimer = 0;
@@ -374,11 +377,16 @@ export class NPCAgent {
     return wp ? NPCAgent._dir.set(wp.x - pos.x, 0, wp.z - pos.z).normalize() : null;
   }
 
+  protected get crossingDoor(): boolean {
+    const door = this.path[this.pathIndex]?.door;
+    return !!door && this.path[this.pathIndex - 1]?.door === door;
+  }
+
   private updatePath(pos: THREE.Vector3, goal: THREE.Vector3, dt: number): void {
     this.replanTimer -= dt;
     const needPlan =
       this.pathIndex >= this.path.length || this.partial || (this.replanTimer <= 0 && goal.distanceTo(this.lastGoal) > REPLAN_MOVE);
-    if (needPlan && this.replanTimer <= 0 && (!this.planGate || this.planGate())) {
+    if (needPlan && !this.crossingDoor && this.replanTimer <= 0 && (!this.planGate || this.planGate())) {
       this.replanTimer = REPLAN_MIN_INTERVAL;
       this.lastGoal.copy(goal);
       const level = this.isSwimming ? npcWaterLevel(pos.x, pos.y, pos.z) : NaN;
@@ -405,8 +413,8 @@ export class NPCAgent {
       this.updateDebugLine(feet);
     }
     let wp = this.path[this.pathIndex];
-    // Door waypoints are hit closely: turning early would cut into an open leaf next to the opening
-    while (wp && Math.hypot(wp.x - pos.x, wp.z - pos.z) < (this.controller ? (wp.door ? 0.15 : 0.35) : 0.0001)) {
+    // Line the capsule up with the centre of the doorway before steering through the jambs.
+    while (wp && Math.hypot(wp.x - pos.x, wp.z - pos.z) < (this.controller ? (wp.door ? 0.08 : 0.35) : 0.0001)) {
       wp = this.path[++this.pathIndex];
     }
   }
@@ -441,7 +449,7 @@ export class NPCAgent {
     }
     for (const [id, d] of this.openedDoors) {
       if (Math.hypot(d.x - pos.x, d.z - pos.z) < 2.5 || Math.hypot(d.x - other.x, d.z - other.z) < 2.5) continue;
-      if (this.path.some((p, i) => i >= this.pathIndex && p.door === d)) continue;
+      if (this.path.some((p, i) => i >= this.pathIndex && p.door?.id === id)) continue;
       if (this.doors.isOpen(id)) this.doors.toggle(id, pos);
       this.openedDoors.delete(id);
     }

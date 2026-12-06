@@ -4,6 +4,7 @@ import frames from './assets/tree-impostors.json';
 import { injectWaterline } from '../scene/WaterDetails';
 import { FOLIAGE_NIGHT_LIGHTS, injectNightLights } from './NightLighting';
 import { injectSnowCover } from './SnowCover';
+import { ignorePineInstanceTint } from './PineGarlands';
 import { withVertexLightingQuality } from './VertexLightingQuality';
 
 const ATLAS_SIZE = 512;
@@ -13,6 +14,7 @@ material.onBeforeCompile = (shader) => {
   injectNightLights(shader, FOLIAGE_NIGHT_LIGHTS);
   injectWaterline(shader);
   injectSnowCover(shader);
+  ignorePineInstanceTint(shader);
   shader.vertexShader = shader.vertexShader
     .replace('#include <common>', `#include <common>
       attribute vec3 treeHighPlane;

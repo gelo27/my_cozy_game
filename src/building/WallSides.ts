@@ -119,3 +119,35 @@ export function computeFlippedWalls(
   });
   return flipped;
 }
+
+/** Follow the side of the wall that overlaps the most of the window's rough opening. */
+export function isWindowFrameFlipped(
+  window: BuiltPiece,
+  nearby: BuiltPiece[],
+  flippedWalls: ReadonlySet<string>,
+): boolean {
+  const normal = new THREE.Vector3(0, 0, 1).applyQuaternion(window.quaternion);
+  const tangent = new THREE.Vector3(1, 0, 0).applyQuaternion(window.quaternion);
+  const halfW = getWallHalfWidth(window.type);
+  const halfH = getWallHalfHeight(window.type);
+  const offset = new THREE.Vector3();
+  const wallNormal = new THREE.Vector3();
+  let bestArea = 0;
+  let flipped = false;
+  for (const wall of nearby) {
+    if (!isSolidWallPiece(wall.type)) continue;
+    const alignment = wallNormal.set(0, 0, 1).applyQuaternion(wall.quaternion).dot(normal);
+    offset.subVectors(wall.position, window.position);
+    if (Math.abs(alignment) < 0.98 || Math.abs(offset.dot(normal)) > 0.15) continue;
+    const x = offset.dot(tangent);
+    const y = offset.y;
+    const w = getWallHalfWidth(wall.type);
+    const h = getWallHalfHeight(wall.type);
+    const overlapX = Math.min(halfW, x + w) - Math.max(-halfW, x - w);
+    const overlapY = Math.min(halfH, y + h) - Math.max(-halfH, y - h);
+    if (overlapX <= 0 || overlapY <= 0 || overlapX * overlapY <= bestArea) continue;
+    bestArea = overlapX * overlapY;
+    flipped = flippedWalls.has(wall.id) !== (alignment < 0);
+  }
+  return flipped;
+}

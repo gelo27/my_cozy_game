@@ -130,40 +130,6 @@ export function createCheckerWallTexture(): THREE.CanvasTexture {
   return texture;
 }
 
-export function createCheckerWindowTexture(): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 128;
-  canvas.height = 128;
-  const ctx = canvas.getContext('2d')!;
-  ctx.scale(0.25, 0.25);
-
-  const gridSize = 8;
-  const tileSize = 512 / gridSize;
-
-  // Warm honey terracotta and ivory vanilla checker for windows
-  const colorA = '#fffbeb'; // Sunlit ivory / warm cream
-  const colorB = '#d97706'; // Warm amber terracotta
-  const borderColor = 'rgba(180, 83, 9, 0.45)'; // Amber frame seam
-
-  for (let y = 0; y < gridSize; y++) {
-    for (let x = 0; x < gridSize; x++) {
-      const isEven = (x + y) % 2 === 0;
-      ctx.fillStyle = isEven ? colorA : colorB;
-      ctx.fillRect(x * tileSize, y * tileSize, tileSize, tileSize);
-
-      ctx.strokeStyle = borderColor;
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(x * tileSize + 0.75, y * tileSize + 0.75, tileSize - 1.5, tileSize - 1.5);
-    }
-  }
-
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.wrapS = THREE.RepeatWrapping;
-  texture.wrapT = THREE.RepeatWrapping;
-  texture.colorSpace = THREE.SRGBColorSpace;
-  return texture;
-}
-
 export function createCheckerPillarTexture(): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 128;

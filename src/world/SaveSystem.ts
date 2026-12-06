@@ -185,6 +185,7 @@ function isSavedPiece(value: unknown): boolean {
   if (value.isOpen !== undefined && typeof value.isOpen !== 'boolean') return false;
   if (value.roofConfig !== undefined && !isRecord(value.roofConfig)) return false;
   if (value.roofStyle !== undefined && typeof value.roofStyle !== 'string') return false;
+  if (value.roofAtticFinish !== undefined && typeof value.roofAtticFinish !== 'string') return false;
   const q = value.quaternion as number[];
   return q.some((part) => Math.abs(part) > 1e-8);
 }
@@ -197,7 +198,9 @@ function isBuildingSave(value: unknown): boolean {
   if (!isIntegerInRange(metadata.totalPieces, 0, 100_000) ||
       !isIntegerInRange(metadata.customizedCells, 0, 10_000_000) ||
       typeof metadata.confirmed !== 'boolean') return false;
+  if (metadata.totalPieces !== value.pieces.length) return false;
   if (metadata.roofStyle !== undefined && typeof metadata.roofStyle !== 'string') return false;
+  if (metadata.stairLayoutVersion !== undefined && metadata.stairLayoutVersion !== 2) return false;
   if (!value.pieces.every(isSavedPiece)) return false;
   if (value.wallPainting !== undefined &&
       (!isRecord(value.wallPainting) || !Object.values(value.wallPainting).every((v) => typeof v === 'string'))) return false;
@@ -214,7 +217,8 @@ function isPropSave(value: unknown): value is PropSaveData {
     (value.hd === undefined || isFiniteNumber(value.hd)) &&
     (value.w === undefined || isRecord(value.w)) &&
     (value.wa === undefined || isNumberArray(value.wa)) &&
-    (value.t === undefined || isNumberTuple(value.t, 2));
+    (value.t === undefined || isNumberTuple(value.t, 2)) &&
+    (value.pineGarland === undefined || (value.type === 'tree_pine' && typeof value.pineGarland === 'boolean'));
 }
 
 function isVehicleSave(value: unknown): boolean {
@@ -371,6 +375,7 @@ function isWorldSaveData(value: unknown): value is WorldSaveData {
  */
 export class SaveSystem {
   private recoveryRequired = false;
+  private preserveAutosave = false;
 
   constructor(private readonly world: GameWorld) {}
 
@@ -385,11 +390,11 @@ export class SaveSystem {
     // While riding, the on-foot body is parked under the world: save the player beside the vehicle
     const ride = w.vehicle.isPlayerInside ? w.vehicle : w.moped.isPlayerInside ? w.moped : null;
     // A save made in the caves resumes outside the nearest cave mouth;
-    // a save made at sea resumes on the pier
+    // a save made at sea resumes on shore.
     const p = forRollback ? w.character.getPosition() : w.bulldozer.isPlayerInside
       ? w.bulldozer.getExitPosition()
       : w.boat.isPlayerInside
-      ? w.boat.dock.clone().add(new THREE.Vector3(0, 1.2, 0))
+      ? w.boat.shoreReturn.clone().add(new THREE.Vector3(0, 1.2, 0))
       : ride
       ? ride.getPosition().add(new THREE.Vector3(1.5, 1.2, 0))
       : w.exploration.inCave
@@ -479,8 +484,12 @@ export class SaveSystem {
 
     const bm = w.character.buildAbility?.buildingManager;
     if (bm) {
-      bm.clear();
-      if (data.buildings) bm.importScene(data.buildings);
+      if (data.buildings) {
+        const result = bm.importScene(data.buildings);
+        if (!result.success) throw new Error(result.error ?? 'Could not restore buildings');
+      } else {
+        bm.clear();
+      }
       bm.flushPendingRegeneration();
     }
     w.farmingManager.deserializeFields(data.fields ?? []);
@@ -540,7 +549,7 @@ export class SaveSystem {
     return this.recoveryRequired;
   }
 
-  private restoreWorld(data: WorldSaveData): boolean {
+  private restoreWorld(data: WorldSaveData, keepAutosaveProtected = false): boolean {
     const { exploration, gameplay } = this.world;
     const previousCave = exploration.inCave;
     const previousAnchor = gameplay.anchorOverride;
@@ -555,6 +564,7 @@ export class SaveSystem {
     try {
       this.apply(data);
       this.recoveryRequired = false;
+      if (!keepAutosaveProtected) this.preserveAutosave = false;
     } catch (error) {
       console.warn('[SaveSystem] load failed; restoring the previous world', error);
       try {
@@ -607,7 +617,7 @@ export class SaveSystem {
   }
 
   public save(slot: string): boolean {
-    if (this.recoveryRequired) return false;
+    if (this.recoveryRequired || (slot === AUTOSAVE_SLOT && this.preserveAutosave)) return false;
     try {
       localStorage.setItem(KEY_PREFIX + slot, this.serializeCapture());
       return true;
@@ -619,7 +629,18 @@ export class SaveSystem {
 
   public load(slot: string): boolean {
     const data = SaveSystem.read(slot);
-    return data !== null && this.restoreWorld(data);
+    if (!data) {
+      if (slot === AUTOSAVE_SLOT) {
+        try {
+          // A rejected file may still be recoverable. Keep it through startup fallback.
+          if (localStorage.getItem(KEY_PREFIX + slot) !== null) this.preserveAutosave = true;
+        } catch { /* Storage unavailable. */ }
+      }
+      return false;
+    }
+    const restored = this.restoreWorld(data);
+    if (!restored && slot === AUTOSAVE_SLOT) this.preserveAutosave = true;
+    return restored;
   }
 
   public static read(slot: string): WorldSaveData | null {
@@ -681,7 +702,7 @@ export class SaveSystem {
       if (!res.ok || signal?.aborted) return false;
       const data: unknown = await res.json();
       if (signal?.aborted || !isWorldSaveData(data)) return false;
-      return this.restoreWorld(data);
+      return this.restoreWorld(data, true);
     } catch {
       return false;
     }

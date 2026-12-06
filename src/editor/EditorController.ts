@@ -12,7 +12,7 @@ import type { RiverSystem } from '../world/rivers/RiverSystem';
 import { riverWorld, stringifyRivers } from '../world/rivers/RiverWorld';
 import type { RiverDef } from '../world/rivers/RiverTypes';
 import { CaveEditTool } from './CaveEditTool';
-import { BridgeEditTool } from './BridgeEditTool';
+import { BridgeEditTool, type BridgePlacement } from './BridgeEditTool';
 import type { BridgeSystem } from '../world/BridgeSystem';
 import type { CaveNetwork } from '../explore/cave/CaveNetwork';
 import type { PhysicsWorld } from '../physics/PhysicsWorld';
@@ -414,7 +414,21 @@ export class EditorController {
     if (!prop) return;
     this.pushUndo();
     const id = this.props.add(prop.type, prop.position.x + 1.5, prop.position.z, prop.rotationY, prop.scale, prop.grounded ? undefined : prop.position.y, prop.grounded, prop.length, prop.colors, prop.web, null, prop.tilt, prop.head);
+    if (id !== null && prop.pineGarland) this.props.setPineGarland(id, true);
     this.select(id);
+  }
+
+  public setSelectedPineGarland(enabled: boolean): void {
+    const id = this.state.selectedPropId;
+    if (id === null) return;
+    const prop = this.props.get(id);
+    if (prop?.type !== 'tree_pine' || !!prop.pineGarland === enabled) return;
+    this.trackChange('Гірлянда на ялині', () => !!this.props.get(id)?.pineGarland, (state) => {
+      this.props.setPineGarland(id, state);
+      this.select(id);
+    });
+    this.props.setPineGarland(id, enabled);
+    this.touch();
   }
 
   /** Algae: the selected stalk's own colours, or null for the panel's (push the undo step first). */
@@ -624,9 +638,8 @@ export class EditorController {
       const rect = this.dom.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
       const cursor = new THREE.Vector2((e.clientX - rect.left) / rect.width * 2 - 1, 1 - (e.clientY - rect.top) / rect.height * 2);
-      this.raycaster.setFromCamera(cursor, this.camera);
-      const hit = this.terrain.raycast(this.raycaster.ray, 300, this.hit);
-      if (hit && this.terrain.isInside(hit.x, hit.z)) this.bridges.pointerDown(hit);
+      const hit = this.bridgePlacementHit(cursor);
+      if (hit) this.bridges.pointerDown(hit);
     } else if (tool === 'cave') {
       this.raycaster.setFromCamera(this.input.mouseNDC, this.camera);
       this.caves.pointerDown(this.raycaster, this.input.mouseNDC);
@@ -764,8 +777,7 @@ export class EditorController {
     const { tool } = this.state;
     if (tool === 'bridge') {
       const aiming = !!this.bridges.picking && !this.looking;
-      if (aiming) this.updatePlacementHit(this.input.mouseNDC);
-      this.bridges.update(aiming && this.hasHit && this.terrain.isInside(this.hit.x, this.hit.z) ? this.hit : null);
+      this.bridges.update(aiming ? this.bridgePlacementHit(this.input.mouseNDC) : null);
       this.sceneHover?.(null);
       this.updateCursor(false);
       this.updateGhost(false);
@@ -796,6 +808,30 @@ export class EditorController {
     } else if (tool === 'place') {
       this.placeAtHit();
     }
+  }
+
+  private bridgePlacementHit(cursor: THREE.Vector2): BridgePlacement | null {
+    if (this.bridges.extending) {
+      this.raycaster.setFromCamera(cursor, this.camera);
+      const anchor = this.bridges.pickEdge(this.raycaster.ray);
+      if (anchor || this.bridges.picking === 'a') return anchor;
+    }
+    this.updatePlacementHit(cursor);
+    if (this.bridges.isPier) {
+      if (this.bridges.picking === 'b') {
+        if (!this.castOntoWater()) return null;
+      } else if (this.hasHit && this.hit.y < riverWorld.waterLevelAt(this.hit.x, this.hit.z)) {
+        return null;
+      }
+    }
+    if (!this.hasHit) return null;
+    const hit = this.bridges.extending ? this.bridges.projectExtension(this.hit) : this.hit;
+    if (!hit || !this.terrain.isInside(hit.x, hit.z)) return null;
+    if (this.bridges.extending) {
+      hit.y = riverWorld.waterLevelAt(hit.x, hit.z);
+      if (this.terrain.getHeight(hit.x, hit.z) >= hit.y) return null;
+    }
+    return hit;
   }
 
   private updatePlacementHit(cursor: THREE.Vector2): void {

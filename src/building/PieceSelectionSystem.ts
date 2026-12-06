@@ -6,6 +6,8 @@ import { isProceduralRoofPiece, getDefaultRoofConfig, isPieceBelowSurface } from
 import { ProceduralRoofConfig } from './ProceduralRoofSystem';
 import { BUILDING_CONFIG } from '../config/constants';
 import type { OutlineFillKind } from './OutlineFill';
+import { MODULE_SIZE } from './config/BuildingConstants';
+import { STAIR_RAIL_WIDTH, stairFlight, stairRailing } from './config/StairDimensions';
 
 export type ArrowSide =
   | 'left'
@@ -72,6 +74,11 @@ export function getPieceDimensions(type: BuildingPieceType, piece?: BuiltPiece):
     return new THREE.Vector3(cfg.maxX - cfg.minX, cfg.height, cfg.maxZ - cfg.minZ);
   }
 
+  const flight = stairFlight(type);
+  if (flight) return new THREE.Vector3(MODULE_SIZE, flight.rise, flight.run);
+  const railing = stairRailing(type);
+  if (railing) return new THREE.Vector3(STAIR_RAIL_WIDTH, railing.rise, railing.run);
+
   switch (shapeOf(type)) {
     case BuildingPieceType.WOOD_WALL_1X1:
       return new THREE.Vector3(1.0, 1.0, 0.12);
@@ -109,8 +116,6 @@ export function getPieceDimensions(type: BuildingPieceType, piece?: BuiltPiece):
       return new THREE.Vector3(1.0, 0.2, 1.0);
     case BuildingPieceType.STONE_FOUNDATION_2X2:
       return new THREE.Vector3(2.0, 1.0, 2.0);
-    case BuildingPieceType.WOOD_STAIRS_2X2:
-      return new THREE.Vector3(2.0, 2.0, 2.0);
     case BuildingPieceType.WOOD_ROOF_26:
       return new THREE.Vector3(2.0, 1.0, 2.0);
     case BuildingPieceType.ROOF_GABLE_2X2:
@@ -137,8 +142,6 @@ export function getPieceDimensions(type: BuildingPieceType, piece?: BuiltPiece):
     case BuildingPieceType.WOOD_RAILING_1M:
     case BuildingPieceType.WHITE_DECORATIVE_FENCE_1M:
       return new THREE.Vector3(1.0, 0.95, 0.12);
-    case BuildingPieceType.WOOD_STAIR_RAILING_2X2:
-      return new THREE.Vector3(0.12, 2.0, 2.0);
     default:
       return new THREE.Vector3(2.0, 2.0, 2.0);
   }
@@ -376,37 +379,25 @@ export function getPieceExtensionConfigs(type: BuildingPieceType, piece?: BuiltP
       break;
     }
 
-    // 4. Stairs (2.0 x 2.0 x 2.0)
+    case BuildingPieceType.WOOD_STAIRS_2X1:
+    case BuildingPieceType.WOOD_STAIRS_2X3:
     case BuildingPieceType.WOOD_STAIRS_2X2: {
-      // Up/Forward continuation (rises +2m and steps forward +2m)
-      configs.push({
-        side: 'top',
-        localPos: new THREE.Vector3(0, 1.0 + arrowDist, 1.0 + arrowDist),
-        direction: new THREE.Vector3(0, 0.7071, 0.7071),
-        targetLocalOffset: new THREE.Vector3(0, 2.0, 2.0),
-      });
-
-      // Down/Backward continuation (lowers -2m and steps back -2m)
-      configs.push({
-        side: 'bottom',
-        localPos: new THREE.Vector3(0, -1.0 - arrowDist, -1.0 - arrowDist),
-        direction: new THREE.Vector3(0, -0.7071, -0.7071),
-        targetLocalOffset: new THREE.Vector3(0, -2.0, -2.0),
-      });
-
-      // Parallel stairs: Left & Right
-      configs.push({
-        side: 'left',
-        localPos: new THREE.Vector3(-1.0 - arrowDist, 0, 0),
-        direction: new THREE.Vector3(-1, 0, 0),
-        targetLocalOffset: new THREE.Vector3(-2.0, 0, 0),
-      });
-      configs.push({
-        side: 'right',
-        localPos: new THREE.Vector3(1.0 + arrowDist, 0, 0),
-        direction: new THREE.Vector3(1, 0, 0),
-        targetLocalOffset: new THREE.Vector3(2.0, 0, 0),
-      });
+      for (const sign of [-1, 1]) {
+        const continuation = new THREE.Vector3(0, sign * dim.y, sign * dim.z);
+        const direction = continuation.clone().normalize();
+        configs.push({
+          side: sign < 0 ? 'bottom' : 'top',
+          localPos: continuation.clone().multiplyScalar(0.5).addScaledVector(direction, arrowDist),
+          direction,
+          targetLocalOffset: continuation,
+        });
+        configs.push({
+          side: sign < 0 ? 'left' : 'right',
+          localPos: new THREE.Vector3(sign * (dim.x / 2 + arrowDist), 0, 0),
+          direction: new THREE.Vector3(sign, 0, 0),
+          targetLocalOffset: new THREE.Vector3(sign * dim.x, 0, 0),
+        });
+      }
       break;
     }
 

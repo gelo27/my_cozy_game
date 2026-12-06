@@ -111,7 +111,7 @@ export const EditorUI: React.FC<EditorUIProps> = (props) => {
     { id: 'duckweed', icon: Sprout, label: 'Ряска (8)' },
     { id: 'pondTint', icon: Droplets, label: 'Колір ставка (0)' },
     { id: 'scatter', icon: SprayCan, label: 'Пензель об’єктів (9)' },
-    { id: 'bridge', icon: Construction, label: 'Мости' },
+    { id: 'bridge', icon: Construction, label: 'Мости й причали' },
   ];
   const tabs: { id: Tab; icon: React.ElementType; label: string }[] = [
     { id: 'voice', icon: AudioLines, label: 'Репліки NPC' },
@@ -715,6 +715,17 @@ const SelectedInspector: React.FC<{ engine: GameEngine; detailsOnly?: boolean }>
         />
         Прилипати до землі
       </label>
+      {prop.type === 'tree_pine' && (
+        <label className="flex items-center gap-2 text-zinc-300">
+          <input
+            type="checkbox"
+            checked={prop.pineGarland ?? false}
+            onChange={(e) => editor.setSelectedPineGarland(e.target.checked)}
+            className="accent-sky-500"
+          />
+          Кольорова гірлянда
+        </label>
+      )}
       {def?.chain && (
         <ChainLengthSlider
           kind={def.chain}
@@ -1837,6 +1848,7 @@ const SavePanel: React.FC<{ engine: GameEngine; notify: EditorUIProps['notify'] 
   const editor = w.editor;
   const [slots, setSlots] = useState(() => SaveSystem.listSlots());
   const [name, setName] = useState('level1');
+  const [pendingLoad, setPendingLoad] = useState<{ slot: string } | { file: File } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const refresh = () => setSlots(SaveSystem.listSlots());
   return (
@@ -1870,12 +1882,7 @@ const SavePanel: React.FC<{ engine: GameEngine; notify: EditorUIProps['notify'] 
                 {s.savedAt ? new Date(s.savedAt).toLocaleString() : '—'} · {s.sizeKb} КБ
               </div>
             </div>
-            <button className={`${btn} w-7 h-7 hover:bg-white/10`} title="Замінити поточний світ цим збереженням" onClick={() => {
-              if (!window.confirm(`Завантажити «${s.slot}» і замінити поточний світ?`)) return;
-              const ok = w.saves.load(s.slot);
-              if (ok) editor.markSaved();
-              notify(ok ? `Завантажено «${s.slot}»` : 'Несумісне збереження', ok ? 'success' : 'warn');
-            }}>
+            <button className={`${btn} w-7 h-7 hover:bg-white/10`} title="Замінити поточний світ цим збереженням" onClick={() => setPendingLoad({ slot: s.slot })}>
               <FolderOpen className="w-3.5 h-3.5" />
             </button>
             <button className={`${btn} w-7 h-7 hover:bg-white/10`} title="Перезаписати" onClick={() => {
@@ -1908,19 +1915,34 @@ const SavePanel: React.FC<{ engine: GameEngine; notify: EditorUIProps['notify'] 
             type="file"
             accept=".json"
             className="hidden"
-            onChange={async (e) => {
-              const f = e.target.files?.[0];
-              if (f) {
-                if (!window.confirm('Імпортувати файл і замінити поточний світ?')) { e.target.value = ''; return; }
-                const ok = await w.saves.importFile(f);
-                if (ok) editor.markSaved();
-                notify(ok ? 'Світ імпортовано' : 'Файл не підходить', ok ? 'success' : 'warn');
-              }
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) setPendingLoad({ file });
               e.target.value = '';
             }}
           />
         </div>
       </Section>
+      {pendingLoad && (
+        <div className="space-y-2 rounded-lg border border-amber-400/30 bg-amber-400/10 p-2" role="group" aria-label="Підтвердження завантаження світу">
+          <p>Відкрити «{'slot' in pendingLoad ? pendingLoad.slot : pendingLoad.file.name}» і замінити поточний світ?</p>
+          <div className="flex gap-2">
+            <button className={chip(true)} onClick={async () => {
+              setPendingLoad(null);
+              const ok = 'slot' in pendingLoad ? w.saves.load(pendingLoad.slot) : await w.saves.importFile(pendingLoad.file);
+              if (ok) {
+                editor.markSaved();
+                const pieces = w.character.buildAbility?.buildingManager.getPieceCount() ?? 0;
+                notify(`Світ завантажено · ${pieces} будівельних деталей`, 'success');
+              } else {
+                notify('Не вдалося завантажити світ', 'warn');
+              }
+              refresh();
+            }}>Завантажити світ</button>
+            <button className={chip(false)} onClick={() => setPendingLoad(null)}>Скасувати</button>
+          </div>
+        </div>
+      )}
       <button
         className={`${btn} gap-1.5 py-1.5 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25`}
         onClick={() => {

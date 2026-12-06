@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { riverWorld, type GridRect } from './rivers/RiverWorld';
-import { SEA_FLOOR_Y, WORLD_SIZE } from './WorldSettings';
+import { isMobileDevice, SEA_FLOOR_Y, WORLD_SIZE } from './WorldSettings';
 import { waterSettings } from './WaterSettings';
 import { DUCKWEED_GLSL, duckweedUniforms } from './Duckweed';
 import { pondTint } from './PondTint';
@@ -30,6 +30,7 @@ const V = WORLD_SIZE + 1;
 const SHORE_RANGE = 8;
 const LITE_WAVE_START = 24;
 const LITE_WAVE_END = 42;
+const MOBILE_WAVE_FILTER = isMobileDevice() ? '1.6' : '1.0';
 const BOAT_MASK_RADIUS = Math.hypot(BOAT_HALF_LENGTH, BOAT_HALF_WIDTH, 0.65);
 
 export const waterSurfaceUniforms = {
@@ -124,18 +125,22 @@ vec2 wsBed(vec2 xz, float inIsland) {
  * Wave slope at p (in the frame p is measured in), calmer with camera distance; shade = a little
  * light / dark from the waves, wob = a small wobble for edges.
  */
-vec2 wsWaves(vec2 p, float dist, out float shade, out float wob) {
+// Capture the pixel footprint before branching on river or estuary coverage.
+mat2 wsWaveGrad(vec2 p) {
+  return mat2(dFdx(p), dFdy(p)) * ${MOBILE_WAVE_FILTER};
+}
+vec2 wsWaves(vec2 p, mat2 grad, float dist, out float shade, out float wob) {
   float detail = 1.0 - smoothstep(uWsWaveB.z, uWsWaveB.w, dist);
-  vec3 n1 = texture2D(uWsNormals, p * uWsWaveB.x + uWsTime * uWsWaveA.w * vec2(0.011, 0.007)).xyz * 2.0 - 1.0;
+  vec2 uv1 = p * uWsWaveB.x + uWsTime * uWsWaveA.w * vec2(0.011, 0.007);
+  vec3 n1 = textureGrad(uWsNormals, uv1, grad[0] * uWsWaveB.x, grad[1] * uWsWaveB.x).xyz * 2.0 - 1.0;
   vec3 n2 = n1;
-  if (uWsLite > 0.5) {
-    // Compute derivatives before branching so mip selection stays defined at the LOD boundary.
-    vec2 uv = p * uWsWaveB.y + uWsTime * uWsWaveA.w * vec2(-0.015, 0.010);
-    vec2 dx = dFdx(uv), dy = dFdy(uv);
-    float layerMix = 1.0 - smoothstep(${LITE_WAVE_START.toFixed(1)}, ${LITE_WAVE_END.toFixed(1)}, dist);
-    if (layerMix > 0.0) n2 = mix(n1, textureGrad(uWsNormals, uv, dx, dy).xyz * 2.0 - 1.0, layerMix);
-  } else {
-    n2 = texture2D(uWsNormals, p * uWsWaveB.y + uWsTime * uWsWaveA.w * vec2(-0.015, 0.010)).xyz * 2.0 - 1.0;
+  float layerMix = uWsLite > 0.5
+    ? 1.0 - smoothstep(${LITE_WAVE_START.toFixed(1)}, ${LITE_WAVE_END.toFixed(1)}, dist)
+    : 1.0;
+  if (layerMix > 0.0) {
+    vec2 uv2 = p * uWsWaveB.y + uWsTime * uWsWaveA.w * vec2(-0.015, 0.010);
+    vec3 second = textureGrad(uWsNormals, uv2, grad[0] * uWsWaveB.y, grad[1] * uWsWaveB.y).xyz * 2.0 - 1.0;
+    n2 = mix(n1, second, layerMix);
   }
   shade = 0.94 + (n1.z + n2.z) * 0.04;
   wob = (n1.x + n2.y) * 0.6;
@@ -207,16 +212,16 @@ vec3 wsN;
 float wsFoam;
 ${WATER_SHARED_GLSL}
 uniform sampler2D uEstuary;
-vec2 wsCurrentWaves(vec2 xz, vec2 current, float dist, out float shade, out float wobble) {
+vec2 wsCurrentWaves(vec2 xz, mat2 grad, vec2 current, float dist, out float shade, out float wobble) {
 // Two offset phases let the current bend without stretching the waves over time.
 if (uWsLite > 0.5) {
   current *= 1.0 - smoothstep(${LITE_WAVE_START.toFixed(1)}, ${LITE_WAVE_END.toFixed(1)}, dist);
 }
 float phase = fract(uWsTime * 0.2);
-vec2 slope = wsWaves(xz - current * (phase * 5.0), dist, shade, wobble);
+vec2 slope = wsWaves(xz - current * (phase * 5.0), grad, dist, shade, wobble);
 if (dot(current, current) > 0.000001) {
   float shadeB, wobbleB;
-  vec2 other = wsWaves(xz - current * (fract(phase + 0.5) * 5.0), dist, shadeB, wobbleB);
+  vec2 other = wsWaves(xz - current * (fract(phase + 0.5) * 5.0), grad, dist, shadeB, wobbleB);
   float blend = abs(2.0 * phase - 1.0);
   slope = mix(slope, other, blend);
   shade = mix(shade, shadeB, blend);
@@ -255,8 +260,11 @@ float wsShoreLines(float d, vec2 dashP, float aa, float seed, float reachMax) {
     float n = wdNoise(dashP * uWsShoreA.w + vec2(gen * 13.7, gen * 5.3));
     float taper = smoothstep(uWsShoreB.x, uWsShoreB.x + 0.25, n);
     float hw = uWsShoreA.y * life * taper;
-    float dd = abs(d - lineD);
-    v = max(v, (1.0 - smoothstep(hw, hw + aa, dd)) * min(1.0, 2.0 * hw / aa));
+    // Average coverage over the pixel so subpixel lines seem to move continuously.
+    float dd = d - lineD;
+    float coverage = clamp(0.5 + (dd + hw) / aa, 0.0, 1.0)
+                   - clamp(0.5 + (dd - hw) / aa, 0.0, 1.0);
+    v = max(v, coverage);
   }
   // Lines thinner than a pixel far away: fade instead of flicker
   return v * (1.0 - smoothstep(0.06, 0.2, aa));
@@ -272,14 +280,14 @@ ${DUCKWEED_GLSL}
 
 /** Shared shading on both sides of the mesh boundary in a tidal mouth. */
 export const SEA_SURFACE_GLSL = /* glsl */ `
-vec4 wsSeaSurface(vec3 vSeaW, vec2 current, float opacity, float pond) {
+vec4 wsSeaSurface(vec3 vSeaW, mat2 grad, vec2 current, float opacity, float pond) {
 // Depth to the bed under this pixel (outside the island: the flat sea bed)
 float inIsland = wsInIsland(vSeaW.xz);
 vec2 seaBed = wsBed(vSeaW.xz, inIsland);
 float seaDepth = max(vSeaW.y - seaBed.x, 0.0);
 float seaDist = distance(vSeaW, cameraPosition);
 float shade, wobble;
-vec2 slope = wsCurrentWaves(vSeaW.xz, current, seaDist, shade, wobble);
+vec2 slope = wsCurrentWaves(vSeaW.xz, grad, current, seaDist, shade, wobble);
 // Simulated waves around the player (developer toggle): they tilt the surface, so they catch the sun
 float simH;
 vec2 simG;

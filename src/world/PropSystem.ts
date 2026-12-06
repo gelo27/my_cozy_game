@@ -1,5 +1,6 @@
 import { STORAGE_CHEST, STORAGE_CHEST_SPOT } from '../npc/FarmStorage';
 import * as THREE from 'three';
+import { PineGarlands, pineGarlandPhase } from './PineGarlands';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { PhysicsWorld } from '../physics/PhysicsWorld';
@@ -153,6 +154,7 @@ export interface PropInstance {
   webAnchors?: number[];
   /** Rock or spider web tilt about X and Z, in YXZ Euler order. */
   tilt?: [number, number];
+  pineGarland?: boolean;
 }
 
 export interface PropSaveData {
@@ -173,6 +175,7 @@ export interface PropSaveData {
   wa?: number[];
   /** Rock or spider web tilt (x, z). */
   t?: [number, number];
+  pineGarland?: boolean;
 }
 
 // ------------------------------------------------------------------ shared materials
@@ -589,6 +592,7 @@ interface PropBatch {
  */
 export class PropSystem {
   public readonly group = new THREE.Group();
+  public readonly pineGarlands = new PineGarlands();
   private readonly batches = new Map<string, PropBatch>();
   private readonly props = new Map<number, PropInstance>();
   private readonly unbatchedProps = new Set<PropInstance>();
@@ -684,6 +688,7 @@ export class PropSystem {
 
   /** Swaps the trees' geometries (all LODs) to the loaded models, including cells already built. */
   private applyTreeModels(lods: TreeLods): void {
+    if (lods.tree_pine) this.pineGarlands.setCrown(lods.tree_pine[0]);
     for (const [type, list] of Object.entries(lods)) {
       this.geometries.set(type, { geometry: list[0], materials: [foliageMaterialOf(type)] });
     }
@@ -886,6 +891,7 @@ export class PropSystem {
       const b = new PropBuilder();
       def.build(b);
       shared = b.build();
+      if (type === 'tree_pine') shared.materials = shared.materials.map(() => foliageMaterialOf(type));
       this.geometries.set(type, shared);
     }
     const mesh = new THREE.InstancedMesh(shared.geometry, shared.materials, 16);
@@ -916,11 +922,24 @@ export class PropSystem {
     const geometries = billboard ? [b.lod[0], billboard] : b.lod;
     const farthest = billboard ? [TREE_BILLBOARD_MATERIAL]
       : b.lod.at(-1)?.hasAttribute('crownUv') ? [CROWN_LOD_MATERIAL] : undefined;
-    const lods = new LodInstances(this.group, geometries, materials, b.mesh.boundingSphere!, b.mesh.name, farthest);
+    const colors = b.def.id === 'tree_pine' ? this.pineGarlandColorOf : undefined;
+    const lods = new LodInstances(this.group, geometries, materials, b.mesh.boundingSphere!, b.mesh.name, farthest, colors);
     for (const id of b.ids) lods.add(id, this.matrixOf(id, PropSystem._m2), this.levelFor(b, this.props.get(id)!, -1, lods.levels));
     // The master mesh keeps the instances (picking, chop poses) but the lists draw them
     b.mesh.visible = false;
     return lods;
+  }
+
+  private readonly pineGarlandColor = new THREE.Color();
+  private readonly pineGarlandColorOf = (id: number): THREE.Color | undefined =>
+    this.props.get(id)?.pineGarland ? this.pineGarlandColor.setRGB(pineGarlandPhase(id), 0, 0) : undefined;
+
+  public updatePineGarlands(dt: number, night: number, outside: boolean): void {
+    if (!this.pineGarlands.lights.size) return;
+    const maxDistance = MOBILE ? 46 : 65;
+    const billboard = this.geometries.get('tree_pine')?.geometry.hasAttribute('sway') && getTreeBillboard('tree_pine');
+    const distance = billboard ? Math.min(maxDistance, Math.max(1, veg.pineNearDist - veg.lodHysteresis)) : maxDistance;
+    this.pineGarlands.update(dt, night, outside ? distance : 0);
   }
 
   private treeBillboard(b: PropBatch): THREE.BufferGeometry | null {
@@ -1260,6 +1279,7 @@ export class PropSystem {
   public remove(id: number): void {
     const prop = this.props.get(id);
     if (!prop) return;
+    if (prop.pineGarland) this.pineGarlands.remove(id);
     this.detach(id);
     this.algae.remove(id);
     this.lilies.remove(id);
@@ -1276,6 +1296,21 @@ export class PropSystem {
     if (prop.type === HEDGE_TYPE) this.refreshHedges(prop.position.x, prop.position.z, prop.scale);
     this.editorHidden.delete(id);
     this.editorTopologyRevision++;
+    this.revision++;
+  }
+
+  public setPineGarland(id: number, enabled: boolean): void {
+    const prop = this.props.get(id);
+    const batch = this.batchOf.get(id);
+    if (prop?.type !== 'tree_pine' || !batch || !!prop.pineGarland === enabled) return;
+    prop.pineGarland = enabled || undefined;
+    if (enabled) {
+      this.pineGarlands.add(id, batch.mesh.geometry);
+      this.writeMatrix(batch, this.slotOf.get(id)!, prop);
+    } else {
+      this.pineGarlands.remove(id);
+    }
+    batch.lods?.refreshColor(id);
     this.revision++;
   }
 
@@ -1629,6 +1664,9 @@ export class PropSystem {
     batch.mesh.setMatrixAt(slot, PropSystem._m);
     batch.mesh.instanceMatrix.needsUpdate = true;
     batch.lods?.setMatrix(prop.id, PropSystem._m);
+    if (prop.pineGarland) {
+      this.pineGarlands.setTransform(prop.id, PropSystem._m, !this.editorHidden.has(prop.id) && (pose?.scale ?? 1) > 0);
+    }
   }
 
   private createBody(prop: PropInstance, def: PropDef): void {
@@ -1697,6 +1735,7 @@ export class PropSystem {
       w: p.web ? { ...p.web } : undefined,
       wa: p.webAnchors ? [...p.webAnchors] : undefined,
       t: p.tilt ? [+p.tilt[0].toFixed(4), +p.tilt[1].toFixed(4)] : undefined,
+      pineGarland: p.pineGarland,
     };
   }
 
@@ -1707,8 +1746,7 @@ export class PropSystem {
 
   public restoreEditorProp(id: number, data: PropSaveData | null): void {
     this.remove(id);
-    if (data) this.add(data.type, data.p[0], data.p[2], data.r, data.s, data.p[1], data.g !== false,
-      data.n, data.c, data.w, data.wa, data.t, data.hd, id);
+    if (data) this.addSavedProp(data, id);
   }
 
   public captureEditorProps(): Map<number, PropSaveData> {
@@ -1738,7 +1776,15 @@ export class PropSystem {
     for (const variant of generatedRocks) this.restoreGeneratedRock(variant.id, variant);
     // Grounded props follow the current heightmap on load; this also repairs older saves after
     // terrain generation changes such as the expanded, deeper coastline.
-    for (const d of data) this.add(d.type, d.p[0], d.p[2], d.r, d.s, d.g === false ? d.p[1] : undefined, d.g !== false, d.n, Array.isArray(d.c) && d.c.length === 2 ? d.c : null, d.w, d.wa, d.t, d.hd);
+    for (const prop of data) this.addSavedProp(prop);
+  }
+
+  private addSavedProp(data: PropSaveData, editorId?: number): void {
+    const y = editorId !== undefined || data.g === false ? data.p[1] : undefined;
+    const colors = Array.isArray(data.c) && data.c.length === 2 ? data.c : null;
+    const id = this.add(data.type, data.p[0], data.p[2], data.r, data.s, y, data.g !== false,
+      data.n, colors, data.w, data.wa, data.t, data.hd, editorId);
+    if (id !== null && data.pineGarland === true) this.setPineGarland(id, true);
   }
 
   /** Default decoration so a fresh world does not look empty. */

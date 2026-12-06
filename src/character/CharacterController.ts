@@ -166,10 +166,6 @@ export class CharacterController {
   /** Share of the usual speed on the ground underfoot (set by the engine: mud, puddles). */
   public groundSpeed = 1;
   public setIceContact(onIce: boolean): void {
-    if (onIce !== this.onIce) {
-      const R = this.physics.rapier.CoefficientCombineRule;
-      this.collider.setFrictionCombineRule(onIce ? R.Min : R.Average);
-    }
     this.onIce = onIce;
   }
   public maxWalkableSlope: number = CHARACTER_CONFIG.MAX_WALKABLE_SLOPE_DEG;
@@ -277,7 +273,9 @@ export class CharacterController {
       CHARACTER_CONFIG.CAPSULE_RADIUS
     )
       .setMass(CHARACTER_CONFIG.MASS)
-      .setFriction(0.0) // We control friction via impulse damping
+      // Movement handles traction, so surface friction must not slow jumps along walls.
+      .setFriction(0.0)
+      .setFrictionCombineRule(this.physics.rapier.CoefficientCombineRule.Min)
       .setRestitution(0.0)
       .setCollisionGroups(
         this.physics.packCollisionGroups(

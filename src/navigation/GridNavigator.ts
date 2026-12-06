@@ -28,10 +28,8 @@ import type { RoadClearance, RoadEdge, RoadGraph, RoadNode } from './RoadGraph';
  * Doors: a 0.84 m doorway is narrower than two grid cells, so cell centres rarely fit through it. Cells
  * inside a door opening, within DOOR_BAND of its plane, are tested on the doorway's centre line with
  * the door's own colliders ignored, which makes doorways walkable whether the door is open or closed;
- * cells further out see the real door, open leaves included. Every crossing gets a waypoint in front
- * of and behind the door (tagged with the door; beyond the leaf tips on the side they swing to) so
- * agents walk straight through the middle and know which door to open. The waypoints go in before
- * smoothing and are never skipped, so the legs to and from them are checked like the rest.
+ * cells further out see the permanent frame. Door waypoints line up NPCs with the opening and tell
+ * them which door to open. Near those waypoints, clearance is checked at the actual route positions.
  *
  * Cost control: cached cells are free, only new physics samples cost (~30 us each). Each findPath
  * call may take at most `sampleBudget` new samples; when it runs out the search returns the best
@@ -75,10 +73,8 @@ export interface NavDoor {
   half: number;
   /** Body holding the frame and leaf colliders (ignored when testing doorway cells). */
   body: RAPIER.RigidBody | null;
-  /** Side of the door plane (sign along the normal) that its open leaves stand on; 0 or unset when closed. */
-  swing?: number;
-  /** How far open leaves reach out from the door plane (m). */
-  reach?: number;
+  /** A leaf that can be opened during traversal. */
+  closedLeaf?: number;
 }
 
 export interface NavStairs {
@@ -119,11 +115,11 @@ const SQRT2 = Math.SQRT2;
 /** Steepest rise between neighbouring cells on a ramp (45° stairs: 0.5 m per cell, plus slack). */
 const MAX_SLOPE_STEP = 0.62;
 /**
- * Cells this close to a door plane are tested on the doorway centre line without the door
- * colliders: half a wall thickness plus the clearance radius and a little slack. Beyond it cells
- * see the real door, so an open leaf (standing out up to 0.9 m) blocks like any other obstacle.
+ * Grid cells this close to the plane can represent a doorway even if their centres land by a jamb.
+ * The actual approach and crossing are sampled separately against the frame.
  */
 const DOOR_BAND = 0.4;
+const DOOR_APPROACH = 0.7;
 /** Within this (m) of a goal on another floor, a partial search stops short instead of walking under it. */
 const SEARCH_NEAR = 6;
 const ROAD_MIN_DISTANCE = 18;
@@ -142,6 +138,7 @@ export class GridNavigator {
   private readonly solid = (c: RAPIER.Collider): boolean => !NPC_GHOST_COLLIDERS.has(c.handle);
   private readonly ray = new RAPIER.Ray({ x: 0, y: 0, z: 0 }, { x: 0, y: -1, z: 0 });
   private readonly box: RAPIER.Cuboid;
+  private readonly doorClearance: RAPIER.Cylinder;
   private readonly identity = { x: 0, y: 0, z: 0, w: 1 };
   private readonly flags =
     RAPIER.QueryFilterFlags.EXCLUDE_DYNAMIC | RAPIER.QueryFilterFlags.EXCLUDE_KINEMATIC | RAPIER.QueryFilterFlags.EXCLUDE_SENSORS;
@@ -171,6 +168,7 @@ export class GridNavigator {
   ) {
     // Starts above step height so stairs and kerbs don't count as obstacles
     this.box = new RAPIER.Cuboid(cfg.radius, (cfg.height - cfg.maxStepUp) / 2, cfg.radius);
+    this.doorClearance = new RAPIER.Cylinder(this.box.halfExtents.y, cfg.radius);
   }
 
   /** Forgets every cached cell (e.g. a save was loaded: cells sampled meanwhile saw a half-built world). */
@@ -281,7 +279,7 @@ export class GridNavigator {
   }
 
   private plan(start: THREE.Vector3, goal: THREE.Vector3, maxNodes: number, useRoads = true): PathPoint[] {
-    const s = this.snap(start.x, start.z, start.y);
+    const s = this.routeEndpoint(start);
     if (!s) {
       // Pressed against a wall: the agent's own cell fails the clearance test, step off it first
       const free = this.nearestWalkable(start, 2);
@@ -289,18 +287,29 @@ export class GridNavigator {
       const off = new THREE.Vector3(free.x, free.y, free.z) as PathPoint;
       return [off, ...this.plan(off, goal, maxNodes, useRoads)];
     }
-    let g = this.snap(goal.x, goal.z, goal.y);
+    let g = this.routeEndpoint(goal);
     if (!g) g = this.nearestWalkable(goal);
     if (!g) return [];
     const goalPt = new THREE.Vector3(g.x, g.y, g.z) as PathPoint;
 
-    // 1. Straight line (the common case in open terrain). Through a doorway it bends to the door
-    //    waypoints, so the legs to and from them must be clear too (an open leaf in the way)
-    if (this.lineWalkable(start.x, start.z, s.y, g.x, g.z, false, g.y)) {
-      const pts = this.withDoorPoints(start.x, start.z, s.y, [goalPt]);
-      if (pts.length === 1 || this.legsClear(start.x, start.z, s.y, pts)) {
-        if (this.inspection && useRoads) this.inspection.source = 'direct';
-        return pts;
+    // Try the aligned doorway route even if a straight line would hit the jamb.
+    const direct = this.withDoorPoints(start.x, start.z, s.y, [goalPt]);
+    if (this.legsClear(start.x, start.z, s.y, direct)) {
+      if (this.inspection && useRoads) this.inspection.source = 'direct';
+      return direct;
+    }
+
+    // A path parallel to a wall can start in a blocked grid cell on either side.
+    // Try the nearby opening explicitly before searching from those cell centres.
+    if (direct.length === 1) {
+      const door = this.doorBetween(start, goalPt);
+      if (door) {
+        const side = Math.sign((start.x - door.x) * door.nx + (start.z - door.z) * door.nz);
+        const via = [this.doorPoint(door, side), this.doorPoint(door, -side), goalPt];
+        if (this.legsClear(start.x, start.z, s.y, via)) {
+          if (this.inspection && useRoads) this.inspection.source = 'direct';
+          return via;
+        }
       }
     }
 
@@ -312,8 +321,7 @@ export class GridNavigator {
     const nodes = this.astar(s, g, maxNodes);
     if (nodes.length === 0) return [];
 
-    // 3. String pulling. Door waypoints go in first and are never skipped, so every leg to and
-    //    from a doorway is checked like any other (open leaves stand right next to the opening)
+    // 3. String pulling. Keep the doorway waypoints so agents align before crossing.
     const raw = nodes.map((n) => new THREE.Vector3(this.toWorld(n.cx), n.y, this.toWorld(n.cz)) as PathPoint);
     const pts = this.withDoorPoints(start.x, start.z, s.y, raw);
     const out: PathPoint[] = [];
@@ -461,17 +469,33 @@ export class GridNavigator {
     if (!this.doors.length) return path;
     const out: PathPoint[] = [];
     for (const p of path) {
+      const crossings: { door: NavDoor; t: number; side: number }[] = [];
       for (const d of this.doors) {
-        if (Math.abs(d.y - ay) > 1.5 && Math.abs(d.y - p.y) > 1.5) continue;
         const sa = (ax - d.x) * d.nx + (az - d.z) * d.nz;
         const sb = (p.x - d.x) * d.nx + (p.z - d.z) * d.nz;
-        if (sa * sb >= 0) continue;
+        if (Math.abs(sb) < 1e-6) continue;
+        if (Math.abs(sa) < 1e-6) {
+          // A grid node or a replanning agent can be exactly on the threshold.
+          if (Math.abs(ay - d.y) < 0.8 && Math.hypot(ax - d.x, az - d.z) <= d.half) {
+            crossings.push({ door: d, t: 0, side: -Math.sign(sb) });
+          }
+          continue;
+        }
+        if (sa * sb > 0) continue;
         // Where the segment crosses the door plane, measured along the door
         const t = sa / (sa - sb);
+        if (Math.abs(ay + (p.y - ay) * t - d.y) >= 0.8) continue;
         const lx = ax + (p.x - ax) * t - d.x, lz = az + (p.z - az) * t - d.z;
         if (Math.abs(lx * d.nz - lz * d.nx) > d.half + 0.6) continue;
-        const side = Math.sign(sa);
-        out.push(this.doorPoint(d, side), this.doorPoint(d, -side));
+        crossings.push({ door: d, t, side: Math.sign(sa) });
+      }
+      crossings.sort((a, b) => a.t - b.t);
+      for (const { door, side, t } of crossings) {
+        // Replace an intermediate grid node on the plane with the aligned pair.
+        // A route starting on the threshold only needs the exit.
+        if (t === 0 && out.length) out.pop();
+        if (t > 0 || p !== path[0]) out.push(this.doorPoint(door, side));
+        out.push(this.doorPoint(door, -side));
       }
       out.push(p);
       ax = p.x;
@@ -481,21 +505,60 @@ export class GridNavigator {
     return out;
   }
 
-  /** Waypoint on a door centre line; on the side its open leaves stand on, beyond their tips. */
+  /** Waypoint on the door centre line, clear of the frame. */
   private doorPoint(d: NavDoor, side: number): PathPoint {
-    // Open leaves need no berth: villagers walk through them (NPC_GHOST_COLLIDERS)
-    const off = 0.7;
-    const p: PathPoint = new THREE.Vector3(d.x + d.nx * off * side, d.y, d.z + d.nz * off * side);
+    const off = DOOR_APPROACH * side;
+    const p: PathPoint = new THREE.Vector3(d.x + d.nx * off, d.y, d.z + d.nz * off);
     p.door = d;
     return p;
   }
 
-  /** Every leg of a waypoint list is walkable, except the straight passages through doorways. */
+  private nearDoor(d: NavDoor, x: number, z: number, y: number): boolean {
+    const dx = x - d.x, dz = z - d.z;
+    return Math.abs(y - d.y) < 0.8 &&
+      Math.abs(dx * d.nx + dz * d.nz) <= DOOR_APPROACH + this.cfg.cell &&
+      Math.abs(dx * d.nz - dz * d.nx) <= d.half + 2;
+  }
+
+  private routeEndpoint(p: THREE.Vector3) {
+    const cell = this.snap(p.x, p.z, p.y);
+    if (cell || !this.doors.some(d => this.nearDoor(d, p.x, p.z, p.y))) return cell;
+    const actual = this.query(p.x, p.z, p.y, this.doorClearance);
+    return actual.walkable ? { x: p.x, y: actual.y, z: p.z } : null;
+  }
+
+  /** Nearest local doorway separating two floor positions, including approaches along the wall. */
+  public doorBetween(a: THREE.Vector3, b: THREE.Vector3, throughOpeningOnly = false): NavDoor | undefined {
+    this.checkRevision();
+    let best: NavDoor | undefined;
+    let distance = Infinity;
+    for (const d of this.doors) {
+      if (Math.abs(b.y - d.y) >= 0.8 || Math.abs(a.y - d.y) >= 0.8) continue;
+      if (!this.nearDoor(d, a.x, a.z, a.y) && !this.nearDoor(d, b.x, b.z, b.y)) continue;
+      const sa = (a.x - d.x) * d.nx + (a.z - d.z) * d.nz;
+      const sb = (b.x - d.x) * d.nx + (b.z - d.z) * d.nz;
+      if (sa * sb >= 0) continue;
+      if (throughOpeningOnly) {
+        const t = sa / (sa - sb);
+        const x = a.x + (b.x - a.x) * t - d.x;
+        const z = a.z + (b.z - a.z) * t - d.z;
+        if (Math.abs(x * d.nz - z * d.nx) > d.half) continue;
+      }
+      const length = Math.hypot(a.x - d.x, a.z - d.z) + Math.hypot(b.x - d.x, b.z - d.z);
+      if (length < distance) {
+        best = d;
+        distance = length;
+      }
+    }
+    return best;
+  }
+
+  /** Check every leg, allowing the leaf of a door on the route to be opened. */
   private legsClear(ax: number, az: number, ay: number, pts: PathPoint[], ground?: (x: number, z: number) => number): boolean {
     for (let i = 0; i < pts.length; i++) {
       const p = pts[i];
-      const through = i > 0 && p.door && pts[i - 1].door === p.door;
-      if (!through && !(Math.abs(this.segmentHeight(ax, az, ay, p.x, p.z, false, ground) - p.y) < 0.6)) return false;
+      const door = p.door ?? pts[i - 1]?.door;
+      if (!(Math.abs(this.segmentHeight(ax, az, ay, p.x, p.z, false, ground, door, door?.closedLeaf) - p.y) < 0.6)) return false;
       ax = p.x;
       az = p.z;
       ay = p.y;
@@ -542,18 +605,18 @@ export class GridNavigator {
   }
 
   /** Floor under a worker's next short step, using the same clearance and water cells as planning. */
-  public routeHeight(ax: number, az: number, ay: number, bx: number, bz: number): number {
+  public routeHeight(ax: number, az: number, ay: number, bx: number, bz: number, door?: NavDoor): number {
     this.checkRevision();
     this.sampleWater = !!this.cfg.waterPathHeight;
     try {
-      return this.segmentHeight(ax, az, ay, bx, bz, false);
+      return this.segmentHeight(ax, az, ay, bx, bz, false, undefined, door);
     } finally {
       this.sampleWater = false;
     }
   }
 
   private segmentHeight(ax: number, az: number, ay: number, bx: number, bz: number, cachedOnly: boolean,
-    ground?: (x: number, z: number) => number): number {
+    ground?: (x: number, z: number) => number, door?: NavDoor, skipLeaf?: number): number {
     const dx = bx - ax;
     const dz = bz - az;
     const len = Math.hypot(dx, dz);
@@ -561,24 +624,28 @@ export class GridNavigator {
     const n = Math.max(1, Math.ceil(len / step));
     let y = ay;
     let lastCx = this.toCell(ax), lastCz = this.toCell(az);
+    let wasExact = !!door && this.nearDoor(door, ax, az, y);
     for (let i = 1; i <= n; i++) {
       const t = i / n;
-      const cx = this.toCell(ax + dx * t);
-      const cz = this.toCell(az + dz * t);
-      if (i > 1 && cx === lastCx && cz === lastCz) continue;
+      const x = ax + dx * t, z = az + dz * t;
+      const cx = this.toCell(x), cz = this.toCell(z);
+      const exact = !!door && this.nearDoor(door, x, z, y);
+      if (exact && this.samples >= this.roadProbeLimit) return NaN;
+      if (!exact && !wasExact && i > 1 && cx === lastCx && cz === lastCz) continue;
       // Moving diagonally between cells: both side cells must be open too (no clipping corners)
-      if (cx !== lastCx && cz !== lastCz) {
+      if (!exact && !wasExact && cx !== lastCx && cz !== lastCz) {
         if (
           !this.passable(this.sample(cx, lastCz, y, cachedOnly), y, lastCx, lastCz, cx, lastCz, cachedOnly) ||
           !this.passable(this.sample(lastCx, cz, y, cachedOnly), y, lastCx, lastCz, lastCx, cz, cachedOnly)
         ) return NaN;
       }
-      const c = this.sample(cx, cz, y, cachedOnly);
+      const c = exact ? this.query(x, z, y, this.doorClearance, skipLeaf) : this.sample(cx, cz, y, cachedOnly);
       if (!this.passable(c, y, lastCx, lastCz, cx, cz, cachedOnly)) return NaN;
-      if (ground && !(Math.abs(c.y - ground(this.toWorld(cx), this.toWorld(cz))) < 0.65)) return NaN;
+      if (ground && !(Math.abs(c.y - ground(exact ? x : this.toWorld(cx), exact ? z : this.toWorld(cz))) < 0.65)) return NaN;
       y = c.y;
       lastCx = cx;
       lastCz = cz;
+      wasExact = exact;
     }
     return y;
   }
@@ -798,13 +865,13 @@ export class GridNavigator {
     return c;
   }
 
-  private query(x: number, z: number, refY: number): Cell {
+  private query(x: number, z: number, refY: number, shape?: RAPIER.Cylinder, skipLeaf?: number): Cell {
     const world = this.physics.world;
     if (!world) return { walkable: false, y: refY };
     this.samples++;
-    // Inside a doorway: test on its centre line, ignoring the door's own frame and leaf
+    // Only grid samples are shifted to fit the doorway. Precise samples keep the real position and frame.
     let exclude: RAPIER.RigidBody | undefined;
-    for (const d of this.doors) {
+    if (!shape) for (const d of this.doors) {
       if (Math.abs(refY - d.y) > 1.5) continue;
       const rx = x - d.x, rz = z - d.z;
       const across = rx * d.nx + rz * d.nz;
@@ -821,7 +888,8 @@ export class GridNavigator {
     this.ray.origin.x = x;
     this.ray.origin.y = top;
     this.ray.origin.z = z;
-    const hit = world.castRay(this.ray, this.cfg.maxStepUp + 0.6 + this.cfg.maxDrop + 3, true, this.flags, undefined, undefined, exclude, this.solid);
+    const solid = skipLeaf === undefined ? this.solid : (c: RAPIER.Collider) => c.handle !== skipLeaf && this.solid(c);
+    const hit = world.castRay(this.ray, this.cfg.maxStepUp + 0.6 + this.cfg.maxDrop + 3, true, this.flags, undefined, undefined, exclude, solid);
     // Started inside something (wall, trunk): not a floor or a clear swimming cell.
     if (hit && hit.timeOfImpact < 0.01) return { walkable: false, y: refY };
     const floorY = hit ? top - hit.timeOfImpact : -Infinity;
@@ -834,12 +902,12 @@ export class GridNavigator {
     const blocker = world.intersectionWithShape(
       { x, y: y + this.cfg.maxStepUp + half, z },
       this.identity,
-      this.box,
+      shape ?? this.box,
       this.flags,
       undefined,
       undefined,
       exclude,
-      this.solid
+      solid
     );
     return { walkable: !blocker, y };
   }

@@ -3,6 +3,7 @@ import { injectPlayerShadow } from '../character/PlayerShadow';
 import { isMobileDevice } from './WorldSettings';
 import { FlameField, fireFx, type FlameSpot } from './FlameField';
 import type { PropSystem } from './PropSystem';
+import type { PineGarlandLight } from './PineGarlands';
 import type { WeatherSystem } from './WeatherSystem';
 import { injectWaterline } from '../scene/WaterDetails';
 import { CLOUD_SHADOW_BEGIN, CLOUD_SHADOW_END, CLOUD_SHADOW_GLSL, cloudShadowUniforms } from './CloudShadows';
@@ -101,7 +102,7 @@ export const nightLightUniforms = {
   uFakeLightAlways: { value: 0 },
   /** Slots whose light is baked on the ground (GroundLight): the ground skips them, as a bit mask. */
   uFakeLightBaked: { value: 0 },
-  uFakeLightGarlands: { value: 0 },
+  uFakeLightBuildingBake: { value: 0 },
 };
 
 /**
@@ -189,7 +190,8 @@ const LIGHT_DECL = `
       uniform vec3 uFakeLightBoxMax[MAX_FAKE_LIGHTS];
       uniform int uFakeLightMode; // 0 legacy, 1 wrap, 2 wrap + room box
       #ifdef GARLAND_FACADE
-      uniform int uFakeLightGarlands;
+      uniform int uFakeLightBuildingBake;
+      uniform bool uBuildingNightBakeReady;
       #endif
       ${FAKE_LIGHT_MASK_GLSL}
       #ifdef FAKE_LIGHT_GROUND
@@ -211,7 +213,7 @@ const LIGHT_DECL = `
         // Only the slots whose light reaches this grid cell; none (most pixels at night) = no loop
         uint mask = fakeLightMask(wp);
         #ifdef GARLAND_FACADE
-        mask &= ~uint(uFakeLightGarlands);
+        if (uBuildingNightBakeReady) mask &= ~uint(uFakeLightBuildingBake);
         #endif
         #ifdef FAKE_LIGHT_GROUND
         // The ground has the steady lamps and the window spill baked: one fetch, any distance
@@ -391,7 +393,9 @@ interface LightSource {
   furniture: boolean;
   /** Steady and outside any room: its light on the ground is baked (GroundLight). */
   baked: boolean;
-  garlandRoof?: string;
+  facade?: boolean;
+  garlandGroup?: string | number;
+  pineGarland?: PineGarlandLight;
 }
 
 export type RoofGarlandLight = Pick<LightSource, 'pos' | 'range' | 'color'> & { roofId: string };
@@ -401,7 +405,7 @@ const FIRE_COLOR = new THREE.Color(1.0, 0.48, 0.18).multiplyScalar(2.1);
 const PLAYER_COLOR = new THREE.Color(1.0, 0.78, 0.55).multiplyScalar(0.45);
 const MAX_HALOS = 96;
 const MAX_GARLAND_LIGHTS = isMobileDevice() ? 3 : 6;
-const MAX_GARLAND_LIGHTS_PER_ROOF = isMobileDevice() ? 2 : 4;
+const MAX_GARLAND_LIGHTS_PER_GROUP = isMobileDevice() ? 2 : 4;
 const GARLAND_LIGHT_NEAR_SQ = 20 * 20;
 
 /**
@@ -409,12 +413,16 @@ const GARLAND_LIGHT_NEAR_SQ = 20 * 20;
  * halos around them (one draw call) and switches lamp bulbs on at dusk.
  */
 export class NightLighting {
+  public facadeLamps: readonly BakedLamp[] = [];
   private sources: LightSource[] = [];
   private garlandInput?: readonly RoofGarlandLight[];
   private garlandSources: LightSource[] = [];
   private readonly garlandSourceCache = new WeakMap<RoofGarlandLight, LightSource>();
+  private pineGarlandSources: LightSource[] = [];
+  private readonly pineGarlandSourceCache = new WeakMap<PineGarlandLight, LightSource>();
+  private pineGarlandRevision = -1;
   private outdoorSources: LightSource[] = [];
-  private readonly garlandCounts = new Map<string, number>();
+  private readonly garlandCounts = new Map<string | number, number>();
   private lastPropsRevision = -1;
   private extraProvider: (() => ExtraLight[]) | null = null;
   private extraRevision: (() => number) | null = null;
@@ -563,13 +571,40 @@ export class NightLighting {
       let source = this.garlandSourceCache.get(light);
       if (!source) {
         const { pos, range, color, roofId } = light;
-        source = { pos, range, color, garlandRoof: roofId, flicker: 0, seed: 0, box: null, furniture: false, baked: false };
+        source = { pos, range, color, garlandGroup: roofId, flicker: 0, seed: 0, box: null, furniture: false, baked: false };
         this.garlandSourceCache.set(light, source);
       }
       return source;
     }) ?? [];
-    this.outdoorSources = this.garlandSources.length ? this.sources.concat(this.garlandSources) : this.sources;
+    this.refreshOutdoorSources();
+  }
+
+  private refreshOutdoorSources(): void {
+    this.outdoorSources = this.garlandSources.length || this.pineGarlandSources.length
+      ? this.sources.concat(this.garlandSources, this.pineGarlandSources)
+      : this.sources;
     this.selectTimer = 0;
+  }
+
+  private refreshPineGarlands(): void {
+    const garlands = this.props.pineGarlands;
+    if (this.pineGarlandRevision === garlands.lightRevision) return;
+    this.pineGarlandRevision = garlands.lightRevision;
+    this.pineGarlandSources.length = 0;
+    for (const light of garlands.lights) {
+      if (!light.active) continue;
+      let source = this.pineGarlandSourceCache.get(light);
+      if (!source) {
+        source = { pos: light.pos, range: light.range, color: new THREE.Color(), garlandGroup: light.treeId,
+          pineGarland: light, flicker: 0, seed: 0, box: null, furniture: false, baked: false };
+        this.pineGarlandSourceCache.set(light, source);
+      }
+      source.range = light.range;
+      this.pineGarlandSources.push(source);
+    }
+    // The slot can keep its identity while a tree moves to a different grid cell.
+    if (this.slots.some(({ s }) => s.pineGarland)) this.gridSlots.length = 0;
+    this.refreshOutdoorSources();
   }
 
   /**
@@ -607,6 +642,7 @@ export class NightLighting {
     }
     if (rebuild) this.rebuildSources();
     else if (this.ground && this.ground.spillRevision() !== this.ground.seenSpills) this.rebakeGround();
+    this.refreshPineGarlands();
     const dayPlayer = night < 1 && this.forcedDark === 0 ? playerPos : null;
     const daySwitch = this.updateDaySources(dt, dayPlayer, interiors, rebuild);
     if (dayPlayer && night < 0.02 && daySwitch !== null) this.onDayLightSwitch?.(daySwitch);
@@ -647,7 +683,7 @@ export class NightLighting {
       let n = 0;
       const sources = night < 0.02 ? this.daySources : this.forcedDark > 0 ? this.sources : this.outdoorSources;
       for (const src of sources) {
-        if (src.garlandRoof && src.pos.distanceToSquared(cameraPos) > GARLAND_LIGHT_NEAR_SQ) continue;
+        if (src.garlandGroup !== undefined && src.pos.distanceToSquared(cameraPos) > GARLAND_LIGHT_NEAR_SQ) continue;
         // A room lamp's light stays inside its room: from afar only its windows show it (WindowGlow),
         // so it gets a slot only while the camera or the player is near enough to look in
         if (src.box && !(nearBox(src.box, cameraPos) || (playerPos !== null && nearBox(src.box, playerPos)))) continue;
@@ -667,10 +703,10 @@ export class NightLighting {
       let garlandCount = 0;
       for (const { s } of cand) {
         if (this.wanted.length >= maxFromProps) break;
-        if (s.garlandRoof) {
-          const count = this.garlandCounts.get(s.garlandRoof) ?? 0;
-          if (garlandCount >= MAX_GARLAND_LIGHTS || count >= MAX_GARLAND_LIGHTS_PER_ROOF) continue;
-          this.garlandCounts.set(s.garlandRoof, count + 1);
+        if (s.garlandGroup !== undefined) {
+          const count = this.garlandCounts.get(s.garlandGroup) ?? 0;
+          if (garlandCount >= MAX_GARLAND_LIGHTS || count >= MAX_GARLAND_LIGHTS_PER_GROUP) continue;
+          this.garlandCounts.set(s.garlandGroup, count + 1);
           garlandCount++;
         }
         this.wanted.push(s);
@@ -684,24 +720,24 @@ export class NightLighting {
       const slot = this.slots[i];
       slot.w = this.wanted.includes(slot.s) ? Math.min(1, slot.w + fade) : slot.w - fade;
       slot.dayWeight = this.daySources.has(slot.s) ? Math.min(1, slot.dayWeight + fade) : Math.max(0, slot.dayWeight - fade);
-      if (slot.w <= 0) this.slots.splice(i, 1);
+      if (slot.w <= 0 || slot.s.pineGarland?.active === false) this.slots.splice(i, 1);
     }
     this.garlandCounts.clear();
     let garlandCount = 0;
     for (const { s } of this.slots) {
-      if (!s.garlandRoof) continue;
+      if (s.garlandGroup === undefined) continue;
       garlandCount++;
-      this.garlandCounts.set(s.garlandRoof, (this.garlandCounts.get(s.garlandRoof) ?? 0) + 1);
+      this.garlandCounts.set(s.garlandGroup, (this.garlandCounts.get(s.garlandGroup) ?? 0) + 1);
     }
     for (const src of this.wanted) {
       if (this.slots.length >= maxFromProps) break;
       let has = false;
       for (let i = 0; i < this.slots.length; i++) if (this.slots[i].s === src) { has = true; break; }
       if (has) continue;
-      if (src.garlandRoof) {
-        const count = this.garlandCounts.get(src.garlandRoof) ?? 0;
-        if (garlandCount >= MAX_GARLAND_LIGHTS || count >= MAX_GARLAND_LIGHTS_PER_ROOF) continue;
-        this.garlandCounts.set(src.garlandRoof, count + 1);
+      if (src.garlandGroup !== undefined) {
+        const count = this.garlandCounts.get(src.garlandGroup) ?? 0;
+        if (garlandCount >= MAX_GARLAND_LIGHTS || count >= MAX_GARLAND_LIGHTS_PER_GROUP) continue;
+        this.garlandCounts.set(src.garlandGroup, count + 1);
         garlandCount++;
       }
       this.slots.push({ s: src, w: 0, dayWeight: 0 });
@@ -709,11 +745,12 @@ export class NightLighting {
 
     let n = 0;
     let baked = 0;
-    let garlands = 0;
+    let buildingBake = 0;
     const v = this.viewPos;
     for (const { s, w, dayWeight } of this.slots) {
       if (s.baked && this.ground) baked |= 1 << n;
-      if (s.garlandRoof) garlands |= 1 << n;
+      if (s.pineGarland) this.props.pineGarlands.sampleLight(s.pineGarland, s.color);
+      else if (s.garlandGroup !== undefined || s.facade) buildingBake |= 1 << n;
       const flicker = s.flicker ? 0.82 + 0.18 * Math.sin(this.time * (11 + s.seed * 5) + s.seed * 20) * Math.sin(this.time * 4.7) : 1;
       v.copy(s.pos).applyMatrix4(view);
       u.uFakeLightPos.value[n].set(v.x, v.y, v.z, s.range);
@@ -735,7 +772,7 @@ export class NightLighting {
     }
     u.uFakeLightCount.value = n;
     u.uFakeLightBaked.value = baked;
-    u.uFakeLightGarlands.value = garlands;
+    u.uFakeLightBuildingBake.value = buildingBake;
     // The player lantern (after the prop slots) lights wherever the player goes: not in the grid
     u.uFakeLightAlways.value = n > this.slots.length ? 1 << this.slots.length : 0;
     this.updateGrid();
@@ -832,6 +869,7 @@ export class NightLighting {
         box: null,
         furniture: false,
         baked: isLamp,
+        facade: isLamp,
       });
       if (h < MAX_HALOS) {
         this.haloPos.set([pos.x, pos.y, pos.z], h * 3);
@@ -864,18 +902,21 @@ export class NightLighting {
         h++;
       }
     }
+    const facadeLamps = this.sources.filter((source) => source.facade);
+    if (facadeLamps.length !== this.facadeLamps.length || facadeLamps.some((lamp, i) =>
+      !lamp.pos.equals(this.facadeLamps[i].pos) || lamp.range !== this.facadeLamps[i].range
+    )) this.facadeLamps = facadeLamps;
     const geo = this.halos.geometry;
     (geo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
     (geo.attributes.sizePulse as THREE.BufferAttribute).needsUpdate = true;
     (geo.attributes.haloColor as THREE.BufferAttribute).needsUpdate = true;
     geo.setDrawRange(0, h);
-    this.outdoorSources = this.garlandSources.length ? this.sources.concat(this.garlandSources) : this.sources;
+    this.refreshOutdoorSources();
     this.flames.setSpots(flames);
     this.rebakeGround();
-    this.selectTimer = 0;
     // Sources were recreated: keep the fade of lights that are still there (same position)
     for (const slot of this.slots) {
-      if (slot.s.garlandRoof) continue;
+      if (slot.s.garlandGroup !== undefined) continue;
       const same = this.sources.find((src) => src.pos.equals(slot.s.pos));
       if (same) slot.s = same;
     }

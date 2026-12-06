@@ -2,18 +2,22 @@ import * as THREE from 'three';
 import { injectGarlandFacadeLight } from './GarlandFacadeLight';
 import { bindGarlandMask, GARLAND_MASK_GLSL } from './GarlandBulbMask';
 import { createRoofSurfaceMaterial, getRoofShingleMaterial, PROCEDURAL_ROOF_MATERIALS, ROOF_STYLES, type RoofStyle } from './ProceduralRoofSystem';
-import { BUILDING_MATERIALS, WINDOW_GLOW_COLOR, WINDOW_GLOW_STEP } from './config/BuildingMaterials';
+import { BUILDING_MATERIALS, DORMER_GLASS, WINDOW_GLOW_COLOR, WINDOW_GLOW_STEP } from './config/BuildingMaterials';
 import { GLASS_NIGHT } from '../scene/GlassMatcap';
 import { GLASS_FROST } from '../scene/GlassFrost';
 import { isGreenhousePiece, isWindowOrDoorPiece, BuildingPieceType, type BuiltPiece } from './types/BuildingTypes';
+import { RECTANGULAR_WINDOW_FRAME } from './config/BuildingConstants';
 import { bakeOpeningTile, OPENING_SOLID_ALPHA } from './HouseLodOpeningTile';
 import type { WallPaintingSystem } from './WallPaintingSystem';
 import { injectRoofSnow } from './RoofSnow';
+import { injectWallCornerTrim } from './WallCornerTrim';
+import { getHalfTimberGableMaterial, HALF_TIMBER_UV_GLSL, HALF_TIMBER_WALLPAPER_ID } from './textures/HalfTimberTextures';
 
 const SIZE = 32;
 export const HOUSE_TILE_INSET = 0.5 / SIZE;
 export const HOUSE_GARLAND_TILE = 255;
 const OPENING_TYPES = Object.values(BuildingPieceType).filter((type) => !isGreenhousePiece(type) && isWindowOrDoorPiece(type));
+const GABLE_WINDOW_GLASS = new THREE.MeshLambertMaterial({ color: DORMER_GLASS.color });
 
 /** Shared downsampled albedo layers use independent mipmaps and repeat without atlas seams. */
 export class HouseLodTextures {
@@ -32,6 +36,9 @@ export class HouseLodTextures {
       ...paint.getWallpapers().filter((wall) => wall.category !== 'floor' && wall.category !== 'ceiling').map((wall) => wall.material),
       BUILDING_MATERIALS.stone,
       PROCEDURAL_ROOF_MATERIALS.gableWall,
+      PROCEDURAL_ROOF_MATERIALS.woodTrim,
+      GABLE_WINDOW_GLASS,
+      getHalfTimberGableMaterial(),
     ]);
     for (const material of surfaces) this.materialLayers.set(material, this.materialLayers.size);
     this.firstRoof = this.materialLayers.size;
@@ -51,6 +58,11 @@ export class HouseLodTextures {
     this.context = canvas.getContext('2d', { willReadFrequently: true })!;
 
     const layers = { value: this.texture };
+    const timberWall = paint.getAllMaterials()[paint.getMaterialIndex(HALF_TIMBER_WALLPAPER_ID)] as THREE.MeshLambertMaterial;
+    const timberLayers = { value: new THREE.Vector2(
+      this.materialLayers.get(timberWall) ?? -1,
+      this.materialLayers.get(getHalfTimberGableMaterial()) ?? -1,
+    ) };
     const firstOpening = this.firstOpening.toFixed(1);
     const solidAlpha = (OPENING_SOLID_ALPHA / 255).toFixed(8);
     const glowColor = { value: WINDOW_GLOW_COLOR.clone().multiplyScalar(WINDOW_GLOW_STEP) };
@@ -61,8 +73,10 @@ export class HouseLodTextures {
       THREE.Material.prototype.onBeforeCompile.call(this, shader, renderer);
       injectRoofSnow(shader);
       injectGarlandFacadeLight(shader);
+      injectWallCornerTrim(shader);
       bindGarlandMask(shader.uniforms);
       shader.uniforms.houseTextures = layers;
+      shader.uniforms.houseTimberLayers = timberLayers;
       shader.uniforms.houseGlassNight = GLASS_NIGHT;
       shader.uniforms.houseGlassFrost = GLASS_FROST;
       shader.uniforms.houseGlowColor = glowColor;
@@ -83,7 +97,9 @@ vHouseUv = uv;`);
       shader.fragmentShader = shader.fragmentShader
         .replace('#include <common>', `#include <common>
 uniform highp sampler2DArray houseTextures;
+uniform vec2 houseTimberLayers;
 ${GARLAND_MASK_GLSL}
+${HALF_TIMBER_UV_GLSL}
 uniform float houseGlassNight;
 uniform float houseGlassFrost;
 uniform vec3 houseGlowColor;
@@ -98,7 +114,12 @@ if (garlandTile) {
   garlandCoverage = garlandBulbCoverage(vHouseUv, length(vViewPosition));
   if (garlandCoverage < 0.16) discard;
 } else {
-  houseTexel = texture(houseTextures, vec3(vHouseUv, vHouseTile));
+  bool timberGable = vHouseTile == houseTimberLayers.y;
+  vec2 tileUv = vHouseUv;
+  if (timberGable || vHouseTile == houseTimberLayers.x) {
+    tileUv = halfTimberUv(vHouseUv, vViewPosition, timberGable, ${HOUSE_TILE_INSET});
+  }
+  houseTexel = texture(houseTextures, vec3(tileUv, vHouseTile));
   if (vHouseTile >= ${firstOpening} && houseTexel.a < 0.4 * ${solidAlpha}) discard;
   diffuseColor.rgb *= houseTexel.rgb;
 }`)
@@ -111,11 +132,15 @@ totalEmissiveRadiance += houseGlowColor * (houseGlassNight * vHouseGlow * houseG
 }
 #include <opaque_fragment>`);
     };
-    this.material.customProgramCacheKey = () => `house-lod-textures-glow-frost-shelter-${firstOpening}`;
+    this.material.customProgramCacheKey = () => `house-lod-textures-glow-frost-shelter-corner-trim-timber-${firstOpening}`;
   }
 
   public get foundation(): number {
     return this.surface(BUILDING_MATERIALS.stone);
+  }
+
+  public gableWindow(mat: 1 | 3): number {
+    return this.surface(mat === 1 ? PROCEDURAL_ROOF_MATERIALS.woodTrim : GABLE_WINDOW_GLASS);
   }
 
   public wall(id: string): number {
@@ -137,7 +162,9 @@ totalEmissiveRadiance += houseGlowColor * (houseGlassNight * vHouseGlow * houseG
   }
 
   public opening(piece: Pick<BuiltPiece, 'type' | 'meshGroup'>, side: 1 | -1): number {
-    const layer = this.firstOpening + this.openingLayers.get(piece.type)! + (side === 1 ? 0 : 1);
+    const frame = piece.meshGroup.getObjectByName(RECTANGULAR_WINDOW_FRAME);
+    const exteriorSide = frame?.rotation.y === Math.PI ? -1 : 1;
+    const layer = this.firstOpening + this.openingLayers.get(piece.type)! + (side === exteriorSide ? 0 : 1);
     if (!this.loaded.has(layer)) {
       const sources = new Map<THREE.MeshLambertMaterial, Uint8Array>();
       const pixels = bakeOpeningTile(piece, side, SIZE, (material) => {

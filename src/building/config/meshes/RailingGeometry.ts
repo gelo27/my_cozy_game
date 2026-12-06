@@ -1,6 +1,5 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { MODULE_SIZE, HALF_SIZE } from '../BuildingConstants';
 import { BUILDING_MATERIALS } from '../BuildingMaterials';
 import type { PieceMeshTemplate } from './PieceMeshTemplate';
 
@@ -85,96 +84,6 @@ export function buildStraightRailingGeometry(width: number, height: number = 0.9
       b.translate(bx, balusterY, 0);
       woodGeos.push(b);
     }
-  }
-
-  const mergedWood = mergeGeometries(woodGeos)!;
-  woodGeos.forEach((g) => g.dispose());
-
-  const mergedDark = mergeGeometries(darkGeos)!;
-  darkGeos.forEach((g) => g.dispose());
-
-  const finalGeo = mergeGeometries([mergedWood, mergedDark], true)!;
-  mergedWood.dispose();
-  mergedDark.dispose();
-
-  return {
-    geometry: finalGeo,
-    materials: [BUILDING_MATERIALS.wood, BUILDING_MATERIALS.woodDark],
-    boundingBox: new THREE.Box3(),
-  };
-}
-
-/**
- * Builds stylized 45-degree sloped stair railing geometry for WOOD_STAIRS_2X2.
- * Mounts flush to stair sockets side_left and side_right.
- */
-export function buildStairRailingGeometry(): PieceMeshTemplate {
-  const woodGeos: THREE.BufferGeometry[] = [];
-  const darkGeos: THREE.BufferGeometry[] = [];
-
-  const slopeLength = Math.sqrt(2) * MODULE_SIZE; // 2.828m
-  const postThickness = 0.08;
-
-  // 1. Bottom newel post at landing foot (z = -HALF_SIZE = -1.0, y goes from -1.0 to 0.0)
-  const postBot = new THREE.BoxGeometry(postThickness, 1.0, postThickness);
-  postBot.translate(0, -0.5, -HALF_SIZE);
-  darkGeos.push(postBot);
-
-  const capBot = new THREE.BoxGeometry(postThickness * 1.25, 0.03, postThickness * 1.25);
-  capBot.translate(0, 0.015, -HALF_SIZE);
-  darkGeos.push(capBot);
-
-  // 2. Top newel post at top landing (z = HALF_SIZE = 1.0, y goes from 1.0 to 2.0)
-  const postTop = new THREE.BoxGeometry(postThickness, 1.0, postThickness);
-  postTop.translate(0, 1.5, HALF_SIZE);
-  darkGeos.push(postTop);
-
-  const capTop = new THREE.BoxGeometry(postThickness * 1.25, 0.03, postThickness * 1.25);
-  capTop.translate(0, 2.015, HALF_SIZE);
-  darkGeos.push(capTop);
-
-  // 3. Middle newel post at half-flight (z = 0, y goes from 0.0 to 1.0)
-  const postMid = new THREE.BoxGeometry(postThickness, 1.0, postThickness);
-  postMid.translate(0, 0.5, 0);
-  darkGeos.push(postMid);
-
-  const capMid = new THREE.BoxGeometry(postThickness * 1.25, 0.03, postThickness * 1.25);
-  capMid.translate(0, 1.015, 0);
-  darkGeos.push(capMid);
-
-  // 4. Slanted top handrail (angle = -45 deg, connecting post tops from y=0 to y=2)
-  const handrailH = 0.06;
-  const handrailD = 0.10;
-  const handrail = new THREE.BoxGeometry(handrailD, handrailH, slopeLength * 1.02);
-  handrail.rotateX(-Math.PI / 4);
-  handrail.translate(0, 1.0 - handrailH / 2.0, 0);
-  darkGeos.push(handrail);
-
-  // 5. Slanted bottom rail (parallel to handrail, ~0.25 above step line)
-  const botRailH = 0.04;
-  const botRailD = 0.06;
-  const botRail = new THREE.BoxGeometry(botRailD, botRailH, slopeLength * 1.02);
-  botRail.rotateX(-Math.PI / 4);
-  botRail.translate(0, 0.25, 0);
-  woodGeos.push(botRail);
-
-  // 6. Vertical balusters for steps (5 steps along the run)
-  const balusterThick = 0.035;
-  const stepCount = 5;
-  const stepD = MODULE_SIZE / stepCount; // 0.4m
-
-  for (let i = 0; i < stepCount; i++) {
-    // Skip i = 2 because middle post is at z = 0
-    if (i === 2) continue;
-    const z = -HALF_SIZE + (i + 0.5) * stepD;
-    const stepCenterY = z; // on 45-degree slope, y = z
-    const balusterBotY = stepCenterY + 0.25 + botRailH / 2.0;
-    const balusterTopY = stepCenterY + 1.0 - handrailH;
-    const bH = balusterTopY - balusterBotY;
-
-    const baluster = new THREE.BoxGeometry(balusterThick, bH, balusterThick);
-    baluster.translate(0, balusterBotY + bH / 2.0, z);
-    woodGeos.push(baluster);
   }
 
   const mergedWood = mergeGeometries(woodGeos)!;

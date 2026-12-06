@@ -3,6 +3,7 @@ export const MODULE_SIZE = 2.0;
 export const HALF_SIZE = MODULE_SIZE / 2.0; // 1.0m
 export const WALL_THICKNESS = 0.16;
 export const FLOOR_THICKNESS = 0.12;
+export const RECTANGULAR_WINDOW_FRAME = 'rectangularWindowFrame';
 
 /** Bay sill footprint in local X/Z, starting at the rear left jamb. */
 export const BAY_FOOTPRINT = [[-1.25, -0.08], [-1.25, 0.08], [-0.72, 0.6],

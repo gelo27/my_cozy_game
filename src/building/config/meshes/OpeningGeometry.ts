@@ -16,85 +16,82 @@ function glassPane(width: number, height: number, depth: number, x: number, y: n
   return geometry;
 }
 
-/**
- * Builds stylized separate window geometry with larger outer frame,
- * smaller inner frame, cross-braces, translucent glass, and warm honey checker texture.
- */
+/** Exterior casing faces local +Z; the interior stool and apron face -Z. */
 export function buildWindowPieceGeometry(width: number, height: number): PieceMeshTemplate {
-  // 1. Larger outer frame (рамка зовнішня більша)
-  const outerBorder = 0.12;
-  const outerThickness = 0.16; // slightly thicker than wall (0.12)
+  const halfWall = WALL_THICKNESS / 2;
+  const top = height / 2;
+  const bottom = -top;
+  const casing = width <= 1 ? 0.12 : 0.15;
+  const revealW = width - casing * 2;
+  const revealTop = top - 0.137;
+  const revealBottom = bottom + 0.103;
+  const revealH = revealTop - revealBottom;
+  const revealY = (revealTop + revealBottom) / 2;
+  const stileX = (width + revealW) / 4;
+  const frame: THREE.BufferGeometry[] = [];
+  const board = (w: number, h: number, x: number, y: number, back: number, front: number) => {
+    frame.push(new THREE.BoxGeometry(w, h, front - back).translate(x, y, (back + front) / 2));
+  };
 
-  const outerTop = new THREE.BoxGeometry(width, outerBorder, outerThickness);
-  outerTop.translate(0, height / 2 - outerBorder / 2, 0);
-
-  const outerBottom = new THREE.BoxGeometry(width, outerBorder, outerThickness);
-  outerBottom.translate(0, -height / 2 + outerBorder / 2, 0);
-
-  const outerHeight = Math.max(0.1, height - outerBorder * 2);
-  const outerLeft = new THREE.BoxGeometry(outerBorder, outerHeight, outerThickness);
-  outerLeft.translate(-width / 2 + outerBorder / 2, 0, 0);
-
-  const outerRight = new THREE.BoxGeometry(outerBorder, outerHeight, outerThickness);
-  outerRight.translate(width / 2 - outerBorder / 2, 0, 0);
-
-  // 2. Smaller inner frame (рамка внутрішня менша)
-  const innerMargin = outerBorder;
-  const innerOpeningW = width - innerMargin * 2;
-  const innerOpeningH = height - innerMargin * 2;
-  const innerBorder = 0.05;
-  const innerThickness = 0.13;
-
-  const innerTop = new THREE.BoxGeometry(innerOpeningW, innerBorder, innerThickness);
-  innerTop.translate(0, innerOpeningH / 2 - innerBorder / 2, 0);
-
-  const innerBottom = new THREE.BoxGeometry(innerOpeningW, innerBorder, innerThickness);
-  innerBottom.translate(0, -innerOpeningH / 2 + innerBorder / 2, 0);
-
-  const innerMidH = Math.max(0.05, innerOpeningH - innerBorder * 2);
-  const innerLeft = new THREE.BoxGeometry(innerBorder, innerMidH, innerThickness);
-  innerLeft.translate(-innerOpeningW / 2 + innerBorder / 2, 0, 0);
-
-  const innerRight = new THREE.BoxGeometry(innerBorder, innerMidH, innerThickness);
-  innerRight.translate(innerOpeningW / 2 - innerBorder / 2, 0, 0);
-
-  // 3. Cross-bracing / crossbars (з перехрестями)
-  const crossThickness = 0.11;
-  const crossWidth = 0.04;
-  const crossHoriz = new THREE.BoxGeometry(innerOpeningW - innerBorder * 2, crossWidth, crossThickness);
-  const crossVert = new THREE.BoxGeometry(crossWidth, innerOpeningH - innerBorder * 2, crossThickness);
-
-  // Merge all frame parts together using the windowChecker material (different color checker!)
-  const frameParts = [
-    outerTop, outerBottom, outerLeft, outerRight,
-    innerTop, innerBottom, innerLeft, innerRight,
-    crossHoriz, crossVert,
-  ];
-  const mergedFrame = mergeGeometries(frameParts)!;
-  for (const p of frameParts) {
-    p.dispose();
+  // The jamb lines the rough opening and backs the trim on both sides.
+  board(width + 0.008, top - revealTop, 0, (top + revealTop) / 2, -halfWall, halfWall);
+  board(width + 0.008, revealBottom - bottom, 0, (bottom + revealBottom) / 2, -halfWall, halfWall);
+  for (const side of [-1, 1]) {
+    board(casing + 0.004, revealH, side * (stileX + 0.002), revealY, -halfWall, halfWall);
   }
 
-  // Each opening above a sill or crossbar has its own pane coordinates.
-  const glassW = Math.max(0.1, innerOpeningW - innerBorder * 2);
-  const glassH = Math.max(0.1, innerOpeningH - innerBorder * 2);
-  const panes = [-1, 1].flatMap((x) => [-1, 1].map((y) => glassPane(
-    (glassW - crossWidth) / 2, (glassH - crossWidth) / 2, 0.02,
-    x * (glassW + crossWidth) / 4, y * (glassH + crossWidth) / 4,
-  )));
-  const glassGeo = mergeGeometries(panes)!;
-  panes.forEach((pane) => pane.dispose());
+  // Exterior: wide flat legs, a stepped drip cap over the header, and a proud sill.
+  for (const side of [-1, 1]) {
+    board(casing + 0.014, revealH, side * (stileX + 0.007), revealY, halfWall - 0.006, 0.117);
+  }
+  board(width + 0.028, 0.103, 0, revealTop + 0.0515, halfWall - 0.006, 0.122);
+  board(width + 0.046, 0.014, 0, top - 0.027, halfWall - 0.006, 0.133);
+  board(width + 0.072, 0.020, 0, top - 0.010, halfWall - 0.006, 0.155);
+  board(width + 0.036, 0.083, 0, bottom + 0.0415, halfWall - 0.006, 0.145);
+  board(width + 0.060, 0.020, 0, revealBottom - 0.010, halfWall - 0.006, 0.155);
 
-  // Combined geometry with material groups:
-  // group 0 = windowChecker material (outer/inner frames + cross)
-  // group 1 = windowGlass material (four glazed openings)
-  const finalGeo = mergeGeometries([mergedFrame, glassGeo], true)!;
-  mergedFrame.dispose();
-  glassGeo.dispose();
+  // Interior: a shallow flat casing sits on the projecting stool, with an apron below.
+  const insideCasing = casing - 0.016;
+  const insideStileX = revealW / 2 + 0.010 + insideCasing / 2;
+  for (const side of [-1, 1]) {
+    board(insideCasing, revealH + 0.010, side * insideStileX, revealY + 0.005, -0.109, -halfWall + 0.006);
+  }
+  board(width - 0.012, insideCasing, 0, revealTop + 0.010 + insideCasing / 2, -0.109, -halfWall + 0.006);
+  board(width + 0.065, 0.035, 0, revealBottom - 0.0175, -0.155, -halfWall + 0.006);
+  board(width - 0.022, 0.061, 0, revealBottom - 0.0655, -0.105, -halfWall + 0.006);
+
+  // Recess the sash in the jamb. Its narrow face overlaps the reveal to close the glazing gap.
+  const sash = 0.045;
+  const glassW = revealW - 2 * sash;
+  const glassH = revealH - 2 * sash;
+  for (const side of [-1, 1]) {
+    board(revealW + 0.016, sash + 0.008, 0, revealY + side * (revealH - sash + 0.008) / 2, -0.048, 0.050);
+    board(sash + 0.008, glassH, side * (revealW - sash + 0.008) / 2, revealY, -0.048, 0.050);
+  }
+
+  const bar = 0.028;
+  const paneW = (glassW - bar) / 2;
+  const paneH = (glassH - 2 * bar) / 3;
+  board(bar, glassH, 0, revealY, -0.034, 0.034);
+  const panes: THREE.BufferGeometry[] = [];
+  for (const column of [-1, 1]) {
+    const x = column * (paneW + bar) / 2;
+    for (const row of [-1, 1]) {
+      board(paneW, bar, x, revealY + row * (paneH + bar) / 2, -0.034, 0.034);
+    }
+    for (const row of [-1, 0, 1]) {
+      panes.push(glassPane(paneW, paneH, 0.02, x, revealY + row * (paneH + bar)));
+    }
+  }
+
+  const solid = mergeGeometries(frame)!;
+  const glass = mergeGeometries(panes)!;
+  const geometry = mergeGeometries([solid, glass], true)!;
+  for (const part of [...frame, ...panes, solid, glass]) part.dispose();
 
   return {
-    geometry: finalGeo,
-    materials: [BUILDING_MATERIALS.windowChecker, BUILDING_MATERIALS.windowGlass],
+    geometry,
+    materials: [BUILDING_MATERIALS.windowFrame, BUILDING_MATERIALS.windowGlass],
     boundingBox: new THREE.Box3(),
   };
 }

@@ -2,8 +2,9 @@ import * as THREE from 'three';
 import { BuildingPieceType, BuiltPiece, WallGridInfo, isWindowPiece, isWindowOrDoorPiece, isSolidWallPiece, getWallHalfWidth, getWallHalfHeight } from './types/BuildingTypes';
 import { BUILDING_PIECES, FLOOR_THICKNESS, HALF_SIZE, MODULE_SIZE, WALL_THICKNESS } from './config/BuildingPiecesConfig';
 import { BUILDING_CONFIG } from '../config/constants';
-import { CandidatePlacement, getFloorHalfSize, getStairsHalfHeight, getRailingHalfWidth, getRoofDimensions, getPlacedRoofExtent } from './SnapShapes';
+import { CandidatePlacement, getFloorHalfSize, getRailingHalfWidth, getRoofDimensions, getPlacedRoofExtent } from './SnapShapes';
 import { SnapSystem } from './SnapSystem';
+import { STAIR_RAIL_OFFSET, stairFlight, stairRailing } from './config/StairDimensions';
 
 /** How far (m) the aimed point may be off a wall's centre plane for an opening to go in that wall */
 const OPENING_PLANE_TOLERANCE = 0.6;
@@ -37,12 +38,12 @@ export function generateCandidatesForPair(
   const isPreviewFloor = snap.isFloor(previewType);
   const isTargetRoof = snap.isRoof(targetPiece.type);
   const isPreviewRoof = snap.isRoof(previewType);
-  const isTargetStairs = snap.isStairs(targetPiece.type);
-  const isPreviewStairs = snap.isStairs(previewType);
+  const targetFlight = stairFlight(targetPiece.type);
+  const previewFlight = stairFlight(previewType);
   const isPreviewStraightRailing = snap.isStraightRailing(previewType);
   const isTargetStraightRailing = snap.isStraightRailing(targetPiece.type);
-  const isPreviewStairRailing = snap.isStairRailing(previewType);
-  const isTargetStairRailing = snap.isStairRailing(targetPiece.type);
+  const previewStairRailing = stairRailing(previewType);
+  const targetStairRailing = stairRailing(targetPiece.type);
 
   // Direction vectors in target piece's local space
   const targetRight = new THREE.Vector3(1, 0, 0).applyQuaternion(targetPiece.quaternion);
@@ -774,266 +775,131 @@ export function generateCandidatesForPair(
     );
   }
 
-  // --- CASE G: Stairs snapping to Stairs (2X2 or 2X1 to 2X2 or 2X1) ---
-  else if (isTargetStairs && isPreviewStairs) {
-    const targetHalfH = getStairsHalfHeight(targetPiece.type);
-    const previewHalfH = getStairsHalfHeight(previewType);
-    const stepY = targetHalfH + previewHalfH;
+  else if (targetFlight && previewFlight) {
+    for (const sign of [-1, 1]) {
+      const joint = targetPiece.position.clone()
+        .addScaledVector(targetForward, sign * targetFlight.run / 2)
+        .addScaledVector(targetUp, sign * targetFlight.rise / 2);
+      const pos = joint.clone()
+        .addScaledVector(targetForward, sign * previewFlight.run / 2)
+        .addScaledVector(targetUp, sign * previewFlight.rise / 2);
+      snap.addCandidateIfFree(pos, targetPiece.quaternion.clone(), joint, targetPiece, previewType,
+        hitPoint, hitNormal, sign * localHitPoint.z > 0 ? 5.2 : 1.2, existingPieces, candidates);
 
-    // 1. Continuation UP (Next flight to next level!)
-    const posUp = targetPiece.position.clone()
-      .addScaledVector(targetForward, MODULE_SIZE)
-      .addScaledVector(targetUp, stepY);
-    const jointUp = targetPiece.position.clone()
-      .addScaledVector(targetForward, HALF_SIZE)
-      .addScaledVector(targetUp, targetHalfH);
-    snap.addCandidateIfFree(
-      posUp,
-      targetPiece.quaternion.clone(),
-      jointUp,
-      targetPiece,
-      previewType,
-      hitPoint,
-      hitNormal,
-      (localHitPoint.z > 0 || localHitPoint.y > 0) ? 5.2 : 1.2,
-      existingPieces,
-      candidates
-    );
-
-    // 2. Continuation DOWN (Extending flight downwards to lower level / ground)
-    const posDown = targetPiece.position.clone()
-      .addScaledVector(targetForward, -MODULE_SIZE)
-      .addScaledVector(targetUp, -stepY);
-    const jointDown = targetPiece.position.clone()
-      .addScaledVector(targetForward, -HALF_SIZE)
-      .addScaledVector(targetUp, -targetHalfH);
-    snap.addCandidateIfFree(
-      posDown,
-      targetPiece.quaternion.clone(),
-      jointDown,
-      targetPiece,
-      previewType,
-      hitPoint,
-      hitNormal,
-      (localHitPoint.z < 0 || localHitPoint.y < 0) ? 5.2 : 1.2,
-      existingPieces,
-      candidates
-    );
-
-    // 3. Side-by-side Right (Wider staircase)
-    const posRight = targetPiece.position.clone().addScaledVector(targetRight, MODULE_SIZE);
-    const jointRight = targetPiece.position.clone().addScaledVector(targetRight, HALF_SIZE);
-    snap.addCandidateIfFree(
-      posRight,
-      targetPiece.quaternion.clone(),
-      jointRight,
-      targetPiece,
-      previewType,
-      hitPoint,
-      hitNormal,
-      localHitPoint.x > 0.2 ? 4.5 : 1.0,
-      existingPieces,
-      candidates
-    );
-
-    // 4. Side-by-side Left
-    const posLeft = targetPiece.position.clone().addScaledVector(targetRight, -MODULE_SIZE);
-    const jointLeft = targetPiece.position.clone().addScaledVector(targetRight, -HALF_SIZE);
-    snap.addCandidateIfFree(
-      posLeft,
-      targetPiece.quaternion.clone(),
-      jointLeft,
-      targetPiece,
-      previewType,
-      hitPoint,
-      hitNormal,
-      localHitPoint.x < -0.2 ? 4.5 : 1.0,
-      existingPieces,
-      candidates
-    );
+      if (targetFlight === previewFlight) {
+        const sideJoint = targetPiece.position.clone().addScaledVector(targetRight, sign * HALF_SIZE);
+        const sidePos = sideJoint.clone().addScaledVector(targetRight, sign * HALF_SIZE);
+        snap.addCandidateIfFree(sidePos, targetPiece.quaternion.clone(), sideJoint, targetPiece, previewType,
+          hitPoint, hitNormal, sign * localHitPoint.x > 0.2 ? 4.5 : 1, existingPieces, candidates);
+      }
+    }
   }
 
-  // --- CASE H: Floor <-> Stairs ---
-  // Target is Floor, Preview is Stairs
-  else if (isTargetFloor && isPreviewStairs) {
-    const targetHalfSize = getFloorHalfSize(targetPiece.type);
-    const previewHalfH = getStairsHalfHeight(previewType);
-
-    // Aiming at the floor's top: the stairs stand right under the cursor, on the floor's 1 m grid
-    // (footprint edges on the floor's tile lines), turned with [R] in quarter turns
-    const onTop = localHitNormal.y > 0.6 &&
-      Math.abs(localHitPoint.x) <= targetHalfSize + 0.05 && Math.abs(localHitPoint.z) <= targetHalfSize + 0.05;
-    if (onTop) {
-      const localX = Math.round(localHitPoint.x);
-      const localZ = Math.round(localHitPoint.z);
-      const pos = targetPiece.position.clone()
-        .addScaledVector(targetRight, localX)
-        .addScaledVector(targetForward, localZ)
-        .addScaledVector(targetUp, previewHalfH);
-      // Walls on this floor push the stairs out until they stand flush with the wall face on the
-      // cursor's side; give up if they still cut into a wall after that
-      const stairsHalf = HALF_SIZE;
-      let blocked = false;
-      for (let pass = 0; pass < 3; pass++) {
-        let moved = false;
-        blocked = false;
-        for (const wall of existingPieces) {
-          if (!isSolidWallPiece(wall.type)) continue;
-          const wallBase = wall.position.y - getWallHalfHeight(wall.type);
-          if (Math.abs(wallBase - targetPiece.position.y) > 0.4) continue;
-          const dir = new THREE.Vector3(1, 0, 0).applyQuaternion(wall.quaternion);
-          const n = new THREE.Vector3(0, 0, 1).applyQuaternion(wall.quaternion);
-          // Only walls square to the floor's tiles
-          if (Math.abs(dir.dot(targetRight)) < 0.99 && Math.abs(dir.dot(targetForward)) < 0.99) continue;
-          const d = pos.clone().sub(wall.position);
-          const along = d.dot(dir), across = d.dot(n);
-          if (Math.abs(along) >= getWallHalfWidth(wall.type) + stairsHalf - 1e-3) continue;
-          if (Math.abs(across) >= stairsHalf + WALL_THICKNESS / 2 - 1e-3) continue;
-          if (pass === 2) { blocked = true; break; }
-          const side = Math.sign(hitPoint.clone().sub(wall.position).dot(n)) || Math.sign(across) || 1;
-          pos.addScaledVector(n, side * (stairsHalf + WALL_THICKNESS / 2) - across);
-          moved = true;
-        }
-        if (!moved) break;
-      }
-      // No room between the walls here: only the edge candidates below remain
-      if (!blocked) {
-      const quarter = Math.round(manualYaw / (Math.PI / 2)) * (Math.PI / 2);
+  else if (isTargetFloor && previewFlight) {
+    const floorHalf = getFloorHalfSize(targetPiece.type);
+    const floorThickness = BUILDING_PIECES[targetPiece.type].dimensions.y;
+    const floorTop = targetPiece.position.clone().addScaledVector(targetUp, floorThickness / 2);
+    const onTop = localHitNormal.y > 0.6;
+    const inside = Math.max(Math.abs(localHitPoint.x), Math.abs(localHitPoint.z)) <= floorHalf + 0.05;
+    if (onTop && inside) {
+      const quarterTurns = Math.round(manualYaw / (Math.PI / 2));
       const quat = targetPiece.quaternion.clone().multiply(
-        new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), quarter)
+        new THREE.Quaternion().setFromAxisAngle(targetUp, quarterTurns * Math.PI / 2),
       );
-      const joint = new THREE.Vector3(pos.x, hitPoint.y, pos.z);
-      snap.addCandidateIfFree(pos, quat, joint, targetPiece, previewType, hitPoint, hitNormal, 8.0, existingPieces, candidates);
+      const gridLine = (point: number) => Math.round(point + floorHalf) - floorHalf;
+      const direction = new THREE.Vector3(0, 0, 1).applyQuaternion(quat);
+      const landingLine = (point: number, uphill: number) => THREE.MathUtils.clamp(gridLine(point),
+        -floorHalf + (uphill > 0.5 ? 1 : 0), floorHalf - (uphill < -0.5 ? 1 : 0));
+      const pos = floorTop.clone()
+        .addScaledVector(targetRight, landingLine(localHitPoint.x, direction.dot(targetRight)))
+        .addScaledVector(targetForward, landingLine(localHitPoint.z, direction.dot(targetForward)))
+        .addScaledVector(direction, previewFlight.run / 2)
+        .addScaledVector(targetUp, previewFlight.rise / 2);
+      const joint = hitPoint.clone().setY(floorTop.y);
+      const atEdge = floorHalf - Math.max(Math.abs(localHitPoint.x), Math.abs(localHitPoint.z)) < 0.16;
+      snap.addCandidateIfFree(pos, quat, joint, targetPiece, previewType, hitPoint, hitNormal,
+        atEdge ? 2 : 8, existingPieces, candidates);
+    }
+
+    const edges = [
+      { direction: targetForward, tangent: targetRight, yaw: 0 },
+      { direction: targetForward.clone().negate(), tangent: targetRight, yaw: Math.PI },
+      { direction: targetRight, tangent: targetForward, yaw: Math.PI / 2 },
+      { direction: targetRight.clone().negate(), tangent: targetForward, yaw: -Math.PI / 2 },
+    ];
+    for (const { direction, tangent, yaw } of edges) {
+      const offsets = floorHalf === 0.5 ? [-0.5, 0.5] : [0];
+      for (const offset of offsets) {
+        const joint = floorTop.clone().addScaledVector(direction, floorHalf).addScaledVector(tangent, offset);
+        const edgeDistance = Math.abs(hitPoint.clone().sub(joint).dot(direction));
+        const aimingAtLip = onTop && edgeDistance < 0.16;
+        const aimDown = aimingAtLip || localHitPoint.y < 0 || localHitNormal.y < -0.6;
+        for (const sign of [-1, 1]) {
+          const pos = joint.clone()
+            .addScaledVector(direction, previewFlight.run / 2)
+            .addScaledVector(targetUp, sign * previewFlight.rise / 2);
+          const quat = targetPiece.quaternion.clone().multiply(
+            new THREE.Quaternion().setFromAxisAngle(targetUp, yaw + (sign < 0 ? Math.PI : 0)),
+          );
+          const priority = (sign < 0) === aimDown ? 4.2 : 1.45;
+          snap.addCandidateIfFree(pos, quat, joint, targetPiece, previewType, hitPoint, hitNormal,
+            priority, existingPieces, candidates);
+        }
       }
     }
-    const edges = [
-      { dir: targetForward, name: 'North', yaw: 0 },
-      { dir: targetForward.clone().negate(), name: 'South', yaw: Math.PI },
-      { dir: targetRight, name: 'East', yaw: -Math.PI / 2 },
-      { dir: targetRight.clone().negate(), name: 'West', yaw: Math.PI / 2 },
-    ];
+  }
 
-    for (const edge of edges) {
-      const edgeQuat = targetPiece.quaternion.clone().multiply(
-        new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), edge.yaw)
-      );
-
-      // Stairs going UP from floor edge (bottom step rests on floor level)
-      const posUp = targetPiece.position.clone()
-        .addScaledVector(edge.dir, targetHalfSize + HALF_SIZE)
-        .addScaledVector(targetUp, previewHalfH);
-      const jointUp = targetPiece.position.clone().addScaledVector(edge.dir, targetHalfSize);
-      snap.addCandidateIfFree(
-        posUp,
-        edgeQuat,
-        jointUp,
-        targetPiece,
-        previewType,
-        hitPoint,
-        hitNormal,
-        localHitPoint.y >= 0 ? 4.2 : 1.5,
-        existingPieces,
-        candidates
-      );
-
-      // Stairs going DOWN from floor edge (top step flush with upper floor level)
-      const posDown = targetPiece.position.clone()
-        .addScaledVector(edge.dir, targetHalfSize + HALF_SIZE)
-        .addScaledVector(targetUp, -previewHalfH);
-      const jointDown = targetPiece.position.clone().addScaledVector(edge.dir, targetHalfSize);
-      snap.addCandidateIfFree(
-        posDown,
-        edgeQuat,
-        jointDown,
-        targetPiece,
-        previewType,
-        hitPoint,
-        hitNormal,
-        localHitPoint.y < 0 ? 4.2 : 1.5,
-        existingPieces,
-        candidates
-      );
+  else if (targetFlight && isPreviewFloor) {
+    const floorHalf = getFloorHalfSize(previewType);
+    const floorThickness = BUILDING_PIECES[previewType].dimensions.y;
+    const offsets = floorHalf === 0.5 ? [-0.5, 0.5] : [0];
+    for (const sign of [-1, 1]) {
+      for (const offset of offsets) {
+        const joint = targetPiece.position.clone()
+          .addScaledVector(targetForward, sign * targetFlight.run / 2)
+          .addScaledVector(targetUp, sign * targetFlight.rise / 2)
+          .addScaledVector(targetRight, offset);
+        const pos = joint.clone()
+          .addScaledVector(targetForward, sign * floorHalf)
+          .addScaledVector(targetUp, -floorThickness / 2);
+        snap.addCandidateIfFree(pos, targetPiece.quaternion.clone().multiply(userYawQuat), joint,
+          targetPiece, previewType, hitPoint, hitNormal, sign * localHitPoint.z > 0 ? 5 : 1.2, existingPieces, candidates);
+      }
     }
   }
 
-  // Target is Stairs, Preview is Floor
-  else if (isTargetStairs && isPreviewFloor) {
-    const targetHalfH = getStairsHalfHeight(targetPiece.type);
-    const previewHalfSize = getFloorHalfSize(previewType);
-
-    // Landing at top of stairs (platform)
-    const floorYTop = targetPiece.position.y + targetHalfH - FLOOR_THICKNESS / 2;
-    const posTop = new THREE.Vector3(targetPiece.position.x, floorYTop, targetPiece.position.z)
-      .addScaledVector(targetForward, HALF_SIZE + previewHalfSize);
-    const rotTop = targetPiece.quaternion.clone().multiply(userYawQuat);
-    snap.addCandidateIfFree(
-      posTop,
-      rotTop,
-      targetPiece.position.clone().addScaledVector(targetForward, HALF_SIZE).addScaledVector(targetUp, targetHalfH),
-      targetPiece,
-      previewType,
-      hitPoint,
-      hitNormal,
-      (localHitPoint.z > 0 || localHitPoint.y > 0) ? 5.0 : 1.2,
-      existingPieces,
-      candidates
-    );
-
-    // Floor at bottom of stairs (ground / lower landing)
-    const floorYBot = targetPiece.position.y - targetHalfH + FLOOR_THICKNESS / 2;
-    const posBot = new THREE.Vector3(targetPiece.position.x, floorYBot, targetPiece.position.z)
-      .addScaledVector(targetForward, -(HALF_SIZE + previewHalfSize));
-    const rotBot = targetPiece.quaternion.clone().multiply(userYawQuat);
-    snap.addCandidateIfFree(
-      posBot,
-      rotBot,
-      targetPiece.position.clone().addScaledVector(targetForward, -HALF_SIZE).addScaledVector(targetUp, -targetHalfH),
-      targetPiece,
-      previewType,
-      hitPoint,
-      hitNormal,
-      (localHitPoint.z < 0 || localHitPoint.y < 0) ? 5.0 : 1.2,
-      existingPieces,
-      candidates
-    );
-  }
-
-  // --- CASE I: Wall <-> Stairs ---
-  // Stairs stand against the aimed face of the wall and run along it, on a 1 m grid along the wall;
-  // [R] turns them in quarter turns (up the other way, or away from the wall)
-  else if (isTargetWall && isPreviewStairs) {
-    const previewHalfH = getStairsHalfHeight(previewType);
-    const side = localHitNormal.z > 0.3 ? 1 : localHitNormal.z < -0.3 ? -1 : (localHitPoint.z >= 0 ? 1 : -1);
-    const halfW = getWallHalfWidth(targetPiece.type);
-    // Along the wall: footprint edges on the 1 m grid from the wall's ends
-    const offset = (halfW % 1 === 0) ? 0 : 0.5;
-    const localX = Math.round(localHitPoint.x - offset) + offset;
+  else if (isTargetWall && previewFlight) {
+    const side = (Math.abs(localHitNormal.z) > 0.3 ? Math.sign(localHitNormal.z) : Math.sign(localHitPoint.z)) || 1;
+    const quarterTurns = Math.round(manualYaw / (Math.PI / 2));
+    const alongWall = quarterTurns % 2 === 0;
+    const halfAlong = alongWall ? previewFlight.run / 2 : HALF_SIZE;
+    const halfAcross = alongWall ? HALF_SIZE : previewFlight.run / 2;
+    const halfWall = getWallHalfWidth(targetPiece.type);
+    const gridX = Math.round(localHitPoint.x + halfWall - halfAlong) + halfAlong - halfWall;
     const wallBase = targetPiece.position.y - getWallHalfHeight(targetPiece.type);
-    const center = targetPiece.position.clone()
-      .addScaledVector(targetRight, localX)
-      .addScaledVector(targetForward, side * (WALL_THICKNESS / 2 + HALF_SIZE));
-    // Stand on the floor under them when there is one (same height as stairs placed on that floor)
+    const quat = targetPiece.quaternion.clone().multiply(
+      new THREE.Quaternion().setFromAxisAngle(targetUp, (1 + quarterTurns) * Math.PI / 2),
+    );
+    // A perpendicular flight leaves one floor cell between its end and the wall.
+    const pos = targetPiece.position.clone().addScaledVector(targetRight, gridX)
+      .addScaledVector(targetForward, side * (halfAcross + (alongWall ? 0 : 1)));
+    const lowerEnd = new THREE.Vector3(0, 0, -previewFlight.run / 2 + 0.03).applyQuaternion(quat).add(pos);
     let baseY = wallBase;
+    let closest = 0.18;
     for (const other of existingPieces) {
       if (!snap.isFloor(other.type)) continue;
-      const half = getFloorHalfSize(other.type);
-      const d = center.clone().sub(other.position);
-      const ox = d.dot(new THREE.Vector3(1, 0, 0).applyQuaternion(other.quaternion));
-      const oz = d.dot(new THREE.Vector3(0, 0, 1).applyQuaternion(other.quaternion));
-      if (Math.abs(ox) > half || Math.abs(oz) > half) continue;
-      if (Math.abs(other.position.y - wallBase) > 0.3) continue;
-      baseY = other.position.y;
-      break;
+      const floor = BUILDING_PIECES[other.type].dimensions;
+      const local = lowerEnd.clone().sub(other.position).applyQuaternion(other.quaternion.clone().invert());
+      if (Math.abs(local.x) > floor.x / 2 + 0.02 || Math.abs(local.z) > floor.z / 2 + 0.02) continue;
+      const top = other.position.y + floor.y / 2;
+      const difference = Math.abs(top - wallBase);
+      if (difference < closest) {
+        closest = difference;
+        baseY = top;
+      }
     }
-    const pos = new THREE.Vector3(center.x, baseY + previewHalfH, center.z);
-    const quarter = Math.round(manualYaw / (Math.PI / 2)) * (Math.PI / 2);
-    const quat = targetPiece.quaternion.clone().multiply(
-      new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2 + quarter)
-    );
-    const joint = targetPiece.position.clone()
-      .addScaledVector(targetRight, localX)
-      .addScaledVector(targetForward, side * (WALL_THICKNESS / 2));
-    joint.y = hitPoint.y;
+    pos.y = baseY + previewFlight.rise / 2;
+    const joint = targetPiece.position.clone().addScaledVector(targetRight, gridX).setY(hitPoint.y);
     snap.addCandidateIfFree(pos, quat, joint, targetPiece, previewType, hitPoint, hitNormal, 3.5, existingPieces, candidates);
   }
 
@@ -1261,72 +1127,20 @@ export function generateCandidatesForPair(
     );
   }
 
-  // --- CASE M: Stair Railing snapping to Stairs side_left / side_right ---
-  else if (isTargetStairs && isPreviewStairRailing) {
-    // side_left socket of stairs (x = -HALF_SIZE = -1.0)
-    const posLeft = targetPiece.position.clone().addScaledVector(targetRight, -HALF_SIZE);
-    snap.addCandidateIfFree(
-      posLeft,
-      targetPiece.quaternion.clone().multiply(userYawQuat),
-      targetPiece.position.clone(),
-      targetPiece,
-      previewType,
-      hitPoint,
-      hitNormal,
-      localHitPoint.x < 0 ? 5.5 : 1.5,
-      existingPieces,
-      candidates
-    );
-
-    // side_right socket of stairs (x = +HALF_SIZE = +1.0)
-    const posRight = targetPiece.position.clone().addScaledVector(targetRight, HALF_SIZE);
-    snap.addCandidateIfFree(
-      posRight,
-      targetPiece.quaternion.clone().multiply(userYawQuat),
-      targetPiece.position.clone(),
-      targetPiece,
-      previewType,
-      hitPoint,
-      hitNormal,
-      localHitPoint.x > 0 ? 5.5 : 1.5,
-      existingPieces,
-      candidates
-    );
+  // Keep each railing parallel to the matching flight.
+  else if ((targetFlight && targetFlight === previewStairRailing) ||
+           (previewFlight && previewFlight === targetStairRailing)) {
+    for (const sign of [-1, 1]) {
+      const pos = targetPiece.position.clone().addScaledVector(targetRight, sign * STAIR_RAIL_OFFSET);
+      const joint = targetFlight ? pos : targetPiece.position;
+      snap.addCandidateIfFree(pos, targetPiece.quaternion.clone(), joint, targetPiece, previewType,
+        hitPoint, hitNormal, sign * localHitPoint.x > 0 ? 5 : 2, existingPieces, candidates);
+    }
   }
 
-  // --- CASE N: Stairs snapping to existing Stair Railing ---
-  else if (isTargetStairRailing && isPreviewStairs) {
-    const posRight = targetPiece.position.clone().addScaledVector(targetRight, HALF_SIZE);
-    snap.addCandidateIfFree(
-      posRight,
-      targetPiece.quaternion.clone().multiply(userYawQuat),
-      targetPiece.position.clone(),
-      targetPiece,
-      previewType,
-      hitPoint,
-      hitNormal,
-      localHitPoint.x > 0 ? 5.0 : 1.5,
-      existingPieces,
-      candidates
-    );
-
-    const posLeft = targetPiece.position.clone().addScaledVector(targetRight, -HALF_SIZE);
-    snap.addCandidateIfFree(
-      posLeft,
-      targetPiece.quaternion.clone().multiply(userYawQuat),
-      targetPiece.position.clone(),
-      targetPiece,
-      previewType,
-      hitPoint,
-      hitNormal,
-      localHitPoint.x < 0 ? 5.0 : 1.5,
-      existingPieces,
-      candidates
-    );
-  }
-
-  // --- CASE F: General Socket Fallback (Pillars, Stairs, Roofs, etc.) ---
-  if (!isWindowOrDoorPiece(previewType) && !isWindowOrDoorPiece(targetPiece.type)) {
+  // Stairs and their landings use the oriented placements above.
+  if (!targetFlight && !previewFlight && !targetStairRailing && !previewStairRailing &&
+      !isWindowOrDoorPiece(previewType) && !isWindowOrDoorPiece(targetPiece.type)) {
     const targetDef = BUILDING_PIECES[targetPiece.type];
     if (targetDef && targetDef.sockets) {
       for (const targetSocket of targetDef.sockets) {

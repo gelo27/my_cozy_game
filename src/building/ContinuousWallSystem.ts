@@ -17,6 +17,8 @@ import { emitWall, findWallOpenings, wallFootprintAtHeight, WALL_OPENING_NEIGHBO
 import { boxObstacle, createWallObstacle, emitFloor, floorObstacle, slabCoversWallTop, WallObstacle } from './continuous/FloorGeometry';
 import { FLOOR_TRIM_WALLPAPER_ID } from './config/DefaultFloorMaterials';
 import { emitFoundation, foundationLookup } from './continuous/FoundationGeometry';
+import { isLapSiding } from './WallCornerTrim';
+import { HALF_TIMBER_WALLPAPER_ID } from './textures/HalfTimberTextures';
 
 export type { SolvedSegmentCorners } from './continuous/WallJoints';
 
@@ -268,8 +270,27 @@ export class ContinuousWallSystem {
 
   private readonly resolveStyle = (key: string): FaceStyle => {
     const cut = key.lastIndexOf(':');
-    const wallpaperId = this.paint.getFaceWallpaper(key.slice(0, cut), key.slice(cut + 1) as WallFaceSide);
-    return { materialIndex: this.paint.getMaterialIndex(wallpaperId), tile: this.paint.getTileSize(wallpaperId) };
+    const id = key.slice(0, cut);
+    const side = key.slice(cut + 1) as WallFaceSide;
+    const wallpaperId = this.paint.getFaceWallpaper(id, side);
+    const piece = wallpaperId === HALF_TIMBER_WALLPAPER_ID ? this.source.getPieces().get(id) : undefined;
+    if (piece && (side === 'left' || side === 'right') && isSolidWallPiece(piece.type)) {
+      const seg = describeWallSeg(piece);
+      const [width, height] = getWallSize(piece.type);
+      const center = seg.dir.x * piece.position.x + seg.dir.y * piece.position.z;
+      return {
+        materialIndex: this.paint.getMaterialIndex(wallpaperId),
+        tile: { width, height },
+        uOrigin: (side === 'left' ? center : -center) - width / 2,
+      };
+    }
+    return {
+      materialIndex: this.paint.getMaterialIndex(wallpaperId),
+      tile: this.paint.getTileSize(wallpaperId),
+      // The joint solver picks the convex face. Floor-based wall orientation can
+      // disagree across a corner when one wall borders a porch or landing.
+      cornerTrim: (side === 'left' || side === 'right') && isLapSiding(wallpaperId),
+    };
   };
 
   private rebuildDirtyChunks(): void {

@@ -4,7 +4,6 @@ import type { BuildingManager } from './BuildingManager';
 import { BAY_EAVE_Y, BAY_FOOTPRINT, HALF_SIZE } from './config/BuildingConstants';
 import { DEFAULT_ROOF_CONFIG } from './ProceduralRoofSystem';
 import { solveRoofShape } from './RoofGeometry';
-import { GarlandFacadeBaker } from './GarlandFacadeLight';
 import { bindGarlandMask, GARLAND_MASK_GLSL, GARLAND_STRIP_HALF_WIDTH, garlandMaskSettings } from './GarlandBulbMask';
 import { BuildingPieceType, isGlassRoofPiece, type BuiltPiece } from './types/BuildingTypes';
 
@@ -140,8 +139,7 @@ export class RoofGarlands {
   private readonly bulbGeometry = new THREE.SphereGeometry(1, 6, 4).scale(0.028, 0.041, 0.028);
   private readonly bulbMaterial = new THREE.MeshBasicMaterial({ toneMapped: false });
   private readonly night = { value: 0 };
-  private readonly facade = new GarlandFacadeBaker();
-  private facadeBulbs: readonly THREE.Vector3[] = [];
+  public facadeBulbs: readonly THREE.Vector3[] = [];
   private readonly stripMaterial = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide });
   private readonly pointGeometry = new THREE.BufferGeometry();
   private readonly pointMaterial: THREE.ShaderMaterial;
@@ -231,7 +229,6 @@ export class RoofGarlands {
     this.root.visible = !inCave;
     garlandMaskSettings.value.set(inCave ? 0 : night, this.middleDistance);
     if (inCave) {
-      this.facade.hide();
       if (this.delay !== 0) for (const { roof } of this.roofs.values()) roof.strip.visible = false;
       this.delay = 0;
       return;
@@ -247,7 +244,6 @@ export class RoofGarlands {
       this.rebuild();
       this.delay = 0;
     }
-    this.facade.update(this.buildings, this.facadeBulbs, night);
     this.delay -= dt;
     if (this.delay > 0 && !visibilityChanged && dt > 0) return;
     this.delay = 0.12;
@@ -384,7 +380,6 @@ export class RoofGarlands {
   }
 
   public dispose(): void {
-    this.facade.dispose();
     garlandMaskSettings.value.x = 0;
     this.root.removeFromParent();
     for (const { roof } of this.roofs.values()) this.disposeRoof(roof);

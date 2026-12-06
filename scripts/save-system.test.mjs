@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { after, before, test } from 'node:test';
-import { DataUtils, Quaternion, Ray, Scene, Vector3 } from 'three';
+import { Color, ConeGeometry, DataUtils, Group, Matrix4, MeshBasicMaterial, Quaternion, Ray, Scene, Sphere, Vector3 } from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { createServer } from 'vite';
 
@@ -23,6 +23,8 @@ let createBulldozerClearing;
 let FarmingManager;
 let PropTreeField;
 let FlowerBeds;
+let PineGarlands;
+let LodInstances;
 
 before(async () => {
   server = await createServer({
@@ -36,6 +38,8 @@ before(async () => {
   bridgeTypes = await server.ssrLoadModule('/src/world/BridgeTypes.ts');
   ({ buildBridge } = await server.ssrLoadModule('/src/world/BridgeGeometry.ts'));
   ({ BridgeEditTool } = await server.ssrLoadModule('/src/editor/BridgeEditTool.ts'));
+  ({ PineGarlands } = await server.ssrLoadModule('/src/world/PineGarlands.ts'));
+  ({ LodInstances } = await server.ssrLoadModule('/src/world/LodInstances.ts'));
   const context = { createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }), putImageData: noop };
   globalThis.document = {
     createElement: () => ({ getContext: () => context, toDataURL: () => '' }),
@@ -478,6 +482,56 @@ test('checks cancellation again after decoding the starter world', async (t) => 
   assert.equal(await saves.loadDefaultWorld(), true);
 });
 
+test('preserves a truncated building autosave through startup fallback', async (t) => {
+  const { slots, saves } = setup(t);
+  const truncated = { ...starter, buildings: { ...starter.buildings, pieces: starter.buildings.pieces.slice(0, 136) } };
+  const raw = JSON.stringify(truncated);
+  slots.set('cozyfarm.save.auto', raw);
+  assert.equal(saves.load('auto'), false);
+
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => starter }));
+  assert.equal(await saves.loadDefaultWorld(), true);
+  assert.equal(saves.save('auto'), false);
+  assert.equal(slots.get('cozyfarm.save.auto'), raw);
+});
+
+test('rolls back a partial building import and protects the autosave during startup fallback', async (t) => {
+  const { slots, world, saves } = setup(t);
+  const previous = { ...starter.buildings, pieces: starter.buildings.pieces.slice(0, 2) };
+  let buildings = previous;
+  let fail = true;
+  world.character.buildAbility = {
+    buildingManager: {
+      exportScene: () => buildings,
+      importScene: (data) => {
+        if (fail) {
+          fail = false;
+          buildings = { ...data, pieces: data.pieces.slice(0, 1) };
+          return { success: false, error: 'roof generation failed' };
+        }
+        buildings = data;
+        return { success: true };
+      },
+      flushPendingRegeneration: noop,
+    },
+  };
+  const raw = JSON.stringify(starter);
+  slots.set('cozyfarm.save.auto', raw);
+  assert.equal(saves.load('auto'), false);
+  assert.equal(buildings, previous);
+  assert.equal(saves.save('auto'), false);
+  assert.equal(slots.get('cozyfarm.save.auto'), raw);
+
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => starter }));
+  assert.equal(await saves.loadDefaultWorld(), true);
+  assert.equal(saves.save('auto'), false);
+  assert.equal(slots.get('cozyfarm.save.auto'), raw);
+
+  slots.set('cozyfarm.save.editor', raw);
+  assert.equal(saves.load('editor'), true);
+  assert.equal(saves.save('auto'), true);
+});
+
 test('restores player and pets after a late failure in both slot load and file import', async (t) => {
   const { slots, world, saves, getBirdCount } = setup(t);
   const raw = JSON.stringify({ ...starter, player: [4, 3, 2] });
@@ -533,6 +587,74 @@ const rockVariant = {
   seed: 3121, width: 2, height: 1.45, depth: 1.7, sharpness: 0.45, solid: true,
 };
 
+test('round-trips the garland flag for only the decorated pine', (t) => {
+  const { slots, saves } = setup(t);
+  const pine = { type: 'tree_pine', p: [2, 10, 3], r: 0, s: 1 };
+  const data = { ...starter, props: [...starter.props, pine, { ...pine, p: [5, 10, 3], pineGarland: true }] };
+  slots.set('cozyfarm.save.pines', JSON.stringify(data));
+  assert.equal(saves.load('pines'), true);
+  assert.equal(saves.save('pine-roundtrip'), true);
+  assert.deepEqual(JSON.parse(slots.get('cozyfarm.save.pine-roundtrip')).props.slice(-2), data.props.slice(-2));
+
+  for (const invalid of [{ ...pine, pineGarland: 'true' }, { ...pine, type: 'tree_round', pineGarland: true }]) {
+    slots.set('cozyfarm.save.invalid-pine', JSON.stringify({ ...data, props: [...data.props, invalid] }));
+    assert.equal(saves.load('invalid-pine'), false);
+  }
+});
+
+test('switches, moves and removes individual pine garlands and their light sources', () => {
+  const field = new PineGarlands();
+  const crown = new ConeGeometry(2, 8, 12).translate(0, 4, 0);
+  field.add(1, crown);
+  field.add(2, crown);
+  field.setTransform(1, new Matrix4().makeTranslation(3, 0, 0), true);
+  field.setTransform(2, new Matrix4().makeTranslation(12, 0, 0), true);
+  field.update(0, 1, 60);
+  assert.ok([...field.lights].every(light => light.active));
+
+  const [first] = field.lights;
+  const previous = first.pos.clone();
+  field.setTransform(1, new Matrix4().makeTranslation(5, 0, 0), false);
+  assert.equal(first.active, false);
+  assert.ok(first.pos.distanceTo(previous.add(new Vector3(2, 0, 0))) < 1e-8);
+  assert.ok([...field.lights].filter(light => light.treeId === 2).every(light => light.active));
+
+  field.remove(1);
+  assert.deepEqual([...field.lights].map(light => light.treeId), [2, 2]);
+  field.dispose();
+  crown.dispose();
+  assert.equal(field.lights.size, 0);
+});
+
+test('keeps the pine material data on the right tree through slot swaps and LOD transitions', () => {
+  const group = new Group();
+  const crown = new ConeGeometry(2, 8, 12);
+  const material = new MeshBasicMaterial();
+  const phase = new Color().setRGB(2.5, 0, 0);
+  const decorated = new Set([2]);
+  const lists = new LodInstances(group, [crown, crown], [material], new Sphere(), 'pine', undefined,
+    id => decorated.has(id) ? phase : undefined);
+  const matrix = new Matrix4();
+  lists.add(1, matrix, 0);
+  assert.equal(group.children[0].instanceColor, null);
+  lists.add(2, matrix, 0);
+  for (let id = 3; id <= 9; id++) lists.add(id, matrix, 0);
+  assert.equal(group.children[0].instanceColor.getX(1), 2.5);
+  lists.remove(1);
+  assert.equal(group.children[0].instanceColor.getX(0), 0);
+  lists.setLevel(2, 1, matrix, 1);
+  const fading = group.children.filter(mesh => mesh.name.endsWith('_fade'));
+  assert.equal(fading.length, 2);
+  assert.ok(fading.every(mesh => mesh.instanceColor.getX(0) === 2.5));
+  decorated.delete(2);
+  lists.refreshColor(2);
+  assert.ok(fading.every(mesh => mesh.instanceColor.getX(0) === 0));
+  lists.step(1, 1, () => matrix);
+  assert.equal(group.children.find(mesh => mesh.name === 'pine_lod1').instanceColor, null);
+  lists.dispose();
+  crown.dispose();
+  material.dispose();
+});
 test('round-trips generated rock recipes and placements, and rejects dangling and invalid recipes', (t) => {
   const { slots, saves } = setup(t);
   const placement = { type: rockVariant.id, p: [2, 10, 3], r: 1.1, s: 0.8, g: false };
@@ -710,6 +832,23 @@ test('bridge saves preserve the full recipe and reject duplicate IDs and invalid
   assert.deepEqual(world.bridges.serialize(), []);
 });
 
+test('pier saves round-trip alongside legacy bridges and reject curved pier recipes', (t) => {
+  const { slots, saves, world } = setup(t);
+  const bridge = testBridge();
+  const pier = { ...bridge, ...bridgeTypes.PIER_DEFAULTS, id: 'bridge_pier' };
+  const platform = { ...pier, id: 'bridge_platform', width: 12, platform: { overhang: 5, depth: 3 } };
+  const structures = [bridge, pier, platform];
+  slots.set('cozyfarm.save.piers', JSON.stringify({ ...starter, bridges: structures }));
+  assert.equal(saves.load('piers'), true);
+  assert.equal(saves.save('pier-roundtrip'), true);
+  assert.deepEqual(JSON.parse(slots.get('cozyfarm.save.pier-roundtrip')).bridges, structures);
+  for (const invalid of [{ ...pier, rise: 1 }, { ...platform, platform: { overhang: 5, depth: 0 } }]) {
+    slots.set('cozyfarm.save.bad-pier', JSON.stringify({ ...starter, bridges: [invalid] }));
+    assert.equal(saves.load('bad-pier'), false);
+    assert.deepEqual(world.bridges.serialize(), structures);
+  }
+});
+
 test('bridge deck and rail collision follows its curved render mesh', async () => {
   await RAPIER.init();
   const world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
@@ -791,6 +930,135 @@ test('bridge editor commits a single change after preview and restores the previ
     assert.deepEqual(placed.get(id), first);
   } finally {
     tool.dispose();
+  }
+});
+
+test('pier previews the water endpoint, creates one compact collider and supports undo', () => {
+  const scene = new Scene();
+  const collisions = [];
+  const bridges = new BridgeSystem(scene, {
+    rapier: { TriMeshFlags: { FIX_INTERNAL_EDGES: 1 } },
+    createStaticTrimesh: (_origin, vertices, indices) => {
+      collisions.push({ vertices, indices });
+      return { body: {}, collider: {} };
+    },
+    removeRigidBody: noop,
+  }, { revision: 0, getHeight: () => -4 });
+  const changes = [];
+  const tool = new BridgeEditTool(scene, bridges, noop, (...change) => changes.push(change));
+  try {
+    tool.start('pier');
+    tool.setVisible(true);
+    tool.pointerDown(new Vector3(0, 0.1, 0));
+    const water = new Vector3(0, 0, 64);
+    tool.update(water);
+    assert.equal(scene.children[1].children.length, 4);
+    assert.equal(collisions.length, 0);
+    assert.equal(tool.canApply, false);
+    tool.pointerDown(water);
+    assert.equal(tool.definition.b.y, bridgeTypes.PIER_WATER_CLEARANCE);
+    tool.setSettings({ supportCount: 0 });
+    tool.apply();
+    assert.equal(scene.children[0].children.length, 1);
+    assert.equal(collisions.length, 1);
+    assert.equal(collisions[0].vertices.length, 8 * 3);
+    assert.equal(collisions[0].indices.length, 12 * 3);
+    const [label, id, before] = changes[0];
+    assert.equal(label, 'Збудовано причал');
+    tool.setSettings({ platform: bridgeTypes.PIER_PLATFORM_DEFAULTS });
+    tool.apply();
+    assert.equal(tool.selected, id);
+    assert.equal(scene.children[0].children.length, 1);
+    assert.equal(collisions[1].vertices.length, 20 * 3);
+    tool.restore(id, changes[1][2]);
+    assert.equal(tool.definition.platform, undefined);
+    tool.restore(id, before);
+    assert.equal(bridges.serialize().length, 0);
+  } finally {
+    tool.dispose();
+    bridges.dispose();
+  }
+});
+
+test('T-shaped pier collision follows the slope and level platform with a shared edge at B', async () => {
+  await RAPIER.init();
+  const world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
+  const def = {
+    ...testBridge(), ...bridgeTypes.PIER_DEFAULTS,
+    a: { x: 0, y: 1, z: 0 }, b: { x: 0, y: 2, z: 10 },
+    platform: { overhang: 5, depth: 3 },
+  };
+  const { geometry, collisionVertices, collisionIndices } = buildBridge(def, true);
+  try {
+    const collider = world.createCollider(RAPIER.ColliderDesc.trimesh(
+      new Float32Array(collisionVertices), new Uint32Array(collisionIndices), RAPIER.TriMeshFlags.FIX_INTERNAL_EDGES,
+    ));
+    const cast = (x, z) => collider.castRay(new RAPIER.Ray({ x, y: 5, z }, { x: 0, y: -1, z: 0 }), 8, true);
+    assert.ok(Math.abs(cast(0, 5) - 4.5) < 1e-5);
+    for (const [x, z] of [[0, 10], [-5, 11], [5, 11], [0, 12]]) {
+      assert.ok(Math.abs(cast(x, z) - 4) < 1e-5);
+    }
+    assert.equal(cast(5, 9), -1);
+    assert.equal(cast(0, 14), -1);
+  } finally {
+    geometry.dispose();
+    world.free();
+  }
+});
+
+test('pier extension snaps between two decks, opens source rails and restores them on undo', () => {
+  const scene = new Scene();
+  const collisions = [];
+  const bridges = new BridgeSystem(scene, {
+    rapier: { TriMeshFlags: { FIX_INTERNAL_EDGES: 1 } },
+    createStaticTrimesh: (origin, vertices, indices) => {
+      collisions.push({ origin, triangles: indices.length / 3 });
+      return { body: {}, collider: {} };
+    },
+    removeRigidBody: noop,
+  }, { revision: 0, getHeight: () => -4 });
+  const changes = [];
+  const tool = new BridgeEditTool(scene, bridges, noop, (...change) => changes.push(change));
+  const source = {
+    ...bridgeTypes.PIER_DEFAULTS, id: 'bridge_source', width: 4, railings: true, supportCount: 0,
+    a: { x: 0, y: 2, z: 0 }, b: { x: 0, y: 2, z: 20 },
+  };
+  const destination = {
+    ...source, id: 'bridge_destination', railings: false,
+    a: { x: 16, y: 1, z: 0 }, b: { x: 16, y: 1, z: 20 },
+  };
+  const aim = (x, z) => new Ray(new Vector3(x, 10, z), new Vector3(0, -1, 0));
+  try {
+    bridges.set(source.id, source);
+    bridges.set(destination.id, destination);
+    tool.startExtension();
+    const start = tool.pickEdge(aim(2, 10));
+    assert.deepEqual(start.point.toArray(), [2, 2, 10]);
+    tool.pointerDown(start);
+    assert.deepEqual(tool.projectExtension(new Vector3(5, 0, 11)).toArray(), [5, 0, 10]);
+    const end = tool.pickEdge(aim(14, 10));
+    assert.deepEqual(end.point.toArray(), [14, 1, 10]);
+    tool.pointerDown(end);
+    assert.equal(tool.heightLocked('b'), true);
+    tool.apply();
+    assert.equal(bridges.serialize().length, 3);
+    assert.ok(collisions.filter(({ origin }) => origin.x === 0).at(-1).triangles > collisions[0].triangles);
+    const [, id, before] = changes[0];
+    tool.restore(id, before);
+    assert.equal(bridges.serialize().length, 2);
+    assert.equal(collisions.at(-1).triangles, collisions[0].triangles);
+    bridges.set(destination.id, {
+      ...destination, a: { ...destination.a, y: 2 }, b: { ...destination.b, y: 2 },
+    });
+    tool.startExtension(true);
+    assert.equal(tool.draft.width, 8);
+    tool.pointerDown(tool.pickEdge(aim(2, 10)));
+    tool.pointerDown(tool.projectExtension(new Vector3(20, 0, 10)));
+    assert.equal(tool.overlapping, true);
+    assert.equal(tool.canApply, false);
+  } finally {
+    tool.dispose();
+    bridges.dispose();
   }
 });
 

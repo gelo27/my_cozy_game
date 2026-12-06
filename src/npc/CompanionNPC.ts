@@ -21,6 +21,7 @@ export class CompanionNPC extends NPCAgent {
   public following = false;
 
   private static readonly _goal = new THREE.Vector3();
+  private static readonly _followFeet = new THREE.Vector3();
 
   constructor(physics: PhysicsWorld, scene: THREE.Scene, nav: GridNavigator, spawn: THREE.Vector3, name: string, doors: DoorControl | null = null) {
     super(physics, scene, nav, spawn, name, doors);
@@ -52,8 +53,12 @@ export class CompanionNPC extends NPCAgent {
         this.teleportNear(player, goalY, swimmingGoal);
         return;
       }
-      if (dist > STOP_DIST || headingAshore) {
-        if (swimmingGoal || headingAshore || otherFloor || flat < 0.5) {
+      // The usual following offset can put the goal back outside when the player just entered.
+      const playerFeet = CompanionNPC._goal.set(player.x, goalY, player.z);
+      const feet = this.getFeet(CompanionNPC._followFeet);
+      const throughDoor = this.crossingDoor || (flat < 5 && !!this.nav.doorBetween(feet, playerFeet, this.lineClear(feet, playerFeet)));
+      if (dist > STOP_DIST || headingAshore || throughDoor) {
+        if (throughDoor || swimmingGoal || headingAshore || otherFloor || flat < 0.5) {
           // Use the player’s shore side or floor by aiming at their exact column.
           // The stop distance still halts the companion short of them.
           goal = CompanionNPC._goal.set(player.x, goalY, player.z);

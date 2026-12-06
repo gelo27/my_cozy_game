@@ -3,7 +3,6 @@ import * as THREE from 'three';
 import { SEA_FLOOR_Y, WORLD_SIZE, worldSettings } from './WorldSettings';
 import type { TerrainSystem } from './TerrainSystem';
 import { injectCaustics } from '../scene/WaterEffects';
-import { maskWaterForScreenSpaceLighting } from '../scene/ScreenSpaceLighting';
 import { WATER_DETAIL_GLSL, WATER_RIPPLE_GLSL, rippleUniforms, updateWaterDetails } from '../scene/WaterDetails';
 import { waterSettings } from './WaterSettings';
 import { riverWorld } from './rivers/RiverWorld';
@@ -55,7 +54,6 @@ export class WaterSystem {
     mat.customProgramCacheKey = () => 'sea-water';
     mat.onBeforeCompile = (shader) => {
       injectNightLights(shader);
-      maskWaterForScreenSpaceLighting(shader);
       Object.assign(shader.uniforms, waterSurfaceUniforms, rippleUniforms);
       shader.uniforms.uOpacity = this.uOpacity;
       shader.vertexShader = shader.vertexShader
@@ -74,10 +72,11 @@ ${SEA_SURFACE_GLSL}`
         )
         .replace(
           '#include <map_fragment>',
-          `if (wsInsideBoat(vSeaW)) discard;
+           `mat2 seaWaveGrad = wsWaveGrad(vSeaW.xz);
+if (wsInsideBoat(vSeaW)) discard;
 vec4 estuary = texture2D(uEstuary, wsBedUv(vSeaW.xz)) * wsInIsland(vSeaW.xz);
 if (estuary.a >= 0.5) discard;
-diffuseColor = wsSeaSurface(vSeaW, estuary.rg, uOpacity, wsPondTint(vSeaW.xz));`
+diffuseColor = wsSeaSurface(vSeaW, seaWaveGrad, estuary.rg, uOpacity, wsPondTint(vSeaW.xz));`
         )
         .replace('#include <normal_fragment_maps>', WATER_NORMAL_GLSL)
         .replace('#include <lights_fragment_end>', `#include <lights_fragment_end>\n${WATER_LIGHT_GLSL}`);

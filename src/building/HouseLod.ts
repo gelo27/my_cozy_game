@@ -1,14 +1,17 @@
 import * as THREE from 'three';
 import { DEFAULT_ROOF_STYLE } from './ProceduralRoofSystem';
-import { solveBaseRoofShape } from './RoofGeometry';
+import { fitAtticFaceUvs, solveBaseRoofShape } from './RoofGeometry';
+import { fitGableWindow, projectGablePoint } from './GableWindows';
 import { getRoofAtticFinish } from './RoofDressing';
 import { describeWallSeg, type WallSeg } from './continuous/WallJoints';
 import { HOUSE_GARLAND_TILE, HOUSE_TILE_INSET, HouseLodTextures } from './HouseLodTextures';
 import { garlandEdges, garlandStripQuad } from './RoofGarlands';
 import { HouseLodFade } from './HouseLodFade';
-import { isGreenhousePiece, isSolidWallPiece, isWindowOrDoorPiece, pieceTraits, type BuiltPiece } from './types/BuildingTypes';
+import { getWallSize, isGreenhousePiece, isSolidWallPiece, isWindowOrDoorPiece, pieceTraits, type BuiltPiece } from './types/BuildingTypes';
+import { HALF_TIMBER_WALLPAPER_ID } from './textures/HalfTimberTextures';
 import type { WallPaintingSystem } from './WallPaintingSystem';
 import { RoofSnowAttributes, RoofSnowEdges } from './RoofSnow';
+import { NO_WALL_CORNER, WALL_CORNER_DISTANCE, WALL_CORNER_MIN_TURN, isLapSiding, wallCornerDistances, type WallCornerEnds } from './WallCornerTrim';
 
 const EDGE_TOLERANCE = 0.18;
 const JOIN_TOLERANCE = 0.035;
@@ -243,7 +246,7 @@ export class HouseLod {
         openings.map(({ x0, x1, y0, y1, piece, face, fullRight, fullWidth }) => [x0, x1, y0, y1, piece.id, face, fullRight, fullWidth]),
         foundations,
       ]),
-      house.roofs.map((piece) => [piece.position.toArray(), piece.quaternion.toArray(), piece.roofStyle, piece.roofConfig]),
+      house.roofs.map((piece) => [piece.position.toArray(), piece.quaternion.toArray(), piece.roofStyle, piece.roofAtticFinish, piece.roofConfig]),
     ]);
     return house;
   }
@@ -368,17 +371,20 @@ const probe = new THREE.Vector3();
 
 function buildShell(house: House, paint: WallPaintingSystem, textures: HouseLodTextures, windows: Map<string, number>): THREE.BufferGeometry {
   const positions: number[] = [], normals: number[] = [], uvs: number[] = [], layers: number[] = [], indices: number[] = [];
+  const cornerDistances: number[] = [];
   const snow = new RoofSnowAttributes();
   const glowLevels = new Map<number, number>();
   const sheltered = new Set<number>();
   const ab = new THREE.Vector3(), ac = new THREE.Vector3();
-  function face(points: THREE.Vector3[], normal: THREE.Vector3, layer: number, uv: THREE.Vector2[], triangles = [[0, 1, 2], [0, 2, 3]], snowData?: number[][]): void {
+  function face(points: THREE.Vector3[], normal: THREE.Vector3, layer: number, uv: THREE.Vector2[],
+    triangles = [[0, 1, 2], [0, 2, 3]], snowData?: number[][], corners?: number[][]): void {
     const start = positions.length / 3;
     for (const [i, p] of points.entries()) {
       positions.push(p.x, p.y, p.z);
       normals.push(Math.round(normal.x * 127), Math.round(normal.y * 127), Math.round(normal.z * 127));
       layers.push(layer);
       snow.push(snowData?.[i]);
+      cornerDistances.push(corners?.[i][0] ?? NO_WALL_CORNER, corners?.[i][1] ?? NO_WALL_CORNER);
     }
     for (const point of uv) uvs.push(point.x, point.y);
     for (const [a, b, c] of triangles) {
@@ -387,32 +393,52 @@ function buildShell(house: House, paint: WallPaintingSystem, textures: HouseLodT
     }
   }
 
-  for (const edge of house.edges) {
+  for (const [edgeIndex, edge] of house.edges.entries()) {
+    const prev = house.edges[(edgeIndex + house.edges.length - 1) % house.edges.length];
+    const next = house.edges[(edgeIndex + 1) % house.edges.length];
+    const convexStart = prev.direction.cross(edge.direction) > WALL_CORNER_MIN_TURN;
+    const convexEnd = edge.direction.cross(next.direction) > WALL_CORNER_MIN_TURN;
     const normal = new THREE.Vector3(edge.normal.x, 0, edge.normal.y);
-    const panel = (span: Span, layer: number, tileWidth: number, tileHeight: number, originX = 0, originY = 0, inset = 0, offset = 0) => {
+    const panel = (span: Span, layer: number, tileWidth: number, tileHeight: number, originX = 0, originY = 0,
+      inset = 0, offset = 0, corners?: WallCornerEnds) => {
       const at = (x: number, y: number) => new THREE.Vector3(edge.start.x + edge.direction.x * x, y, edge.start.y + edge.direction.y * x)
         .addScaledVector(normal, offset);
       const uv = (x: number, y: number) => new THREE.Vector2(
         inset + (1 - 2 * inset) * (x - originX) / tileWidth,
         inset + (1 - 2 * inset) * (y - originY) / tileHeight,
       );
+      const distances = corners && [span.x0, span.x1, span.x1, span.x0].map(x => wallCornerDistances(x, corners));
       face([at(span.x0, span.y0), at(span.x1, span.y0), at(span.x1, span.y1), at(span.x0, span.y1)],
-        normal, layer, [uv(span.x0, span.y0), uv(span.x1, span.y0), uv(span.x1, span.y1), uv(span.x0, span.y1)]);
+        normal, layer, [uv(span.x0, span.y0), uv(span.x1, span.y0), uv(span.x1, span.y1), uv(span.x0, span.y1)],
+        undefined, undefined, distances);
     };
     const walls = edge.walls.map((wall) => ({ ...wall, finish: paint.getFaceWallpaper(wall.piece.id, wall.side) }));
     walls.sort((a, b) => a.y0 - b.y0 || a.y1 - b.y1 || a.x0 - b.x0);
     for (let i = 0; i < walls.length; i++) {
       const wall = walls[i];
+      if (wall.finish === HALF_TIMBER_WALLPAPER_ID) {
+        const [width, height] = getWallSize(wall.piece.type);
+        const center = new THREE.Vector2(wall.piece.position.x, wall.piece.position.z).sub(edge.start).dot(edge.direction);
+        panel(wall, textures.wall(wall.finish), -width, height, center + width / 2, wall.y0);
+        continue;
+      }
       while (i + 1 < walls.length) {
-        const next = walls[i + 1];
-        if (next.finish !== wall.finish || Math.abs(next.y0 - wall.y0) > JOIN_TOLERANCE ||
-            Math.abs(next.y1 - wall.y1) > JOIN_TOLERANCE || next.x0 > wall.x1 + JOIN_TOLERANCE) break;
-        wall.x1 = Math.max(wall.x1, next.x1);
+        const continuation = walls[i + 1];
+        if (continuation.finish !== wall.finish || Math.abs(continuation.y0 - wall.y0) > JOIN_TOLERANCE ||
+            Math.abs(continuation.y1 - wall.y1) > JOIN_TOLERANCE || continuation.x0 > wall.x1 + JOIN_TOLERANCE) break;
+        wall.x1 = Math.max(wall.x1, continuation.x1);
         i++;
       }
       const { width, height } = paint.getTileSize(wall.finish);
+      const overlaps = (other: Span) => Math.min(wall.y1, other.y1) - Math.max(wall.y0, other.y0) > JOIN_TOLERANCE;
+      const trim = isLapSiding(wall.finish);
+      const start = trim && convexStart && wall.x0 <= EDGE_TOLERANCE &&
+        prev.walls.some(w => prev.length - w.x1 <= EDGE_TOLERANCE && overlaps(w));
+      const end = trim && convexEnd && edge.length - wall.x1 <= EDGE_TOLERANCE &&
+        next.walls.some(w => w.x0 <= EDGE_TOLERANCE && overlaps(w));
+      const corners = start || end ? { start: start ? wall.x0 : undefined, end: end ? wall.x1 : undefined } : undefined;
       // Match LOD0's signed world-space U on the same outward-facing side.
-      panel(wall, textures.wall(wall.finish), -width, height, -edge.start.dot(edge.direction), wall.y0);
+      panel(wall, textures.wall(wall.finish), -width, height, -edge.start.dot(edge.direction), wall.y0, 0, 0, corners);
     }
     for (const span of edge.foundations) panel(span, textures.foundation, 2, 2);
     for (const [i, opening] of edge.openings.entries()) {
@@ -427,11 +453,12 @@ function buildShell(house: House, paint: WallPaintingSystem, textures: HouseLodT
   }
 
   for (const roof of house.roofs) {
-    const shape = solveBaseRoofShape(roof.roofConfig!);
+    const cfg = roof.roofConfig!;
+    const shape = solveBaseRoofShape(cfg);
     const snowEdges = RoofSnowEdges.outline(shape.outline);
     const world = (points: THREE.Vector3[]) => points.map((p) => p.clone().applyQuaternion(roof.quaternion).add(roof.position));
     const layer = textures.roof(roof.roofStyle ?? DEFAULT_ROOF_STYLE);
-    const uvScale = roof.roofConfig!.uvScale ?? 1;
+    const uvScale = cfg.uvScale ?? 1;
     const inverseRotation = roof.quaternion.clone().invert();
     for (const slope of shape.top) {
       const points = world(slope);
@@ -454,12 +481,19 @@ function buildShell(house: House, paint: WallPaintingSystem, textures: HouseLodT
       }
     }
     const attic = getRoofAtticFinish(roof);
-    for (const { pts, out } of shape.attic) {
+    for (const wall of shape.attic) {
+      const { pts, out, gableId } = wall;
       const normal = out.clone().applyQuaternion(roof.quaternion);
-      const polygon = pts.map((p) => new THREE.Vector2(p.x * out.z - p.z * out.x, p.y));
-      const triangles = THREE.ShapeUtils.triangulateShape(polygon, []);
-      const uv = polygon.map((p) => new THREE.Vector2(p.x / attic.width, p.y / attic.height));
-      face(world(pts), normal, textures.surface(attic.material), uv, triangles);
+      const contour = pts.map((p) => projectGablePoint(p, out));
+      const window = gableId !== undefined && cfg.gableWindows?.includes(gableId) ? fitGableWindow(wall) : null;
+      const points = window?.points ?? pts;
+      const polygon = window ? points.map((p) => projectGablePoint(p, out)) : contour;
+      const triangles = window?.triangles ?? THREE.ShapeUtils.triangulateShape(contour, []);
+      const uv = attic.fitted ? fitAtticFaceUvs(polygon, contour) : polygon.map((p) => new THREE.Vector2(p.x / attic.width, p.y / attic.height));
+      face(world(points), normal, textures.surface(attic.material), uv, triangles);
+      for (const part of window?.parts ?? []) {
+        face(world(part.pts), normal, textures.gableWindow(part.mat), part.pts.map((p) => projectGablePoint(p, out)));
+      }
     }
     for (const edge of garlandEdges(roof)) {
       const { points, uv } = garlandStripQuad(edge);
@@ -470,6 +504,7 @@ function buildShell(house: House, paint: WallPaintingSystem, textures: HouseLodT
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geometry.setAttribute('normal', new THREE.Int8BufferAttribute(normals, 3, true));
   geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geometry.setAttribute(WALL_CORNER_DISTANCE, new THREE.Float32BufferAttribute(cornerDistances, 2));
   snow.apply(geometry);
   geometry.setAttribute('houseTile', new THREE.Uint8BufferAttribute(layers, 1));
   const glow = new Uint8Array(layers.length);

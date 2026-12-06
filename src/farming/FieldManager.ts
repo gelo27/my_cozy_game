@@ -196,8 +196,8 @@ function rng(seed: number): () => number {
  * CROP_CELL cell, so a farm costs a handful of draw calls and cells out of view or past the fade
  * distance are skipped (far ones dissolve with a dither, see updateVisibility). Instance
  * buffers are rebuilt only when a field is dug, planted, grows a stage or is harvested; the wind sway
- * runs in the vertex shader. The soil itself is the terrain's own dirt splat layer and its damp look
- * a channel of the terrain's splat texture (TerrainSystem.setWetness): no extra mesh or draw call.
+ * runs in the vertex shader. Furrows and dampness use channels of the terrain's splat texture,
+ * so the soil needs no extra mesh or draw call.
  */
 export class FieldManager {
   private readonly fields = new Map<string, FarmField>();
@@ -414,7 +414,9 @@ export class FieldManager {
 
     for (let z = gz; z < gz + FIELD_CELLS; z++) {
       for (let x = gx; x < gx + FIELD_CELLS; x++) {
-        if (!terrain.isInside(x + 0.5, z + 0.5) || terrain.getTile(x, z) !== TerrainTileType.GRASS) return 'tile';
+        if (!terrain.isInside(x + 0.5, z + 0.5)) return 'tile';
+        const tile = terrain.getTile(x, z);
+        if (tile !== TerrainTileType.GRASS && tile !== TerrainTileType.DIRT_ROAD) return 'tile';
       }
     }
 
@@ -519,6 +521,7 @@ export class FieldManager {
         terrain.setTile(x, z, TerrainTileType.DIRT_ROAD);
       }
     }
+    terrain.setCultivated(gx, gz, FIELD_CELLS, FIELD_CELLS, true);
     const center = new THREE.Vector3(gx + HALF, terrain.getHeight(gx + HALF, gz + HALF), gz + HALF);
     const indicator = new THREE.Sprite(this.indicatorMaterial());
     indicator.scale.set(0.8, 0.8, 1);
@@ -552,6 +555,7 @@ export class FieldManager {
     if (!field) return false;
     const terrain = this.terrain;
     if (terrain) {
+      terrain.setCultivated(field.gx, field.gz, FIELD_CELLS, FIELD_CELLS, false);
       let i = 0;
       for (let z = field.gz; z < field.gz + FIELD_CELLS; z++) {
         for (let x = field.gx; x < field.gx + FIELD_CELLS; x++) terrain.setTile(x, z, field.prevTiles[i++] ?? TerrainTileType.GRASS);
@@ -573,6 +577,7 @@ export class FieldManager {
     if (this.fields.size) this.editorRevision++;
     for (const f of this.fields.values()) {
       this.group.remove(f.indicator);
+      this.terrain?.setCultivated(f.gx, f.gz, FIELD_CELLS, FIELD_CELLS, false);
       this.dryOut(f);
       this.onWorkStateChanged?.(f.id);
     }

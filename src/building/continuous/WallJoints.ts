@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { BuiltPiece, getWallSize } from '../types/BuildingTypes';
 import { WALL_THICKNESS } from '../config/BuildingConstants';
+import { WALL_CORNER_MIN_TURN } from '../WallCornerTrim';
 
 /**
  * How solid walls join: corners, straight runs, T-junctions and crossings, at any angle and between
@@ -68,6 +69,9 @@ export interface WallRow {
   /** The end is open (nothing joins there): it needs an end cap */
   hasStartCap: boolean;
   hasEndCap: boolean;
+  /** Convex face of a two-wall end joint in this height band. */
+  startCorner?: 'left' | 'right';
+  endCorner?: 'left' | 'right';
 }
 
 /** Middle polygon of a joint of 3+ walls, filled on top / underneath where it is exposed. */
@@ -258,6 +262,8 @@ export function solveWall(seg: WallSeg, neighbours: WallSeg[]): SolvedWall {
       endRight: e.left,
       hasStartCap: s.open,
       hasEndCap: e.open,
+      startCorner: s.corner,
+      endCorner: e.corner,
     });
     for (const [info, res] of [[start, s], [end, e]] as const) {
       const hub = res.links.length >= 2 ? buildHub(seg, info, res.links, y0, y1) : null;
@@ -267,10 +273,17 @@ export function solveWall(seg: WallSeg, neighbours: WallSeg[]): SolvedWall {
   return { seg, rows, hubs };
 }
 
-function solveEnd(seg: WallSeg, info: EndInfo, yMid: number): { left: THREE.Vector2; right: THREE.Vector2; open: boolean; links: EndLink[] } {
+function solveEnd(seg: WallSeg, info: EndInfo, yMid: number): {
+  left: THREE.Vector2; right: THREE.Vector2; open: boolean; links: EndLink[]; corner?: 'left' | 'right';
+} {
   const links = info.links.filter((l) => covers(l.seg, yMid));
-  if (links.length > 0) return { ...jointCorners(info.node, info.away, links), open: false, links };
   const tee = info.tees.find((t) => covers(t.seg, yMid));
+  if (links.length > 0) {
+    // The convex face points away from the other wall's run, at either end of this wall.
+    const turn = links.length === 1 && !tee ? seg.left.dot(links[0].away) : 0;
+    const corner = Math.abs(turn) > WALL_CORNER_MIN_TURN ? (turn > 0 ? 'right' : 'left') : undefined;
+    return { ...jointCorners(info.node, info.away, links), open: false, links, corner };
+  }
   if (tee) return { ...teeCorners(info.node, info.away, tee.seg), open: false, links };
   const c = jointCorners(info.node, info.away, []);
   return { ...c, open: true, links };

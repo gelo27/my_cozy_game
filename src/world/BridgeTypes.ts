@@ -5,6 +5,7 @@ export const MIN_BRIDGE_SPAN = 1;
 export const MAX_BRIDGE_SPAN = 64;
 export const MAX_BRIDGE_SUPPORTS = 8;
 export const BRIDGE_LANDING_LIFT = 0.025;
+export const PIER_WATER_CLEARANCE = 0.35;
 
 export interface BridgePoint {
   x: number;
@@ -13,6 +14,7 @@ export interface BridgePoint {
 }
 
 export interface BridgeSettings {
+  kind?: 'pier';
   width: number;
   rise: number;
   thickness: number;
@@ -21,6 +23,8 @@ export interface BridgeSettings {
   shape: 'round' | 'eased';
   /** Number of support pairs along the span. Older saves omit this. */
   supportCount?: number;
+  /** A level platform extending beyond point B on a pier. */
+  platform?: { overhang: number; depth: number };
 }
 
 export interface BridgeDef extends BridgeSettings {
@@ -39,12 +43,29 @@ export const BRIDGE_DEFAULTS: Readonly<BridgeSettings> = {
   supportCount: 0,
 };
 
+export const PIER_DEFAULTS: Readonly<BridgeSettings> = {
+  ...BRIDGE_DEFAULTS,
+  kind: 'pier',
+  width: 2.4,
+  rise: 0,
+  thickness: 0.22,
+  railings: false,
+  supportCount: 4,
+};
+
 export const BRIDGE_RANGES = {
   width: { min: 0.9, max: 8, step: 0.05 },
   rise: { min: 0, max: 8, step: 0.05 },
   thickness: { min: 0.1, max: 0.6, step: 0.01 },
   railHeight: { min: 0.5, max: 1.6, step: 0.05 },
 } satisfies Record<string, { min: number; max: number; step: number }>;
+
+export const PIER_PLATFORM_DEFAULTS = { overhang: 5, depth: 3 };
+export const PIER_WIDTH_RANGE = { min: 0.9, max: 24, step: 0.05 };
+export const PIER_PLATFORM_RANGES = {
+  overhang: { min: 0.5, max: 12, step: 0.1 },
+  depth: { min: 1, max: 10, step: 0.1 },
+};
 
 export function bridgeSpan(a: BridgePoint, b: BridgePoint): number {
   return Math.hypot(b.x - a.x, b.z - a.z);
@@ -90,9 +111,14 @@ export function isBridgeDef(value: unknown): value is BridgeDef {
       !isPoint(value.a) || !isPoint(value.b) || typeof value.railings !== 'boolean' ||
       (value.shape !== 'round' && value.shape !== 'eased')) return false;
   const count = value.supportCount;
-  return (count === undefined || (inRange(count, 0, MAX_BRIDGE_SUPPORTS) && Number.isInteger(count))) &&
+  const platform = value.platform;
+  return (value.kind === undefined || (value.kind === 'pier' && value.rise === 0)) &&
+    (platform === undefined || (value.kind === 'pier' && isRecord(platform) &&
+      Object.entries(PIER_PLATFORM_RANGES).every(([key, { min, max }]) => inRange(platform[key], min, max)))) &&
+    (count === undefined || (inRange(count, 0, MAX_BRIDGE_SUPPORTS) && Number.isInteger(count))) &&
     inRange(bridgeSpan(value.a, value.b), MIN_BRIDGE_SPAN, MAX_BRIDGE_SPAN) &&
-    Object.entries(BRIDGE_RANGES).every(([key, { min, max }]) => inRange(value[key], min, max));
+    Object.entries(BRIDGE_RANGES).every(([key, { min, max }]) =>
+      inRange(value[key], min, key === 'width' && value.kind === 'pier' ? PIER_WIDTH_RANGE.max : max));
 }
 
 export function isBridgeSave(value: unknown): value is BridgeDef[] {

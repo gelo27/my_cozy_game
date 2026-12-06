@@ -18,7 +18,6 @@ const selectClass = 'w-full rounded border border-white/10 bg-zinc-900 px-2 py-1
 
 export const RenderPanel: React.FC<{ engine: GameEngine }> = ({ engine }) => {
   const [settings, setSettings] = useState(() => engine.getRenderSettings());
-  const ssgiSupported = engine.supportsScreenSpaceLighting();
   const update = (patch: Partial<RenderSettings>) => {
     engine.setRenderSettings(patch);
     setSettings(engine.getRenderSettings());
@@ -52,19 +51,6 @@ export const RenderPanel: React.FC<{ engine: GameEngine }> = ({ engine }) => {
           <option value="srgb">sRGB (для екрана)</option>
           <option value="linear">Linear sRGB (для перевірки)</option>
         </select>
-      </label>
-      <label className="mt-1 flex items-start gap-2 text-zinc-200">
-        <input
-          type="checkbox" className="mt-0.5 accent-sky-500"
-          checked={ssgiSupported && settings.ssgi} disabled={!ssgiSupported}
-          onChange={(event) => update({ ssgi: event.target.checked })}
-        />
-        <span>
-          SSGI · Непряме освітлення
-          <span className="block text-[10px] text-zinc-400">
-            {ssgiSupported ? 'Працює зі стандартною якістю графіки.' : 'Доступне на ПК з підтримкою HDR-буфера WebGL 2.'}
-          </span>
-        </span>
       </label>
       <label className="mt-1 flex items-center gap-2 text-zinc-200">
         <input

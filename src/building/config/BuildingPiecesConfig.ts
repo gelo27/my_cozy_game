@@ -9,7 +9,7 @@ import type { ProceduralRoofConfig } from '../ProceduralRoofSystem';
 import { BUILDING_CONFIG } from '../../config/constants';
 import { createGlassMaterial } from '../../scene/GlassMatcap';
 import { BUILDING_MATERIALS, DORMER_GLASS, GREENHOUSE_GLASS_FAR, WINDOW_GLASS_FAR, addFarGlassTwins } from './BuildingMaterials';
-import { MODULE_SIZE, HALF_SIZE, WALL_THICKNESS, FLOOR_THICKNESS } from './BuildingConstants';
+import { MODULE_SIZE, HALF_SIZE, WALL_THICKNESS, FLOOR_THICKNESS, RECTANGULAR_WINDOW_FRAME } from './BuildingConstants';
 import { applyDefaultWallFaces } from './DefaultWallMaterials';
 import { DEFAULT_FLOOR_FACES } from './DefaultFloorMaterials';
 import type { PieceMeshTemplate } from './meshes/PieceMeshTemplate';
@@ -17,7 +17,10 @@ import { buildGreenhouseWallGeometry, GH_LEAF_W, GH_LEAF_H, GH_LEAF_Y, GH_HINGE_
 import { buildBayWindowGeometry, buildWindowPieceGeometry, buildSingleHungWindowPieceGeometry, buildArchedWindowPieceGeometry, buildOuterDoorFrameGeometry, buildDoorwayWallGeometry, buildSingleDoorGeometry, buildDoubleDoorGeometry, buildGrandSideliteDoorFrameGeometry, buildGrandMahoganyDoorLeaf, buildWhite2PanelDoorFrameGeometry, buildWhite2PanelDoorLeaf, buildCottageWindowDoorFrameGeometry, buildCottageWindowDoorLeaf, buildColonial6PanelDoorFrameGeometry, buildColonial6PanelDoorLeaf } from './meshes/OpeningGeometry';
 import { getArchedDoorFrame, getArchedDoorLeaf, getFrenchDoorFrame, getFrenchDoorLeaves } from './meshes/OpeningGeometry';
 import { ARCH_DOOR_HINGE_X } from '../OpeningContour';
-import { buildStraightRailingGeometry, buildStairRailingGeometry, buildWhiteDecorativeFenceGeometry } from './meshes/RailingGeometry';
+import { buildStraightRailingGeometry, buildWhiteDecorativeFenceGeometry } from './meshes/RailingGeometry';
+import { STAIR_FLIGHTS, STAIR_RAILINGS, STAIR_RAIL_OFFSET, STAIR_RAIL_WIDTH, stairFlight, stairRailing } from './StairDimensions';
+import { buildStairGeometry, buildStairRailingGeometry } from './meshes/StairGeometry';
+import { FIREPLACE_PIECES, buildFireplaceTemplate } from './meshes/FireplaceGeometry';
 
 // Textures, materials, unit sizes and the mesh template type live in their own modules;
 // re-exported here so existing imports of BuildingPiecesConfig keep working.
@@ -48,6 +51,45 @@ function windowPieceDef(type: BuildingPieceType, name: string, ukrainianName: st
       socket('left', -width / 2, 0, new THREE.Vector3(-1, 0, 0), SocketType.WALL_SIDE),
       socket('right', width / 2, 0, new THREE.Vector3(1, 0, 0), SocketType.WALL_SIDE),
     ],
+  };
+}
+
+function stairDef(type: keyof typeof STAIR_FLIGHTS, woodCost: number, maxHealth: number): BuildingPieceDef {
+  const { rise, run, steps } = STAIR_FLIGHTS[type];
+  const ends = (['bottom', 'top'] as const).map((id) => {
+    const sign = id === 'top' ? 1 : -1;
+    const [socket, opposite] = id === 'top'
+      ? [SocketType.STAIRS_TOP, SocketType.STAIRS_BOTTOM]
+      : [SocketType.STAIRS_BOTTOM, SocketType.STAIRS_TOP];
+    return {
+      id, type: socket, localPosition: new THREE.Vector3(0, sign * rise / 2, sign * run / 2),
+      localNormal: new THREE.Vector3(0, 0, sign), localUp: new THREE.Vector3(0, 1, 0),
+      compatibleWith: [SocketType.FLOOR_EDGE, opposite],
+    };
+  });
+  const sides = (['left', 'right'] as const).map((side) => {
+    const sign = side === 'left' ? -1 : 1;
+    return {
+      id: `side_${side}`, type: SocketType.WALL_SIDE, localPosition: new THREE.Vector3(sign * STAIR_RAIL_OFFSET, 0, 0),
+      localNormal: new THREE.Vector3(sign, 0, 0), localUp: new THREE.Vector3(0, 1, 0), compatibleWith: [SocketType.WALL_SIDE],
+    };
+  });
+  return {
+    type, name: `Oak Stairs (${rise} m Rise)`, ukrainianName: `Дубові сходи (висота ${rise} м)`,
+    category: PieceCategory.STAIRS, dimensions: new THREE.Vector3(MODULE_SIZE, rise, run),
+    woodCost, stoneCost: 0, maxHealth, iconName: 'TrendingUp', isWalkableSlope: true,
+    description: `Дубові проступи та білі підсходинки. Ширина 2 м, довжина ${run} м, підйом ${rise} м. Сходинок: ${steps}.`,
+    sockets: [...ends, ...sides],
+  };
+}
+
+function stairRailingDef(type: keyof typeof STAIR_RAILINGS): BuildingPieceDef {
+  const { rise, run } = STAIR_RAILINGS[type];
+  return {
+    type, name: `Oak Stair Railing (${rise} m Rise)`, ukrainianName: `Сходові перила (підйом ${rise} м)`,
+    category: PieceCategory.RAILINGS, dimensions: new THREE.Vector3(STAIR_RAIL_WIDTH, rise, run),
+    woodCost: 2, stoneCost: 0, maxHealth: 100, iconName: 'TrendingUp',
+    description: `Дубовий поручень із білими балясинами для сходів заввишки ${rise} м.`, sockets: [],
   };
 }
 
@@ -936,149 +978,9 @@ const BASE_BUILDING_PIECES = {
   [BuildingPieceType.WOOD_WALL_WINDOW_BAY]: windowPieceDef(BuildingPieceType.WOOD_WALL_WINDOW_BAY, 'Bay Window 2.5x1.5m', 'Еркерне вікно 2,5×1,5 м', 2.5, 1.5, 5),
   [BuildingPieceType.WOOD_WALL_WINDOW_ROUND]: windowPieceDef(BuildingPieceType.WOOD_WALL_WINDOW_ROUND, 'Round Window 1x1m', 'Кругле вікно 1х1м', 1, 1, 2),
 
-  [BuildingPieceType.WOOD_STAIRS_2X2]: {
-    type: BuildingPieceType.WOOD_STAIRS_2X2,
-    name: 'Wood Stairs 2x2m',
-    ukrainianName: 'Дерев’яні сходи 2х2м',
-    category: PieceCategory.STAIRS,
-    dimensions: new THREE.Vector3(MODULE_SIZE, MODULE_SIZE, MODULE_SIZE),
-    woodCost: 2,
-    stoneCost: 0,
-    maxHealth: 100,
-    iconName: 'TrendingUp',
-    description: 'Зручні сходи з 5 сходинками для підйому на наступний поверх або дах (2м висоти).',
-    isWalkableSlope: true,
-    sockets: [
-      {
-        id: 'bottom',
-        type: SocketType.STAIRS_BOTTOM,
-        localPosition: new THREE.Vector3(0, -HALF_SIZE, -HALF_SIZE),
-        localNormal: new THREE.Vector3(0, 0, -1),
-        localUp: new THREE.Vector3(0, 1, 0),
-        compatibleWith: [SocketType.FLOOR_EDGE, SocketType.STAIRS_TOP],
-      },
-      {
-        id: 'top',
-        type: SocketType.STAIRS_TOP,
-        localPosition: new THREE.Vector3(0, HALF_SIZE, HALF_SIZE),
-        localNormal: new THREE.Vector3(0, 0, 1),
-        localUp: new THREE.Vector3(0, 1, 0),
-        compatibleWith: [SocketType.FLOOR_EDGE, SocketType.STAIRS_BOTTOM],
-      },
-      {
-        id: 'side_left',
-        type: SocketType.WALL_SIDE,
-        localPosition: new THREE.Vector3(-HALF_SIZE, 0, 0),
-        localNormal: new THREE.Vector3(-1, 0, 0),
-        localUp: new THREE.Vector3(0, 1, 0),
-        compatibleWith: [SocketType.WALL_SIDE],
-      },
-      {
-        id: 'side_right',
-        type: SocketType.WALL_SIDE,
-        localPosition: new THREE.Vector3(HALF_SIZE, 0, 0),
-        localNormal: new THREE.Vector3(1, 0, 0),
-        localUp: new THREE.Vector3(0, 1, 0),
-        compatibleWith: [SocketType.WALL_SIDE],
-      },
-    ],
-  },
-
-  [BuildingPieceType.WOOD_STAIRS_2X1]: {
-    type: BuildingPieceType.WOOD_STAIRS_2X1,
-    name: 'Wood Stairs 2x1m',
-    ukrainianName: 'Дерев’яні сходи 2х1м',
-    category: PieceCategory.STAIRS,
-    dimensions: new THREE.Vector3(MODULE_SIZE, 1.0, MODULE_SIZE),
-    woodCost: 1,
-    stoneCost: 0,
-    maxHealth: 80,
-    iconName: 'TrendingUp',
-    description: 'Компактні сходи висотою в 1 одиницю (1м) для терас, переходів між фундаментами та півповерхів.',
-    isWalkableSlope: true,
-    sockets: [
-      {
-        id: 'bottom',
-        type: SocketType.STAIRS_BOTTOM,
-        localPosition: new THREE.Vector3(0, -0.5, -HALF_SIZE),
-        localNormal: new THREE.Vector3(0, 0, -1),
-        localUp: new THREE.Vector3(0, 1, 0),
-        compatibleWith: [SocketType.FLOOR_EDGE, SocketType.STAIRS_TOP],
-      },
-      {
-        id: 'top',
-        type: SocketType.STAIRS_TOP,
-        localPosition: new THREE.Vector3(0, 0.5, HALF_SIZE),
-        localNormal: new THREE.Vector3(0, 0, 1),
-        localUp: new THREE.Vector3(0, 1, 0),
-        compatibleWith: [SocketType.FLOOR_EDGE, SocketType.STAIRS_BOTTOM],
-      },
-      {
-        id: 'side_left',
-        type: SocketType.WALL_SIDE,
-        localPosition: new THREE.Vector3(-HALF_SIZE, 0, 0),
-        localNormal: new THREE.Vector3(-1, 0, 0),
-        localUp: new THREE.Vector3(0, 1, 0),
-        compatibleWith: [SocketType.WALL_SIDE],
-      },
-      {
-        id: 'side_right',
-        type: SocketType.WALL_SIDE,
-        localPosition: new THREE.Vector3(HALF_SIZE, 0, 0),
-        localNormal: new THREE.Vector3(1, 0, 0),
-        localUp: new THREE.Vector3(0, 1, 0),
-        compatibleWith: [SocketType.WALL_SIDE],
-      },
-    ],
-  },
-
-  [BuildingPieceType.WOOD_STAIRS_2X3]: {
-    type: BuildingPieceType.WOOD_STAIRS_2X3,
-    name: 'Wood Stairs 2x3m',
-    ukrainianName: 'Дерев’яні сходи 2х3м (висота 3м)',
-    category: PieceCategory.STAIRS,
-    dimensions: new THREE.Vector3(MODULE_SIZE, 3.0, 3.0),
-    woodCost: 3,
-    stoneCost: 0,
-    maxHealth: 120,
-    iconName: 'TrendingUp',
-    description: 'Високі сходи висотою в 3 одиниці (3м) з комфортним 45° кутом нахилу як у сходів 2х2м.',
-    isWalkableSlope: true,
-    sockets: [
-      {
-        id: 'bottom',
-        type: SocketType.STAIRS_BOTTOM,
-        localPosition: new THREE.Vector3(0, -1.5, -1.5),
-        localNormal: new THREE.Vector3(0, 0, -1),
-        localUp: new THREE.Vector3(0, 1, 0),
-        compatibleWith: [SocketType.FLOOR_EDGE, SocketType.STAIRS_TOP],
-      },
-      {
-        id: 'top',
-        type: SocketType.STAIRS_TOP,
-        localPosition: new THREE.Vector3(0, 1.5, 1.5),
-        localNormal: new THREE.Vector3(0, 0, 1),
-        localUp: new THREE.Vector3(0, 1, 0),
-        compatibleWith: [SocketType.FLOOR_EDGE, SocketType.STAIRS_BOTTOM],
-      },
-      {
-        id: 'side_left',
-        type: SocketType.WALL_SIDE,
-        localPosition: new THREE.Vector3(-HALF_SIZE, 0, 0),
-        localNormal: new THREE.Vector3(-1, 0, 0),
-        localUp: new THREE.Vector3(0, 1, 0),
-        compatibleWith: [SocketType.WALL_SIDE],
-      },
-      {
-        id: 'side_right',
-        type: SocketType.WALL_SIDE,
-        localPosition: new THREE.Vector3(HALF_SIZE, 0, 0),
-        localNormal: new THREE.Vector3(1, 0, 0),
-        localUp: new THREE.Vector3(0, 1, 0),
-        compatibleWith: [SocketType.WALL_SIDE],
-      },
-    ],
-  },
+  [BuildingPieceType.WOOD_STAIRS_2X2]: stairDef(BuildingPieceType.WOOD_STAIRS_2X2, 2, 100),
+  [BuildingPieceType.WOOD_STAIRS_2X1]: stairDef(BuildingPieceType.WOOD_STAIRS_2X1, 1, 80),
+  [BuildingPieceType.WOOD_STAIRS_2X3]: stairDef(BuildingPieceType.WOOD_STAIRS_2X3, 3, 120),
 
   [BuildingPieceType.WOOD_ROOF_26]: {
     type: BuildingPieceType.WOOD_ROOF_26,
@@ -1966,36 +1868,9 @@ const BASE_BUILDING_PIECES = {
     ],
   },
 
-  [BuildingPieceType.WOOD_STAIR_RAILING_2X2]: {
-    type: BuildingPieceType.WOOD_STAIR_RAILING_2X2,
-    name: 'Wood Stair Railing 2x2m',
-    ukrainianName: 'Похилі сходові перила 2х2м',
-    category: PieceCategory.RAILINGS,
-    dimensions: new THREE.Vector3(0.12, MODULE_SIZE, MODULE_SIZE),
-    woodCost: 2,
-    stoneCost: 0,
-    maxHealth: 100,
-    iconName: 'TrendingUp',
-    description: 'Похилі перила під кутом 45° для захисту країв сходових маршів 2х2м. Кріпляться до сокетів сходів side_left або side_right.',
-    sockets: [
-      {
-        id: 'side_left',
-        type: SocketType.WALL_SIDE,
-        localPosition: new THREE.Vector3(0, 0, 0),
-        localNormal: new THREE.Vector3(-1, 0, 0),
-        localUp: new THREE.Vector3(0, 1, 0),
-        compatibleWith: [SocketType.WALL_SIDE],
-      },
-      {
-        id: 'side_right',
-        type: SocketType.WALL_SIDE,
-        localPosition: new THREE.Vector3(0, 0, 0),
-        localNormal: new THREE.Vector3(1, 0, 0),
-        localUp: new THREE.Vector3(0, 1, 0),
-        compatibleWith: [SocketType.WALL_SIDE],
-      },
-    ],
-  },
+  [BuildingPieceType.WOOD_STAIR_RAILING_2X2]: stairRailingDef(BuildingPieceType.WOOD_STAIR_RAILING_2X2),
+  [BuildingPieceType.WOOD_STAIR_RAILING_2X1]: stairRailingDef(BuildingPieceType.WOOD_STAIR_RAILING_2X1),
+  [BuildingPieceType.WOOD_STAIR_RAILING_2X3]: stairRailingDef(BuildingPieceType.WOOD_STAIR_RAILING_2X3),
 
   [BuildingPieceType.WHITE_DECORATIVE_FENCE_1M]: {
     type: BuildingPieceType.WHITE_DECORATIVE_FENCE_1M,
@@ -2126,6 +2001,7 @@ const BASE_BUILDING_PIECES = {
 
 export const BUILDING_PIECES: Record<BuildingPieceType, BuildingPieceDef> = {
   ...FURNITURE_PIECE_DEFS,
+  ...FIREPLACE_PIECES,
   ...BASE_BUILDING_PIECES,
   [BuildingPieceType.WOOD_WALL_DOORWAY_ARCH_1X2]: {
     ...BASE_BUILDING_PIECES[BuildingPieceType.WOOD_WALL_DOORWAY_1X2],
@@ -2177,7 +2053,9 @@ export function getPieceMeshTemplate(type: BuildingPieceType): PieceMeshTemplate
   const cached = TEMPLATE_CACHE.get(type);
   if (cached) return cached;
 
-  const template = isFurniturePiece(type) ? buildFurnitureTemplate(type) : buildTemplateForPiece(type);
+  const template = type === BuildingPieceType.FURN_STONE_FIREPLACE || type === BuildingPieceType.ROOF_STONE_CHIMNEY
+    ? buildFireplaceTemplate(type)
+    : isFurniturePiece(type) ? buildFurnitureTemplate(type) : buildTemplateForPiece(type);
   template.geometry.computeBoundingBox();
   template.boundingBox = template.geometry.boundingBox!.clone();
   TEMPLATE_CACHE.set(type, template);
@@ -2186,6 +2064,10 @@ export function getPieceMeshTemplate(type: BuildingPieceType): PieceMeshTemplate
 
 
 function buildTemplateForPiece(type: BuildingPieceType): PieceMeshTemplate {
+  const flight = stairFlight(type);
+  if (flight) return buildStairGeometry(flight);
+  const railing = stairRailing(type);
+  if (railing) return buildStairRailingGeometry(railing);
   switch (type) {
     case BuildingPieceType.GLASS_WALL_2X3:
       return buildGreenhouseWallGeometry(MODULE_SIZE, 3.0);
@@ -2440,148 +2322,6 @@ function buildTemplateForPiece(type: BuildingPieceType): PieceMeshTemplate {
     case BuildingPieceType.WOOD_WALL_WINDOW_ROUND:
       return buildArchedWindowPieceGeometry(1.0, 1.0, 'round');
 
-    case BuildingPieceType.WOOD_STAIRS_2X2: {
-      const stepCount = 5;
-      const stepH = MODULE_SIZE / stepCount;
-      const stepD = MODULE_SIZE / stepCount;
-      const stairWidth = MODULE_SIZE - 0.20;
-
-      // 1. Wood steps
-      const stepGeos: THREE.BufferGeometry[] = [];
-      for (let i = 0; i < stepCount; i++) {
-        const step = new THREE.BoxGeometry(stairWidth, stepH, stepD * 1.05);
-        const y = -HALF_SIZE + (i + 0.5) * stepH;
-        const z = -HALF_SIZE + (i + 0.5) * stepD;
-        step.translate(0, y, z);
-        stepGeos.push(step);
-      }
-      const mergedWood = mergeGeometries(stepGeos)!;
-      stepGeos.forEach((g) => g.dispose());
-
-      // 2. Dark wood stringers
-      const stringerLength = Math.sqrt(2) * MODULE_SIZE;
-      const stGeo = new THREE.BoxGeometry(0.12, 0.28, stringerLength);
-
-      const stLeft = stGeo.clone();
-      stLeft.rotateX(-Math.PI / 4);
-      stLeft.translate(-HALF_SIZE + 0.06, 0, 0);
-
-      const stRight = stGeo.clone();
-      stRight.rotateX(-Math.PI / 4);
-      stRight.translate(HALF_SIZE - 0.06, 0, 0);
-      stGeo.dispose();
-
-      const mergedDark = mergeGeometries([stLeft, stRight])!;
-      stLeft.dispose();
-      stRight.dispose();
-
-      const finalGeo = mergeGeometries([mergedWood, mergedDark], true)!;
-      mergedWood.dispose();
-      mergedDark.dispose();
-
-      return {
-        geometry: finalGeo,
-        materials: [BUILDING_MATERIALS.wood, BUILDING_MATERIALS.woodDark],
-        boundingBox: new THREE.Box3(),
-      };
-    }
-
-    case BuildingPieceType.WOOD_STAIRS_2X1: {
-      const stepCount = 3;
-      const stairH = 1.0;
-      const stepH = stairH / stepCount;
-      const stepD = MODULE_SIZE / stepCount;
-      const stairWidth = MODULE_SIZE - 0.20;
-
-      // 1. Wood steps (height = 1.0, centered from -0.5 to +0.5)
-      const stepGeos: THREE.BufferGeometry[] = [];
-      for (let i = 0; i < stepCount; i++) {
-        const step = new THREE.BoxGeometry(stairWidth, stepH, stepD * 1.05);
-        const y = -0.5 + (i + 0.5) * stepH;
-        const z = -HALF_SIZE + (i + 0.5) * stepD;
-        step.translate(0, y, z);
-        stepGeos.push(step);
-      }
-      const mergedWood = mergeGeometries(stepGeos)!;
-      stepGeos.forEach((g) => g.dispose());
-
-      // 2. Dark wood stringers (slope = atan2(1, 2) ≈ 26.56°)
-      const stringerLength = Math.sqrt(MODULE_SIZE * MODULE_SIZE + stairH * stairH);
-      const stairAngle = Math.atan2(stairH, MODULE_SIZE);
-      const stGeo = new THREE.BoxGeometry(0.12, 0.22, stringerLength);
-
-      const stLeft = stGeo.clone();
-      stLeft.rotateX(-stairAngle);
-      stLeft.translate(-HALF_SIZE + 0.06, 0, 0);
-
-      const stRight = stGeo.clone();
-      stRight.rotateX(-stairAngle);
-      stRight.translate(HALF_SIZE - 0.06, 0, 0);
-      stGeo.dispose();
-
-      const mergedDark = mergeGeometries([stLeft, stRight])!;
-      stLeft.dispose();
-      stRight.dispose();
-
-      const finalGeo = mergeGeometries([mergedWood, mergedDark], true)!;
-      mergedWood.dispose();
-      mergedDark.dispose();
-
-      return {
-        geometry: finalGeo,
-        materials: [BUILDING_MATERIALS.wood, BUILDING_MATERIALS.woodDark],
-        boundingBox: new THREE.Box3(),
-      };
-    }
-
-    case BuildingPieceType.WOOD_STAIRS_2X3: {
-      const stepCount = 8;
-      const stairH = 3.0;
-      const stairL = 3.0;
-      const stepH = stairH / stepCount; // 0.375m
-      const stepD = stairL / stepCount; // 0.375m -> 45 degree slope matching 2x2
-      const stairWidth = MODULE_SIZE - 0.20;
-
-      // 1. Wood steps (height = 3.0, centered from -1.5 to +1.5; depth = 3.0, centered from -1.5 to +1.5)
-      const stepGeos: THREE.BufferGeometry[] = [];
-      for (let i = 0; i < stepCount; i++) {
-        const step = new THREE.BoxGeometry(stairWidth, stepH, stepD * 1.05);
-        const y = -1.5 + (i + 0.5) * stepH;
-        const z = -1.5 + (i + 0.5) * stepD;
-        step.translate(0, y, z);
-        stepGeos.push(step);
-      }
-      const mergedWood = mergeGeometries(stepGeos)!;
-      stepGeos.forEach((g) => g.dispose());
-
-      // 2. Dark wood stringers (slope = 45° -> rotateX(-Math.PI / 4))
-      const stringerLength = Math.sqrt(stairL * stairL + stairH * stairH);
-      const stGeo = new THREE.BoxGeometry(0.12, 0.32, stringerLength);
-
-      const stLeft = stGeo.clone();
-      stLeft.rotateX(-Math.PI / 4);
-      stLeft.translate(-HALF_SIZE + 0.06, 0, 0);
-
-      const stRight = stGeo.clone();
-      stRight.rotateX(-Math.PI / 4);
-      stRight.translate(HALF_SIZE - 0.06, 0, 0);
-      stGeo.dispose();
-
-      const mergedDark = mergeGeometries([stLeft, stRight])!;
-      stLeft.dispose();
-      stRight.dispose();
-
-      const finalGeo = mergeGeometries([mergedWood, mergedDark], true)!;
-      mergedWood.dispose();
-      mergedDark.dispose();
-
-      return {
-        geometry: finalGeo,
-        materials: [BUILDING_MATERIALS.wood, BUILDING_MATERIALS.woodDark],
-        boundingBox: new THREE.Box3(),
-      };
-    }
-
     case BuildingPieceType.WOOD_ROOF_26: {
       const roofAngle = Math.atan2(0.9, MODULE_SIZE);
       const roofPlaneLen = Math.sqrt(MODULE_SIZE * MODULE_SIZE + 0.9 * 0.9);
@@ -2714,10 +2454,6 @@ function buildTemplateForPiece(type: BuildingPieceType): PieceMeshTemplate {
 
     case BuildingPieceType.WOOD_RAILING_1M: {
       return buildStraightRailingGeometry(1.0, 0.95);
-    }
-
-    case BuildingPieceType.WOOD_STAIR_RAILING_2X2: {
-      return buildStairRailingGeometry();
     }
 
     case BuildingPieceType.WHITE_DECORATIVE_FENCE_1M: {
@@ -2976,9 +2712,14 @@ export function createPieceMeshGroup(
   const geometry = isRoof ? createRoofGeometry(type, getDefaultRoofConfig(type)) : template.geometry;
 
   const mesh = new THREE.Mesh(geometry, mat);
-
-
-  group.add(mesh);
+  if (template.materials[0] === BUILDING_MATERIALS.windowFrame) {
+    const frame = new THREE.Group();
+    frame.name = RECTANGULAR_WINDOW_FRAME;
+    frame.add(mesh);
+    group.add(frame);
+  } else {
+    group.add(mesh);
+  }
   return group;
 }
 

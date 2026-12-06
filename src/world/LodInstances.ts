@@ -22,6 +22,7 @@ class InstanceList {
     private readonly bounds: THREE.Sphere,
     private readonly name: string,
     private readonly fading: boolean,
+    private readonly colorOf?: (id: number) => THREE.Color | undefined,
   ) {
     this.source = geometry;
     this.mesh = this.make(8);
@@ -39,6 +40,7 @@ class InstanceList {
     this.mesh.setMatrixAt(slot, m);
     this.mesh.count = this.ids.length;
     this.mesh.instanceMatrix.needsUpdate = true;
+    this.refreshColor(id);
     if (this.fade) this.setFadeAt(slot, fade);
     if (this.mesh.parent !== this.parent) this.parent.add(this.mesh);
   }
@@ -55,6 +57,11 @@ class InstanceList {
       this.ids[slot] = moved;
       this.slots.set(moved, slot);
       if (this.fade) this.setFadeAt(slot, this.fade.getX(last));
+      const colors = this.mesh.instanceColor;
+      if (colors) {
+        colors.copyAt(slot, colors, last);
+        colors.needsUpdate = true;
+      }
     }
     this.ids.pop();
     this.slots.delete(id);
@@ -69,6 +76,19 @@ class InstanceList {
     if (slot === undefined) return;
     this.mesh.setMatrixAt(slot, m);
     this.mesh.instanceMatrix.needsUpdate = true;
+  }
+
+  public refreshColor(id: number): void {
+    if (!this.colorOf) return;
+    const slot = this.slots.get(id);
+    if (slot === undefined) return;
+    const color = this.colorOf(id);
+    if (!color && !this.mesh.instanceColor) return;
+    const colors = this.mesh.instanceColor ??= new THREE.InstancedBufferAttribute(
+      new Float32Array(this.mesh.instanceMatrix.count * 3), 3,
+    ).setUsage(THREE.DynamicDrawUsage);
+    colors.setXYZ(slot, color?.r ?? 0, color?.g ?? 0, color?.b ?? 0);
+    colors.needsUpdate = true;
   }
 
   public setFade(id: number, v: number): void {
@@ -138,6 +158,11 @@ class InstanceList {
     }
     mesh.count = old.count;
     mesh.visible = old.visible;
+    if (old.instanceColor) {
+      const colors = new Float32Array(mesh.instanceMatrix.count * 3);
+      colors.set(old.instanceColor.array);
+      mesh.instanceColor = new THREE.InstancedBufferAttribute(colors, 3).setUsage(THREE.DynamicDrawUsage);
+    }
     const parent = old.parent;
     old.removeFromParent();
     if (this.fading) old.geometry.dispose();
@@ -170,10 +195,11 @@ export class LodInstances {
 
   constructor(parent: THREE.Object3D, lods: THREE.BufferGeometry[], materials: THREE.Material[], bounds: THREE.Sphere, name: string,
     farthestMaterials?: THREE.Material[],
+    colorOf?: (id: number) => THREE.Color | undefined,
   ) {
     const materialsAt = (level: number) => level === lods.length - 1 ? farthestMaterials ?? materials : materials;
-    this.steady = lods.map((g, i) => new InstanceList(parent, g, materialsAt(i), bounds, `${name}_lod${i}`, false));
-    this.fading = lods.map((g, i) => new InstanceList(parent, g, materialsAt(i), bounds, `${name}_lod${i}_fade`, true));
+    this.steady = lods.map((g, i) => new InstanceList(parent, g, materialsAt(i), bounds, `${name}_lod${i}`, false, colorOf));
+    this.fading = lods.map((g, i) => new InstanceList(parent, g, materialsAt(i), bounds, `${name}_lod${i}_fade`, true, colorOf));
   }
 
   public get levels(): number {
@@ -217,6 +243,17 @@ export class LodInstances {
     } else {
       const level = this.levelOf.get(id);
       if (level !== undefined) this.steady[level].setMatrix(id, m);
+    }
+  }
+
+  public refreshColor(id: number): void {
+    const tr = this.transitions.get(id);
+    if (tr) {
+      this.fading[tr.from].refreshColor(id);
+      this.fading[tr.to].refreshColor(id);
+    } else {
+      const level = this.levelOf.get(id);
+      if (level !== undefined) this.steady[level].refreshColor(id);
     }
   }
 

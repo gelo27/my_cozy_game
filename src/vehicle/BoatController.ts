@@ -45,8 +45,8 @@ export class BoatController {
   public speedKmh = 0;
   /** 0..1, set by the engine for the bow light. */
   public night = 0;
-  /** A dry spot on the pier deck (saves made at sea resume here). */
-  public readonly dock = new THREE.Vector3();
+  /** A spot on shore where saves made at sea resume. */
+  public readonly shoreReturn = new THREE.Vector3();
 
   private character: CharacterController | null = null;
   private readonly pos = new THREE.Vector3();
@@ -131,7 +131,7 @@ export class BoatController {
     this.syncVisuals(0);
   }
 
-  /** Back to the pier (used by the reset key, or when stranded). */
+  /** Back to the starting mooring (used by the reset key, or when stranded). */
   public returnHome(): void {
     this.place(this.home, this.homeYaw);
   }

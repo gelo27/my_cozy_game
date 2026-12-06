@@ -23,6 +23,8 @@ import {
 import { WainscotTextureOptions, createWainscotTexture, createFloralWallpaperTexture, createMintBeadboardTexture, createPinkGinghamTexture, createGoldDamaskTexture, createTerracottaBrickTexture, createSubwayTileTexture, createSageBotanicalTexture, createLavenderStarsTexture, createOakPlanksTexture, createCobblestoneTexture, createSkyCloudsTexture, createCreamStuccoTexture, createScandiGeoTexture, createCozyWallpaperTexture } from './textures/WallpaperTextures';
 import { DEFAULT_WALL_TILE_SIZE, WAINSCOT_TILE_HEIGHT } from './textures/WallpaperTextures';
 import { WALLPAPER_UI_CATALOG } from './WallpaperCatalog';
+import { createLimestoneTexture } from './textures/LimestoneTexture';
+import { createHalfTimberWallFinish, HALF_TIMBER_WALLPAPER_ID } from './textures/HalfTimberTextures';
 import {
   DEFAULT_INNER_WALLPAPER_ID,
   DEFAULT_OUTER_WALLPAPER_ID,
@@ -714,6 +716,22 @@ export class WallPaintingSystem {
       thumbnailUrl: victorianRosette.dataUrl,
     });
 
+    const limestone = createLimestoneTexture();
+    this.registerWallpaper({
+      ...WALLPAPER_UI_CATALOG.find((item) => item.id === 'cut_limestone')!,
+      material: new THREE.MeshLambertMaterial({ map: limestone.texture }),
+      thumbnailUrl: limestone.thumbnailUrl,
+    });
+
+    const halfTimber = createHalfTimberWallFinish();
+    this.registerWallpaper({
+      ...WALLPAPER_UI_CATALOG.find((item) => item.id === HALF_TIMBER_WALLPAPER_ID)!,
+      material: halfTimber.material,
+      thumbnailUrl: halfTimber.dataUrl,
+      tileWidth: 2,
+      tileHeight: 3,
+    });
+
     // Populate thumbnails into WALLPAPER_UI_CATALOG
     for (const item of WALLPAPER_UI_CATALOG) {
       const def = this.wallpaperMap.get(item.id);
@@ -897,10 +915,10 @@ export class WallPaintingSystem {
     this.resetHistory();
   }
 
-  public exportPaintedCells(): Record<string, string> {
+  public exportPaintedCells(pieceIds?: ReadonlySet<string>): Record<string, string> {
     const result: Record<string, string> = {};
     for (const [key, wallpaperId] of this.paintedCells.entries()) {
-      result[key] = wallpaperId;
+      if (!pieceIds || pieceIds.has(WallPaintingSystem.pieceIdOf(key))) result[key] = wallpaperId;
     }
     return result;
   }
@@ -915,6 +933,14 @@ export class WallPaintingSystem {
       const parts = rawKey.split(':');
       const key = parts.length >= 4 ? `${parts[0]}:${parts[1]}` : rawKey;
       if (!this.paintedCells.has(key)) this.paintedCells.set(key, LEGACY_SIDING_IDS.get(wallpaperId) ?? wallpaperId);
+    }
+  }
+
+  public applyBlueprintPaint(data: Record<string, string>, ids: ReadonlyMap<string, string>): void {
+    for (const [key, wallpaperId] of Object.entries(data)) {
+      const source = WallPaintingSystem.pieceIdOf(key);
+      const target = ids.get(source);
+      if (target && this.wallpaperMap.has(wallpaperId)) this.writeKey(target + key.slice(source.length), wallpaperId);
     }
   }
 

@@ -1,9 +1,13 @@
 import * as THREE from 'three';
 import { BuildingManager } from './BuildingManager';
-import { BuildingPieceType, BuildingSceneExportData, SavedPieceData, isSwingDoorPiece } from './types/BuildingTypes';
+import { BuildingPieceType, BuildingSceneExportData, BuiltPiece, SavedPieceData, isSwingDoorPiece } from './types/BuildingTypes';
 import { isProceduralRoofPiece } from './config/BuildingPiecesConfig';
+import { MODULE_SIZE } from './config/BuildingConstants';
+import { stairFlight, stairRailing } from './config/StairDimensions';
 import { normalizeRoofStyle } from './ProceduralRoofSystem';
+import { normalizeRoofAtticFinish } from './WallpaperCatalog';
 import { sanitizeDormers } from './RoofDormers';
+import { sanitizeGableWindows } from './GableWindows';
 import { normalizeFootprint } from './HouseRoofGeometry';
 import { audioEngine } from '../audio/AudioEngine';
 
@@ -22,6 +26,11 @@ function sanitizeRoofConfig(cfg: any): any {
     const clean = sanitizeDormers(dormers);
     cfg = clean ? { ...rest, dormers: clean } : rest;
   }
+  if ('gableWindows' in cfg) {
+    const { gableWindows, ...rest } = cfg;
+    const clean = sanitizeGableWindows(gableWindows);
+    cfg = clean ? { ...rest, gableWindows: clean } : rest;
+  }
   if (!('footprint' in cfg)) return cfg;
   const footprint = normalizeFootprint(cfg.footprint);
   const { footprint: _drop, ...rest } = cfg;
@@ -31,8 +40,11 @@ function sanitizeRoofConfig(cfg: any): any {
 /**
  * Extracts and formats the full building configuration, materials, and telemetry of the current scene.
  */
-export function exportBuildingScene(buildingManager: BuildingManager): BuildingSceneExportData {
-  const pieces = buildingManager.getAllPieces();
+export function exportBuildingScene(
+  buildingManager: BuildingManager,
+  subset?: readonly BuiltPiece[],
+): BuildingSceneExportData {
+  const pieces = subset ?? buildingManager.getAllPieces();
   const savedPieces: SavedPieceData[] = [];
 
   for (const piece of pieces) {
@@ -70,6 +82,11 @@ export function exportBuildingScene(buildingManager: BuildingManager): BuildingS
       } else {
         delete saved.roofConfig.dormers;
       }
+      if (piece.roofConfig.gableWindows?.length) {
+        saved.roofConfig.gableWindows = [...piece.roofConfig.gableWindows];
+      } else {
+        delete saved.roofConfig.gableWindows;
+      }
       if (piece.roofConfig.footprint) {
         saved.roofConfig.footprint = piece.roofConfig.footprint.map(([x, z]) => [roundTo(x, 3), roundTo(z, 3)] as [number, number]);
       }
@@ -77,11 +94,14 @@ export function exportBuildingScene(buildingManager: BuildingManager): BuildingS
     if (piece.roofStyle) {
       saved.roofStyle = piece.roofStyle;
     }
+    if (piece.roofAtticFinish) {
+      saved.roofAtticFinish = piece.roofAtticFinish;
+    }
 
     savedPieces.push(saved);
   }
 
-  const wallPainting = buildingManager.wallPaintingSystem.exportPaintedCells();
+  const wallPainting = buildingManager.wallPaintingSystem.exportPaintedCells(subset && new Set(subset.map(piece => piece.id)));
   const customizedCellsCount = Object.keys(wallPainting).length;
 
   const exportData: BuildingSceneExportData = {
@@ -91,6 +111,7 @@ export function exportBuildingScene(buildingManager: BuildingManager): BuildingS
     metadata: {
       totalPieces: savedPieces.length,
       customizedCells: customizedCellsCount,
+      stairLayoutVersion: 2,
       confirmed: buildingManager.getUnconfirmedWallCount() === 0 &&
                  buildingManager.getUnconfirmedFloorCount() === 0 &&
                  buildingManager.getUnconfirmedFoundationCount() === 0,
@@ -202,6 +223,7 @@ export function parseBuildingSceneJson(jsonContent: string | object): BuildingSc
       isOpen: typeof p.isOpen === 'boolean' ? p.isOpen : undefined,
       roofConfig: p.roofConfig && typeof p.roofConfig === 'object' ? sanitizeRoofConfig(p.roofConfig) : undefined,
       roofStyle: typeof p.roofStyle === 'string' ? normalizeRoofStyle(p.roofStyle) : undefined,
+      roofAtticFinish: typeof p.roofAtticFinish === 'string' ? normalizeRoofAtticFinish(p.roofAtticFinish) : undefined,
     });
   }
 
@@ -212,6 +234,7 @@ export function parseBuildingSceneJson(jsonContent: string | object): BuildingSc
     metadata: {
       totalPieces: normalizedPieces.length,
       customizedCells: parsed.wallPainting ? Object.keys(parsed.wallPainting).length : 0,
+      stairLayoutVersion: parsed.metadata?.stairLayoutVersion === 2 ? 2 : undefined,
       roofStyle: typeof parsed.metadata?.roofStyle === 'string' ? parsed.metadata.roofStyle : undefined,
       confirmed: parsed.metadata?.confirmed ?? true,
     },
@@ -255,33 +278,45 @@ export function importBuildingScene(
         pieceData.quaternion[3]
       );
 
-      const piece = buildingManager.placePiece(pieceData.type, pos, quat, pieceData.id, true);
-      if (piece) {
-        placedCount++;
+      if (data.metadata.stairLayoutVersion !== 2) {
+        const flight = stairFlight(pieceData.type) ?? stairRailing(pieceData.type);
+        if (flight && flight.run > MODULE_SIZE) {
+          // Extend the old flight downhill while keeping its upper landing in place.
+          const oldRun = Math.max(MODULE_SIZE, flight.rise);
+          const shift = new THREE.Vector3(0, 0, (oldRun - flight.run) / 2);
+          pos.add(shift.applyQuaternion(quat.clone().normalize()));
+        }
+      }
 
-        // Track highest ID number
-        const idMatch = piece.id.match(/^piece_(\d+)_/);
-        if (idMatch) {
-          const num = parseInt(idMatch[1], 10);
-          if (!isNaN(num) && num >= maxIdNum) {
-            maxIdNum = num + 1;
-          }
-        }
+      const piece = buildingManager.placePiece(pieceData.type, pos, quat, pieceData.id, true, true);
+      if (!piece) throw new Error(`Could not restore building piece ${pieceData.id} (${pieceData.type})`);
+      placedCount++;
 
-        // Restore procedural roof parameters
-        if (pieceData.roofConfig && isProceduralRoofPiece(piece.type)) {
-          buildingManager.updateRoofConfig(piece.id, pieceData.roofConfig, true);
+      // Track highest ID number
+      const idMatch = piece.id.match(/^piece_(\d+)_/);
+      if (idMatch) {
+        const num = parseInt(idMatch[1], 10);
+        if (!isNaN(num) && num >= maxIdNum) {
+          maxIdNum = num + 1;
         }
-        // Older saves had one style for the whole scene
-        const style = pieceData.roofStyle ?? data.metadata.roofStyle;
-        if (style && isProceduralRoofPiece(piece.type)) {
-          buildingManager.setRoofStyle(piece.id, normalizeRoofStyle(style));
-        }
+      }
 
-        // Restore door hinge position
-        if (pieceData.isOpen && isSwingDoorPiece(piece.type)) {
-          buildingManager.toggleDoor(piece.id);
-        }
+      // Restore procedural roof parameters
+      if (pieceData.roofConfig && isProceduralRoofPiece(piece.type)) {
+        buildingManager.updateRoofConfig(piece.id, pieceData.roofConfig, true);
+      }
+      // Older saves had one style for the whole scene
+      const style = pieceData.roofStyle ?? data.metadata.roofStyle;
+      if (style && isProceduralRoofPiece(piece.type)) {
+        buildingManager.setRoofStyle(piece.id, normalizeRoofStyle(style));
+      }
+      if (isProceduralRoofPiece(piece.type)) {
+        buildingManager.setRoofAtticFinish(piece.id, normalizeRoofAtticFinish(pieceData.roofAtticFinish));
+      }
+
+      // Restore door hinge position
+      if (pieceData.isOpen && isSwingDoorPiece(piece.type)) {
+        buildingManager.toggleDoor(piece.id);
       }
     }
 

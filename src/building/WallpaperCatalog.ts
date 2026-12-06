@@ -302,6 +302,24 @@ export const WALLPAPER_UI_CATALOG: WallpaperUIItem[] = [
     tag: 'Фасад',
   },
   {
+    id: 'half_timber',
+    name: 'Half-Timbering',
+    ukrainianName: 'Фахверк',
+    category: 'exterior',
+    previewColor: '#e7d4b7',
+    description: 'Кремова штукатурка з дубовими стійками, балками й вигнутими розкосами',
+    tag: 'Фасад',
+  },
+  {
+    id: 'cut_limestone',
+    name: 'Cut Limestone',
+    ukrainianName: 'Світлий тесаний вапняк',
+    category: 'exterior',
+    previewColor: '#c6b59e',
+    description: 'Кладка зі світлих тесаних блоків різного розміру з теплими заглибленими швами',
+    tag: 'Фасад',
+  },
+  {
     id: 'cobblestone',
     name: 'Cottage Cobblestone',
     ukrainianName: 'Англійський камінь',
@@ -372,3 +390,13 @@ export const WALLPAPER_UI_CATALOG: WallpaperUIItem[] = [
     tag: 'Базова',
   },
 ];
+
+export const DEFAULT_ROOF_ATTIC_FINISH = 'lap_siding_white';
+
+export const ROOF_ATTIC_FINISHES = WALLPAPER_UI_CATALOG.filter(
+  (item) => item.category === 'exterior' || (item.category === 'all' && item.id !== 'default'),
+);
+
+export function normalizeRoofAtticFinish(finish: unknown): string {
+  return ROOF_ATTIC_FINISHES.find((item) => item.id === finish)?.id ?? DEFAULT_ROOF_ATTIC_FINISH;
+}

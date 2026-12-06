@@ -1,8 +1,15 @@
 import * as THREE from 'three';
 import { isMobileDevice } from './WorldSettings';
-import { NOISE_SIZE, NOISE_TEX_GLSL, noiseTexUniform } from './NoiseTexture';
+import { NOISE_SIZE, NOISE_TEX_GLSL, noiseTexUniform, sampleSharedNoise } from './NoiseTexture';
 import { auroraSettings } from './AuroraSettings';
 import { AURORA_MOBILE_ROWS, AURORA_ROWS, AURORA_VIEW_SPAN, auroraCurtainLookup } from './AuroraCurtains';
+
+// The sky shader and the flare's single CPU sample use the same drifting cloud field.
+const CLOUD = {
+  minCover: 0.01, heightOffset: 0.18, scale: 1.5, driftX: 0.01, driftY: 0.0035,
+  frequency: 2.07, octaveX: 17.1, octaveY: 9.3, threshold: 0.75, softness: 0.2,
+  horizonFade: 0.16, opacityScale: 1.6,
+};
 
 export interface SkyParams {
   zenith: THREE.Color;
@@ -25,6 +32,8 @@ export interface SkyParams {
   aurora: number;
   /** 0..1 how low and visible the sun is: an orange disc and a glow along the horizon on its side. */
   sunset: number;
+  /** 0..1 visibility of occasional star glints at dusk and in the early evening. */
+  eveningGlints: number;
 }
 
 /**
@@ -37,12 +46,17 @@ export interface SkyParams {
 export class SkyDome {
   public readonly mesh: THREE.Mesh;
   private readonly material: THREE.ShaderMaterial;
+  private readonly cloudOctaves: number;
   private auroraColor = '';
   private auroraAzimuth = -1;
+  private glintWait = 0.6 + Math.random() * 0.6;
+  private glintTimeLeft = 0;
+  private readonly glintLowerRay = new THREE.Vector3();
+  private static readonly glintDuration = 1.1;
 
   constructor(scene: THREE.Scene) {
     const mobile = isMobileDevice();
-    const octaves = mobile ? 3 : 4;
+    this.cloudOctaves = mobile ? 3 : 4;
     this.material = new THREE.ShaderMaterial({
       side: THREE.BackSide,
       depthTest: false,
@@ -71,6 +85,8 @@ export class SkyDome {
         uMeteorB: { value: new THREE.Vector3(0, 1, 0) },
         uMeteorT: { value: 0 },
         uMeteorAmp: { value: 0 },
+        uGlintDir: { value: new THREE.Vector3(0, 1, 0) },
+        uGlintAmp: { value: 0 },
         uTime: { value: 0 },
         uNoiseTex: noiseTexUniform,
         uFlatColor: { value: new THREE.Color() },
@@ -84,7 +100,7 @@ export class SkyDome {
           gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
         }`,
       fragmentShader: `
-        #define CLOUD_OCTAVES ${octaves}
+        #define CLOUD_OCTAVES ${this.cloudOctaves}
         #define AURORA_BRANCHES ${mobile ? AURORA_MOBILE_ROWS : AURORA_ROWS}
         uniform vec3 uZenith, uHorizon, uSunDir, uMoonDir, uSunColor, uCloudLit, uCloudShade;
         uniform float uCover, uDay, uNight, uFlash, uMoonCloud, uTime, uRainbow, uSunset;
@@ -95,6 +111,8 @@ export class SkyDome {
         // Shooting star: path from uMeteorA to uMeteorB (unit dirs), uMeteorT = 0..1 progress
         uniform vec3 uMeteorA, uMeteorB;
         uniform float uMeteorT, uMeteorAmp;
+        uniform vec3 uGlintDir;
+        uniform float uGlintAmp;
         // Underground / under water: the whole sky turns this colour (the fog's), no sun or clouds
         uniform vec3 uFlatColor;
         uniform float uFlat;
@@ -112,7 +130,7 @@ export class SkyDome {
           float v = 0.0, a = 0.5;
           for (int i = 0; i < CLOUD_OCTAVES; i++) {
             v += a * vnoise(p);
-            p = p * 2.07 + vec2(17.1, 9.3);
+            p = p * ${CLOUD.frequency} + vec2(${CLOUD.octaveX}, ${CLOUD.octaveY});
             a *= 0.5;
           }
           return v;
@@ -225,6 +243,19 @@ export class SkyDome {
             }
           }
 
+          // A brief four-point glint, drawn behind the clouds like the other stars.
+          if (uGlintAmp > 0.001 && dot(d, uGlintDir) > 0.99975) {
+            vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), uGlintDir));
+            vec3 up = cross(uGlintDir, right);
+            vec2 offset = vec2(dot(d, right), dot(d, up));
+            vec2 p = abs(offset) / (vec2(0.013, 0.016) * mix(0.65, 1.0, uGlintAmp));
+            // The square roots curve each side inward between the tips.
+            float edge = sqrt(p.x) + sqrt(p.y);
+            float glint = 1.0 - smoothstep(0.80, 1.03, edge);
+            float glow = 1.0 - smoothstep(0.0, 0.018, length(offset));
+            col += vec3(0.88, 0.94, 1.0) * (glint + glow * 0.15) * uGlintAmp * 1.25;
+          }
+
           // Moon: disc with soft craters + cool glow
           float md = dot(d, uMoonDir);
           if (uNight > 0.01) {
@@ -266,17 +297,17 @@ export class SkyDome {
 
           // Clouds: a flat layer projected onto the dome, one fBm per pixel
           float cloudOpacity = 0.0;
-          if (h > 0.0 && uCover > 0.01) {
-            vec2 uv = d.xz / (h + 0.18) * 1.5 + vec2(uTime * 0.010, uTime * 0.0035);
+          if (h > 0.0 && uCover > ${CLOUD.minCover}) {
+            vec2 uv = d.xz / (h + ${CLOUD.heightOffset}) * ${CLOUD.scale} + vec2(uTime * ${CLOUD.driftX}, uTime * ${CLOUD.driftY});
             float n = fbm(uv);
-            float thr = 1.0 - uCover;
-            float dens = smoothstep(thr * 0.75, thr * 0.75 + 0.2, n);
-            dens *= smoothstep(0.0, 0.16, h);
+            float thr = (1.0 - uCover) * ${CLOUD.threshold};
+            float dens = smoothstep(thr, thr + ${CLOUD.softness}, n);
+            dens *= smoothstep(0.0, ${CLOUD.horizonFade}, h);
             // Fake volume: the two largest octaves sampled a step toward the sun. Where density grows
             // toward the sun the pixel sits on the shadowed side of a puff.
             vec2 toSun = normalize(uSunDir.xz + 1e-4) * 0.12;
-            float n2 = vnoise(uv + toSun) * 0.5 + vnoise((uv + toSun) * 2.07 + vec2(17.1, 9.3)) * 0.25;
-            float n1 = vnoise(uv) * 0.5 + vnoise(uv * 2.07 + vec2(17.1, 9.3)) * 0.25;
+            float n2 = vnoise(uv + toSun) * 0.5 + vnoise((uv + toSun) * ${CLOUD.frequency} + vec2(${CLOUD.octaveX}, ${CLOUD.octaveY})) * 0.25;
+            float n1 = vnoise(uv) * 0.5 + vnoise(uv * ${CLOUD.frequency} + vec2(${CLOUD.octaveX}, ${CLOUD.octaveY})) * 0.25;
             float lit = clamp(0.6 - (n2 - n1) * 6.0, 0.0, 1.0);
             vec3 cc = mix(uCloudShade, uCloudLit, lit * (1.0 - smoothstep(0.6, 1.0, dens) * 0.35));
             // Thin edges facing the sun get a silver lining
@@ -288,7 +319,7 @@ export class SkyDome {
             cc += vec3(0.62, 0.68, 0.85) * moonGlow * moonUp * (0.35 + (1.0 - dens) * 0.65);
             // Opaque once the cloud has some body, so stars and the moon glow don't shine through;
             // only the thin wispy edges stay see-through
-            cloudOpacity = clamp(dens * 1.6, 0.0, 1.0);
+            cloudOpacity = clamp(dens * ${CLOUD.opacityScale}, 0.0, 1.0);
             col = mix(col, cc, cloudOpacity);
           }
 
@@ -335,8 +366,33 @@ export class SkyDome {
     scene.add(this.mesh);
   }
 
-  public update(dt: number, cameraPos: THREE.Vector3, p: SkyParams): void {
-    this.mesh.position.copy(cameraPos);
+  public sunCloudOpacity(): number {
+    const { uSunDir, uCover, uTime } = this.material.uniforms;
+    const { x, y: height, z } = uSunDir.value as THREE.Vector3;
+    const cover: number = uCover.value;
+    const time: number = uTime.value;
+    if (height <= 0 || cover <= CLOUD.minCover) return 0;
+
+    const scale = CLOUD.scale / (height + CLOUD.heightOffset);
+    let u = x * scale + time * CLOUD.driftX;
+    let v = z * scale + time * CLOUD.driftY;
+    let noise = 0;
+    let amplitude = 0.5;
+    for (let octave = 0; octave < this.cloudOctaves; octave++) {
+      noise += amplitude * sampleSharedNoise(u, v);
+      u = u * CLOUD.frequency + CLOUD.octaveX;
+      v = v * CLOUD.frequency + CLOUD.octaveY;
+      amplitude *= 0.5;
+    }
+    const threshold = (1 - cover) * CLOUD.threshold;
+    const { smoothstep } = THREE.MathUtils;
+    const density = smoothstep(noise, threshold, threshold + CLOUD.softness) *
+      smoothstep(height, 0, CLOUD.horizonFade);
+    return Math.min(1, density * CLOUD.opacityScale);
+  }
+
+  public update(dt: number, camera: THREE.PerspectiveCamera, p: SkyParams): void {
+    this.mesh.position.copy(camera.position);
     const u = this.material.uniforms;
     u.uTime.value += dt;
     u.uZenith.value.copy(p.zenith);
@@ -367,6 +423,7 @@ export class SkyDome {
       }
     }
     u.uSunset.value = p.sunset;
+    this.updateGlint(dt, p.eveningGlints, camera);
     this.updateMeteor(dt, p);
   }
 
@@ -378,6 +435,41 @@ export class SkyDome {
     const u = this.material.uniforms;
     (u.uFlatColor.value as THREE.Color).copy(color);
     u.uFlat.value = THREE.MathUtils.clamp(k, 0, 1);
+  }
+
+  private updateGlint(dt: number, visibility: number, camera: THREE.PerspectiveCamera): void {
+    const u = this.material.uniforms;
+    u.uGlintAmp.value = 0;
+    if (visibility <= 0.01) {
+      this.glintTimeLeft = 0;
+      return;
+    }
+
+    if (this.glintTimeLeft <= 0) {
+      this.glintWait -= dt;
+      if (this.glintWait > 0) return;
+      // Sample the upper part of the view, then keep the chosen direction fixed in the sky.
+      camera.updateWorldMatrix(true, false);
+      const x = THREE.MathUtils.randFloatSpread(1.4);
+      const upperRay = (u.uGlintDir.value as THREE.Vector3).set(x, 0.91, 0)
+        .applyMatrix4(camera.projectionMatrixInverse).transformDirection(camera.matrixWorld);
+      const minElevation = 0.04;
+      if (upperRay.y <= minElevation) {
+        this.glintWait = 0.25;
+        return;
+      }
+      const lowerRay = this.glintLowerRay.set(x, 0.25, 0)
+        .applyMatrix4(camera.projectionMatrixInverse).transformDirection(camera.matrixWorld);
+      const visibleStart = lowerRay.y >= minElevation ? 0 : (minElevation - lowerRay.y) / (upperRay.y - lowerRay.y);
+      upperRay.lerp(lowerRay, (1 - visibleStart) * Math.random()).normalize();
+      this.glintWait = 1.4 + Math.random() * 1.7;
+      this.glintTimeLeft = SkyDome.glintDuration;
+    }
+
+    this.glintTimeLeft = Math.max(0, this.glintTimeLeft - dt);
+    const progress = 1 - this.glintTimeLeft / SkyDome.glintDuration;
+    const pulse = THREE.MathUtils.smoothstep(progress, 0, 0.25) * (1 - THREE.MathUtils.smoothstep(progress, 0.25, 1));
+    u.uGlintAmp.value = pulse * visibility;
   }
 
   // Shooting stars: only on clear, dark nights; one at a time, every 6..25 s

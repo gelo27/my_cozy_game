@@ -266,6 +266,10 @@ export default function App() {
                         onToggleBuildMode={building.toggleBuildMode}
                         onTogglePaintMode={building.togglePaintMode}
                         onSelectPiece={building.selectPiece}
+                        onSelectBlueprint={building.selectBlueprint}
+                        onStartBlueprintSelection={building.startBlueprintSelection}
+                        onCancelBlueprintTool={building.cancelBlueprintTool}
+                        onSaveSelectedBlueprint={building.saveSelectedBlueprint}
                         onRotatePiece={building.rotatePiece}
                         onToggleSnap={building.toggleSnap}
                         onDemolish={building.demolish}
@@ -275,6 +279,8 @@ export default function App() {
                         onConfirmFoundations={building.confirmFoundations}
                         onConfirmAll={building.confirmAll}
                         onSetRoofStyle={building.setRoofStyle}
+                        onSetRoofAtticFinish={building.setRoofAtticFinish}
+                        onToggleGableWindowTool={building.toggleGableWindowTool}
                         onSelectHouseRoofTool={building.selectHouseRoofTool}
                         onDormerAction={building.dormerAction}
                       />

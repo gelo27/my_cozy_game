@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { TEX_LAYER_ATTRIBUTE, textureArraySlot } from '../TextureArrayMaterials';
 import { garlandFacadeMaterial } from '../GarlandFacadeLight';
+import { NO_WALL_CORNER, WALL_CORNER_DISTANCE, wallCornerDistances, type WallCornerEnds } from '../WallCornerTrim';
 
 /**
  * Growable vertex/index buffers for the merged building meshes, plus the bookkeeping that lets a
@@ -22,12 +23,15 @@ export interface FaceGroup {
   key: string | null;
   /** UVs follow the wallpaper's tile size on walls and floor tops. */
   tiled: boolean;
+  cornerEnds?: WallCornerEnds;
   materialIndex: number;
 }
 
 export interface FaceStyle {
   materialIndex: number;
   tile: { width: number; height: number };
+  uOrigin?: number;
+  cornerTrim?: boolean;
 }
 
 export type FaceStyleResolver = (key: string) => FaceStyle;
@@ -51,7 +55,7 @@ export class MeshBuffers {
     this.markVertex = this.vertexCount;
   }
 
-  endGroup(key: string | null, materialIndex: number, tiled = false): void {
+  endGroup(key: string | null, materialIndex: number, tiled = false, cornerEnds?: WallCornerEnds): void {
     const count = this.indices.length - this.markIndex;
     if (count <= 0) return;
     this.groups.push({
@@ -61,6 +65,7 @@ export class MeshBuffers {
       vCount: this.vertexCount - this.markVertex,
       key,
       tiled,
+      cornerEnds,
       materialIndex,
     });
   }
@@ -132,6 +137,10 @@ export class PaintableMesh {
     const vertexCount = buffers.vertexCount;
     geo.setAttribute('color', new THREE.Float32BufferAttribute(new Float32Array(vertexCount * 3).fill(1), 3));
     geo.setAttribute(TEX_LAYER_ATTRIBUTE, new THREE.Float32BufferAttribute(new Float32Array(vertexCount).fill(-1), 1));
+    if (facade && buffers.groups.some((g) => g.cornerEnds)) {
+      const distances = new Float32Array(vertexCount * 2).fill(NO_WALL_CORNER);
+      geo.setAttribute(WALL_CORNER_DISTANCE, new THREE.BufferAttribute(distances, 2).setUsage(THREE.DynamicDrawUsage));
+    }
     this.groups = buffers.groups;
     this.rawIndices = new Uint32Array(buffers.indices);
     this.meterUVs = new Float32Array(buffers.uvs);
@@ -163,6 +172,7 @@ export class PaintableMesh {
     const geo = this.mesh.geometry;
     const uvAttr = geo.getAttribute('uv') as THREE.BufferAttribute;
     const uv = uvAttr.array as Float32Array;
+    const cornerAttr = geo.getAttribute(WALL_CORNER_DISTANCE) as THREE.BufferAttribute | undefined;
     let touched = false;
     if (resolve) {
       for (const g of this.groups) {
@@ -170,11 +180,20 @@ export class PaintableMesh {
         touched = true;
         const style = resolve(g.key);
         g.materialIndex = style.materialIndex;
+        if (cornerAttr && g.cornerEnds) {
+          const ends = style.cornerTrim ? g.cornerEnds : undefined;
+          for (let v = g.vStart; v < g.vStart + g.vCount; v++) {
+            const [start, end] = wallCornerDistances(this.meterUVs[v * 2], ends);
+            cornerAttr.setXY(v, start, end);
+          }
+          cornerAttr.needsUpdate = true;
+        }
         if (!g.tiled) continue;
         const sx = 1 / style.tile.width;
         const sy = 1 / style.tile.height;
+        const uOrigin = style.uOrigin ?? 0;
         for (let i = g.vStart * 2, end = (g.vStart + g.vCount) * 2; i < end; i += 2) {
-          uv[i] = this.meterUVs[i] * sx;
+          uv[i] = (this.meterUVs[i] - uOrigin) * sx;
           uv[i + 1] = this.meterUVs[i + 1] * sy;
         }
       }
@@ -225,9 +244,10 @@ export class PaintableMesh {
     colorAttr.needsUpdate = true;
     layerAttr.needsUpdate = true;
     if (this.facade) {
+      const cornerTrim = geo.hasAttribute(WALL_CORNER_DISTANCE);
       for (const index of byMaterial.keys()) {
         const material = drawMaterials[index];
-        if (material) drawMaterials[index] = garlandFacadeMaterial(material);
+        if (material) drawMaterials[index] = garlandFacadeMaterial(material, cornerTrim);
       }
     }
     this.mesh.material = drawMaterials;

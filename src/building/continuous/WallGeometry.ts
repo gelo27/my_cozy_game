@@ -179,6 +179,7 @@ function emitFace(
   const end = left ? row.endLeft : row.endRight;
   const x0 = along(start), x1 = along(end);
   const faces = wallFacePolygons(x0, x1, row.y0, row.y1, ops);
+  const metricU = (x: number) => (left ? 1 : -1) * (x + uOffset);
 
   const tangent = end.clone().sub(start).normalize().multiplyScalar(left ? 1 : -1);
   b.beginGroup();
@@ -188,14 +189,17 @@ function emitFace(
       const world = onEdge(start, end, x0, x1, p.x);
       b.positions.push(world.x, p.y, world.y);
       b.normals.push(-tangent.y, 0, tangent.x);
-      b.uvs.push((left ? 1 : -1) * (p.x + uOffset), p.y - yBase);
+      b.uvs.push(metricU(p.x), p.y - yBase);
     }
     for (let i = 1; i + 1 < face.length; i++) {
       if (left) b.indices.push(first, first + i, first + i + 1);
       else b.indices.push(first, first + i + 1, first + i);
     }
   }
-  b.endGroup(key, 0, true);
+  // Match the precision of the metre UVs used to calculate the corner distances.
+  const startU = row.startCorner === side ? Math.fround(metricU(x0)) : undefined;
+  const endU = row.endCorner === side ? Math.fround(metricU(x1)) : undefined;
+  b.endGroup(key, 0, true, startU === undefined && endU === undefined ? undefined : { start: startU, end: endU });
 }
 
 /** Clip a contour edge to the portion of the opening inside this wall and height band. */

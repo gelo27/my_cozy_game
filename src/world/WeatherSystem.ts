@@ -237,6 +237,7 @@ export class WeatherSystem {
     flash: 0,
     moonCloud: 1,
     sunset: 0,
+    eveningGlints: 0,
     rainbow: 0,
     aurora: 0,
   };
@@ -295,6 +296,16 @@ export class WeatherSystem {
   /** 0..1 eased cloud cover (what the sky shows now). */
   public get cloudCover(): number {
     return this.current.cover;
+  }
+
+  public get sunFlareStrength(): number {
+    const { smoothstep } = THREE.MathUtils;
+    const strength = smoothstep(this.sunDir.y, -0.014, 0.10) *
+      (1 - smoothstep(this.current.cover, 0.28, 0.84)) *
+      (1 - smoothstep(this.underwater, 0.02, 0.45)) *
+      (1 - this.caveFactor) * this.current.light;
+    if (strength <= 0) return 0;
+    return strength * (1 - smoothstep(this.skyDome.sunCloudOpacity(), 0.02, 0.55));
   }
 
   /** Sky colours used by the cheap terrain puddle reflection. */
@@ -371,7 +382,8 @@ export class WeatherSystem {
     return worldSettings.timeOfDay < SUNRISE || worldSettings.timeOfDay > SUNSET + 0.7;
   }
 
-  public update(dt: number, cameraPos: THREE.Vector3): void {
+  public update(dt: number, camera: THREE.PerspectiveCamera): void {
+    const cameraPos = camera.position;
     // Clock
     if (worldSettings.secondsPerHour > 0) {
       const next = worldSettings.timeOfDay + dt / worldSettings.secondsPerHour;
@@ -514,6 +526,9 @@ export class WeatherSystem {
     sp.cover = cur.cover;
     sp.day = daylight;
     sp.night = this.nightFactor * (1 - cur.cover * 0.7);
+    sp.eveningGlints = THREE.MathUtils.smoothstep(t, SUNSET - 0.9, SUNSET)
+      * (1 - THREE.MathUtils.smoothstep(t, SUNSET + 2, SUNSET + 3))
+      * (1 - THREE.MathUtils.smoothstep(cur.cover, 0.35, 0.75));
     sp.aurora = 0;
     if (auroraSettings.enabled && auroraSettings.intensity > 0 && this.nightFactor > 0.65 && cur.cover < 0.72) {
       // Number a night by the morning it ends on, so it keeps the same roll across midnight.
@@ -547,7 +562,7 @@ export class WeatherSystem {
       : 0;
     this.rainbow += (rainbowTarget - this.rainbow) * (1 - Math.exp(-dt * 0.3));
     sp.rainbow = this.rainbow > 0.002 ? this.rainbow : 0;
-    this.skyDome.update(dt, cameraPos, sp);
+    this.skyDome.update(dt, camera, sp);
 
     // Precipitation
     // (in a blizzard's bright whiteout by day the flakes stay white instead of greying out)

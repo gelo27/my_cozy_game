@@ -20,13 +20,6 @@ export function getFloorHalfSize(type: BuildingPieceType): number {
   return HALF_SIZE; // 1.0m for 2x2
 }
 
-export function getStairsHalfHeight(type: BuildingPieceType): number {
-  if (type === BuildingPieceType.WOOD_STAIRS_2X1) {
-    return 0.5;
-  }
-  return HALF_SIZE; // 1.0m for 2x2
-}
-
 export function getRailingHalfWidth(type: BuildingPieceType): number {
   if (type === BuildingPieceType.WOOD_RAILING_1M || type === BuildingPieceType.WHITE_DECORATIVE_FENCE_1M) {
     return 0.5;

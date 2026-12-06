@@ -3,6 +3,7 @@ import { DEFAULT_FLOOR_MATERIAL } from '../building/config/DefaultFloorMaterials
 import { COLLISION_GROUPS } from '../config/constants';
 import type { PhysicsWorld } from '../physics/PhysicsWorld';
 import { buildBridge, sampleBridgeSupports, type BridgeSupport } from './BridgeGeometry';
+import { pierEdges, pierRailGaps, type PierEdge, type PierRailGaps } from './PierEdges';
 import { withSnowCover } from './SnowCover';
 import type { TerrainSystem } from './TerrainSystem';
 import { isMobileDevice } from './WorldSettings';
@@ -23,6 +24,7 @@ interface PlacedBridge {
   body: Body;
   geometry: [THREE.BufferGeometry, THREE.BufferGeometry];
   supports: readonly BridgeSupport[];
+  railGaps?: PierRailGaps;
   inverseSpanSquared: number;
   editorVisible: boolean;
   lod: BridgeLod;
@@ -31,6 +33,7 @@ interface PlacedBridge {
 export class BridgeSystem {
   private readonly group = new THREE.Group();
   private readonly bridges = new Map<string, PlacedBridge>();
+  private readonly pierOutlines = new Map<string, PierEdge[]>();
   private terrainRevision: number;
   private nextSupportRefresh = 0;
   public revision = 0;
@@ -59,31 +62,61 @@ export class BridgeSystem {
   }
 
   public deserialize(defs: BridgeDef[] = []): void {
+    this.pierOutlines.clear();
+    for (const def of defs) if (def.kind === 'pier') this.pierOutlines.set(def.id, pierEdges(def));
     const incoming = new Set(defs.map(({ id }) => id));
-    for (const id of this.bridges.keys()) if (!incoming.has(id)) this.set(id);
-    for (const def of defs) this.set(def.id, def);
+    for (const [id, bridge] of this.bridges) {
+      if (incoming.has(id)) continue;
+      this.bridges.delete(id);
+      this.releasePlaced(bridge);
+    }
+    for (const def of defs) {
+      if (def !== this.bridges.get(def.id)?.def) {
+        this.replace(def.id, def, this.sampleSupports(def), this.railGapsFor(def));
+      }
+    }
+    this.refreshRailGaps();
+    this.revision++;
   }
 
   public set(id: string, def?: BridgeDef): void {
     const previous = this.bridges.get(id);
     if (def === previous?.def) return;
     if (def) {
-      this.replace(id, def, this.sampleSupports(def));
+      this.replace(id, def, this.sampleSupports(def), this.railGapsFor(def));
     } else if (previous) {
       this.bridges.delete(id);
       this.releasePlaced(previous);
     }
+    if (def?.kind === 'pier') this.pierOutlines.set(id, pierEdges(def));
+    else this.pierOutlines.delete(id);
+    if (def?.kind === 'pier' || previous?.def.kind === 'pier') this.refreshRailGaps();
     this.revision++;
+  }
+
+  private railGapsFor(def: BridgeDef): PierRailGaps | undefined {
+    if (def.kind !== 'pier' || !def.railings) return undefined;
+    const neighbors: PierEdge[] = [];
+    for (const [id, edges] of this.pierOutlines) if (id !== def.id) neighbors.push(...edges);
+    return pierRailGaps(def, neighbors);
+  }
+
+  private refreshRailGaps(): void {
+    for (const [id, { def, supports, railGaps }] of this.bridges) {
+      if (!railGaps) continue;
+      const updated = this.railGapsFor(def);
+      if (JSON.stringify(railGaps) !== JSON.stringify(updated)) this.replace(id, def, supports, updated);
+    }
   }
 
   private sampleSupports(def: BridgeDef): BridgeSupport[] {
     return sampleBridgeSupports(def, (x, z) => this.terrain.getHeight(x, z));
   }
 
-  private replace(id: string, def: BridgeDef, supports: readonly BridgeSupport[]): void {
+  private replace(id: string, def: BridgeDef, supports: readonly BridgeSupport[], railGaps?: PierRailGaps): void {
     const previous = this.bridges.get(id);
-    const built = buildBridge(def, true, 0, supports);
-    const coarse = buildBridge(def, false, 1, supports).geometry;
+    const built = buildBridge(def, true, 0, supports, railGaps);
+    const coarse = buildBridge(def, false, 1, supports, railGaps).geometry;
     const positions = built.collisionVertices;
     const sin = Math.sin(built.yaw);
     const cos = Math.cos(built.yaw);
@@ -116,7 +149,7 @@ export class BridgeSystem {
     this.bridges.set(id, {
       def, mesh, body: collision.body,
       geometry: [built.geometry, coarse],
-      supports,
+      supports, railGaps,
       inverseSpanSquared: 1 / ((def.b.x - def.a.x) ** 2 + (def.b.z - def.a.z) ** 2),
       editorVisible, lod,
     });
@@ -135,11 +168,11 @@ export class BridgeSystem {
     if (now < this.nextSupportRefresh) return;
     this.nextSupportRefresh = now + 250;
     this.terrainRevision = this.terrain.revision;
-    for (const [id, { def, supports }] of this.bridges) {
+    for (const [id, { def, supports, railGaps }] of this.bridges) {
       if (!supports.length) continue;
       const updated = this.sampleSupports(def);
       if (updated.some(({ bottoms }, i) => bottoms.some((y, side) => Math.abs(y - supports[i].bottoms[side]) > 0.01))) {
-        this.replace(id, def, updated);
+        this.replace(id, def, updated, railGaps);
       }
     }
   }
@@ -148,12 +181,20 @@ export class BridgeSystem {
     this.refreshSupports();
     for (const bridge of this.bridges.values()) {
       if (!bridge.editorVisible) continue;
-      const { a, b } = bridge.def;
+      const { a, b, platform, width } = bridge.def;
       const dx = b.x - a.x, dz = b.z - a.z;
       const x = camera.x - a.x, z = camera.z - a.z;
       // Measure to the span so a long bridge stays detailed at either landing.
       const t = Math.max(0, Math.min(1, (x * dx + z * dz) * bridge.inverseSpanSquared));
-      const distanceSquared = (x - t * dx) ** 2 + (z - t * dz) ** 2;
+      let distanceSquared = (x - t * dx) ** 2 + (z - t * dz) ** 2;
+      if (platform) {
+        const inverseSpan = Math.sqrt(bridge.inverseSpanSquared);
+        const along = (x * dx + z * dz) * inverseSpan - 1 / inverseSpan;
+        const across = Math.abs(x * dz - z * dx) * inverseSpan;
+        const endGap = Math.max(0, -along, along - platform.depth);
+        const sideGap = Math.max(0, across - width / 2 - platform.overhang);
+        distanceSquared = Math.min(distanceSquared, endGap ** 2 + sideGap ** 2);
+      }
       const drawRange = DRAW_RANGE - (bridge.lod === 2 ? HYSTERESIS : 0);
       const detailRange = DETAIL_RANGE - (bridge.lod === 0 ? 0 : HYSTERESIS);
       const lod = distanceSquared > drawRange ** 2 ? 2 : distanceSquared > detailRange ** 2 ? 1 : 0;
@@ -172,7 +213,7 @@ export class BridgeSystem {
   }
 
   public preview(def: BridgeDef): BridgeMesh {
-    return this.createMesh(buildBridge(def, false, 0, this.sampleSupports(def)));
+    return this.createMesh(buildBridge(def, false, 0, this.sampleSupports(def), this.railGapsFor(def)));
   }
 
   private createMesh(built: ReturnType<typeof buildBridge>): BridgeMesh {

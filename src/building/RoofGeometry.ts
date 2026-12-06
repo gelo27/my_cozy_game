@@ -3,7 +3,9 @@ import { WALL_THICKNESS } from './config/BuildingConstants';
 import type { ProceduralRoofConfig } from './ProceduralRoofSystem';
 import { normalizeFootprint, solveHouseRoofShape } from './HouseRoofGeometry';
 import { withDormers, type DormerGeometry, type DormerLayout } from './RoofDormers';
+import { fitGableWindow, projectGablePoint } from './GableWindows';
 import { RoofSnowAttributes, RoofSnowEdges } from './RoofSnow';
+import { HALF_TIMBER_GABLE_INSET, HALF_TIMBER_PLASTER_UV } from './textures/HalfTimberTextures';
 
 /**
  * Shape of a procedural roof in its local space (y = 0 is the top of the walls it sits on;
@@ -28,7 +30,7 @@ export interface RoofShape {
   /** Ridge and hip lines that get a raised cap; both ends are vertices of the adjacent top polygons */
   creases: Array<[THREE.Vector3, THREE.Vector3]>;
   /** Frontons and attic walls with their outward direction */
-  attic: Array<{ pts: THREE.Vector3[]; out: THREE.Vector3 }>;
+  attic: Array<{ pts: THREE.Vector3[]; out: THREE.Vector3; gableId?: number }>;
   /**
    * Flat boxed eave: a level soffit at `y` from the eave line in to `inner` (the walls' outer faces)
    * instead of an underside that follows the slope
@@ -166,8 +168,8 @@ function solveBareRoof(cfg: ProceduralRoofConfig): RoofShape {
     drop,
     creases: [[af, ab]],
     attic: [
-      { pts: [V(X0, 0, Z0), V(midX, apexUnder, Z0), V(X1, 0, Z0)], out: V(0, 0, -1) },
-      { pts: [V(X0, 0, Z1), V(midX, apexUnder, Z1), V(X1, 0, Z1)], out: V(0, 0, 1) },
+      { pts: [V(X0, 0, Z0), V(midX, apexUnder, Z0), V(X1, 0, Z0)], out: V(0, 0, -1), gableId: 0 },
+      { pts: [V(X0, 0, Z1), V(midX, apexUnder, Z1), V(X1, 0, Z1)], out: V(0, 0, 1), gableId: 1 },
     ],
     ceiling,
     capWidth: Math.min(0.14, run * 0.3),
@@ -338,9 +340,21 @@ export function roofFootprint(cfg: Pick<ProceduralRoofConfig, 'minX' | 'maxX' | 
 // Emission
 // ---------------------------------------------------------------------------------------------
 
+/** Fit an attic finish to one fronton and keep its edges within the distant texture layer. */
+export function fitAtticFaceUvs(points: THREE.Vector2[], contour = points): THREE.Vector2[] {
+  const bounds = new THREE.Box2().setFromPoints(contour);
+  const size = bounds.getSize(new THREE.Vector2());
+  const inset = HALF_TIMBER_GABLE_INSET;
+  return points.map((point) => new THREE.Vector2(
+    inset + (1 - 2 * inset) * (point.x - bounds.min.x) / Math.max(size.x, 1e-5),
+    inset + (1 - 2 * inset) * (point.y - bounds.min.y) / Math.max(size.y, 1e-5),
+  ));
+}
+
 /** Per-material triangle soup with flat normals and face-planar metre UVs */
 class RoofBuilder {
   readonly buckets = [0, 1, 2, 3].map(() => ({ p: [] as number[], n: [] as number[], u: [] as number[] }));
+  readonly fittedAtticUvs: number[] = [];
   readonly snow = new RoofSnowAttributes();
   private readonly t = new THREE.Vector3();
   private readonly b = new THREE.Vector3();
@@ -351,7 +365,7 @@ class RoofBuilder {
   constructor(private readonly uvScale: number, public snowEdges: RoofSnowEdges) {}
 
   /** Triangle fan of a planar polygon, wound so its normal points along `hint` */
-  polygon(pts: THREE.Vector3[], mat: 0 | 1 | 2 | 3, hint: THREE.Vector3, uvOf?: (q: THREE.Vector3, k: number) => [number, number]): void {
+  polygon(pts: THREE.Vector3[], mat: 0 | 1 | 2 | 3, hint: THREE.Vector3, uvOf?: (q: THREE.Vector3, k: number) => [number, number], atticContour?: THREE.Vector2[]): void {
     if (pts.length < 3) return;
     const n = new THREE.Vector3();
     for (let i = 0; i < pts.length; i++) {
@@ -368,6 +382,7 @@ class RoofBuilder {
     const uv = uvOf
       ? ordered.flatMap((q, i) => uvOf(q, flipped ? pts.length - 1 - i : i))
       : this.planarUV(n, ordered, mat === 0 ? this.vBase : 0);
+    const fitted = atticContour ? fitAtticFaceUvs(ordered.map((q) => projectGablePoint(q, hint)), atticContour) : undefined;
     const { p, n: nb, u } = this.buckets[mat];
     const append = (q: THREE.Vector3, x: number, y: number) => {
       p.push(q.x, q.y, q.z);
@@ -385,7 +400,10 @@ class RoofBuilder {
             }
           });
       } else {
-        for (const k of corners) append(ordered[k], uv[k * 2], uv[k * 2 + 1]);
+        for (const k of corners) {
+          append(ordered[k], uv[k * 2], uv[k * 2 + 1]);
+          if (mat === 2) this.fittedAtticUvs.push(...(fitted ? fitted[k].toArray() : HALF_TIMBER_PLASTER_UV));
+        }
       }
     }
   }
@@ -407,7 +425,7 @@ class RoofBuilder {
   }
 }
 
-const faceNormal = (poly: THREE.Vector3[]) => {
+export const faceNormal = (poly: THREE.Vector3[]) => {
   const n = new THREE.Vector3();
   for (let i = 1; i < poly.length - 1; i++) {
     const e1 = new THREE.Vector3().subVectors(poly[i], poly[0]);
@@ -463,9 +481,9 @@ function segmentDistance(a: THREE.Vector3, b: THREE.Vector3, c: THREE.Vector3, d
 
 /**
  * Material 0: shingles and ridge-tile bands; 1: white trim (fascia, underside, attic ceiling);
- * 2: frontons / attic walls (the outer wall finish below); 3: dormer window glass.
+ * 2: frontons / attic walls (the outer wall finish below); 3: roof window glass.
  */
-export function emitRoof(shape: RoofShape, uvScale: number) {
+export function emitRoof(shape: RoofShape, uvScale: number, gableWindows?: number[]) {
   const b = new RoofBuilder(uvScale, RoofSnowEdges.outline(shape.outline));
   const UP = V(0, 1, 0);
   const DOWN = V(0, -1, 0);
@@ -654,9 +672,20 @@ export function emitRoof(shape: RoofShape, uvScale: number) {
   // Attic ceiling and frontons / attic walls
   const ceilingTris = THREE.ShapeUtils.triangulateShape(shape.ceiling.map((p) => new THREE.Vector2(p.x, p.z)), []);
   for (const t of ceilingTris) b.polygon(t.map((i) => shape.ceiling[i]), 1, DOWN);
-  for (const wall of shape.attic) b.polygon(wall.pts, 2, wall.out);
+  for (const wall of shape.attic) {
+    const contour = wall.pts.map((p) => projectGablePoint(p, wall.out));
+    const window = wall.gableId !== undefined && gableWindows?.includes(wall.gableId) ? fitGableWindow(wall) : null;
+    if (!window) {
+      b.polygon(wall.pts, 2, wall.out, undefined, contour);
+      continue;
+    }
+    for (const triangle of window.triangles) {
+      b.polygon(triangle.map((i) => window.points[i]), 2, wall.out, undefined, contour);
+    }
+    for (const { pts, mat } of window.parts) b.polygon(pts, mat, wall.out);
+  }
 
-  return { buckets: b.buckets, snow: b.snow };
+  return { buckets: b.buckets, snow: b.snow, fittedAtticUvs: new Float32Array(b.fittedAtticUvs) };
 }
 
 /** Collision soup: the top surface the player walks on, plus frontons / attic walls */

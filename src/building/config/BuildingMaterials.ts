@@ -1,13 +1,21 @@
 import * as THREE from 'three';
-import { createNorseWoodTexture, createChiseledStoneTexture, createCheckerWallTexture, createCheckerWindowTexture, createCheckerPillarTexture, createRusticatedQuoinTexture, createWhitePaintedWoodTexture, createMahoganyWoodTexture, createCharcoalWoodTexture, createCreamWoodTexture } from './BuildingTextures';
+import { createNorseWoodTexture, createChiseledStoneTexture, createCheckerWallTexture, createCheckerPillarTexture, createRusticatedQuoinTexture, createWhitePaintedWoodTexture, createMahoganyWoodTexture, createCharcoalWoodTexture, createCreamWoodTexture } from './BuildingTextures';
 import { createGlassMaterial } from '../../scene/GlassMatcap';
 import { createRoofSurfaceMaterial, getRoofShingleMaterial, PROCEDURAL_ROOF_MATERIALS } from '../ProceduralRoofSystem';
+import { garlandFacadeMaterial } from '../GarlandFacadeLight';
+import { createStairOakTexture } from '../textures/FloorTextures';
 
 const thatchPanelTexture = getRoofShingleMaterial('thatch').map!.clone();
 thatchPanelTexture.repeat.set(2, 2);
+const stairOak = createStairOakTexture();
 
 // Cached shared materials
 export const BUILDING_MATERIALS = {
+  stairOak: new THREE.MeshLambertMaterial({
+    map: stairOak.texture,
+    normalMap: stairOak.normalMap,
+    normalScale: new THREE.Vector2(0.45, 0.45),
+  }),
   whiteWood: new THREE.MeshLambertMaterial({
     map: createWhitePaintedWoodTexture(),
     color: 0xffffff,
@@ -47,9 +55,7 @@ export const BUILDING_MATERIALS = {
   wallChecker: new THREE.MeshLambertMaterial({
     map: createCheckerWallTexture(),
     }),
-  windowChecker: new THREE.MeshLambertMaterial({
-    map: createCheckerWindowTexture(),
-    }),
+  windowFrame: new THREE.MeshLambertMaterial({ color: 0xffffff }),
   // Glass is matcap-shaded (no per-light work): see createGlassMatcap / setGlassLight
   windowGlass: createGlassMaterial({ color: 0xa9cff5, opacity: 0.5, dither: 'near', rain: true, frost: 'pane' }),
   wood: new THREE.MeshLambertMaterial({
@@ -61,10 +67,10 @@ export const BUILDING_MATERIALS = {
   stone: new THREE.MeshLambertMaterial({
     map: createChiseledStoneTexture(),
     }),
-  roof: createRoofSurfaceMaterial({
+  roof: garlandFacadeMaterial(createRoofSurfaceMaterial({
     map: thatchPanelTexture,
-    }),
-  thatchRoofTrim: createRoofSurfaceMaterial({ color: 0x4a2e18 }),
+  })),
+  thatchRoofTrim: garlandFacadeMaterial(createRoofSurfaceMaterial({ color: 0x4a2e18 })),
   // Greenhouse: oak glazing frame + clear glass (double-sided so it reads from inside)
   greenhouseFrame: new THREE.MeshLambertMaterial({
     color: 0x9a6a3e, // warm oak: the greenhouse is timber-framed

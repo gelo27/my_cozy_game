@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { PierRailGaps } from './PierEdges';
 import { bridgeHeight, bridgeSegments, bridgeSpan, type BridgeDef } from './BridgeTypes';
 
 type Vertex = [x: number, y: number, z: number];
@@ -25,7 +26,7 @@ export function sampleBridgeSupports(bridge: BridgeDef, groundHeight: (x: number
   const offset = width * 0.3;
   const halfWidth = THREE.MathUtils.clamp(width * 0.075, 0.075, 0.24);
   const halfDepth = Math.min(halfWidth, spacing * 0.28);
-  const foot = (x: number, z: number) => {
+  const foot = (x: number, z: number, halfDepth: number) => {
     let lowest = Infinity;
     for (const dx of [-halfWidth, halfWidth]) {
       for (const dz of [-halfDepth, halfDepth]) {
@@ -36,10 +37,18 @@ export function sampleBridgeSupports(bridge: BridgeDef, groundHeight: (x: number
     }
     return lowest - a.y - 0.15; // Sink the piles slightly into the bed on uneven ground.
   };
-  return Array.from({ length: count }, (_, i) => {
-    const z = (i + 1) * spacing;
-    return { z, offset, halfWidth, halfDepth, bottoms: [foot(-offset, z), foot(offset, z)] };
+  const supportAt = (z: number, offset: number, halfDepth: number): BridgeSupport => ({
+    z, offset, halfWidth, halfDepth, bottoms: [foot(-offset, z, halfDepth), foot(offset, z, halfDepth)],
   });
+  const supports = Array.from({ length: count }, (_, i) => supportAt((i + 1) * spacing, offset, halfDepth));
+  if (bridge.platform) {
+    const { depth, overhang } = bridge.platform;
+    const platformOffset = width / 2 + overhang - halfWidth - 0.15;
+    for (const fraction of [0.25, 0.75]) {
+      supports.push(supportAt(span + depth * fraction, platformOffset, Math.min(halfWidth, depth * 0.2)));
+    }
+  }
+  return supports;
 }
 
 function ring(left: number, right: number, top: number, bottom: number, z: number): Ring {
@@ -126,16 +135,40 @@ function addCollisionBeam(sections: Ring[], positions: number[], indices: number
   indices.push(end, end + 2, end + 1, end, end + 3, end + 2);
 }
 
+/** Weld the stem and platform at B so a character can walk across the join. */
+function addPierDeckCollision(
+  half: number, wide: number, span: number, depth: number, height: number, thickness: number,
+  positions: number[], indices: number[],
+): void {
+  const end = span + depth;
+  const perimeter = [
+    [-half, 0], [-half, span], [-wide, span], [-wide, end], [-half, end],
+    [half, end], [wide, end], [wide, span], [half, span], [half, 0],
+  ];
+  for (const [x, z] of perimeter) positions.push(x, z === 0 ? 0 : height, z);
+  for (const [x, z] of perimeter) positions.push(x, (z === 0 ? 0 : height) - thickness, z);
+  const n = perimeter.length;
+  for (const [a, b, c, d] of [[0, 1, 8, 9], [2, 3, 4, 1], [1, 4, 5, 8], [8, 5, 6, 7]]) {
+    indices.push(a, b, c, a, c, d, n + a, n + c, n + b, n + a, n + d, n + c);
+  }
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    indices.push(i, n + i, n + j, i, n + j, j);
+  }
+}
+
 /** Local X is across the deck, local +Z is from the first landing to the second. */
-export function buildBridge(bridge: BridgeDef, withCollision: boolean, lod: 0 | 1 = 0, supports: readonly BridgeSupport[] = []) {
+export function buildBridge(
+  bridge: BridgeDef, withCollision: boolean, lod: 0 | 1 = 0, supports: readonly BridgeSupport[] = [], railGaps?: PierRailGaps,
+) {
   const span = bridgeSpan(bridge.a, bridge.b);
   const detailed = lod === 0;
-  const fullSegments = bridgeSegments(span);
+  const fullSegments = bridge.kind === 'pier' ? 1 : bridgeSegments(span);
   // Bound the error of the curved profile to about 4 cm, using the steeper eased curve.
   const coarseSegments = Math.max(1, Math.ceil(Math.PI * Math.sqrt(bridge.rise / 0.16)));
   const segments = detailed ? fullSegments : Math.min(fullSegments, coarseSegments);
   const half = bridge.width / 2;
-  const { railHeight, thickness } = bridge;
+  const { platform, railHeight, thickness } = bridge;
   const origin = new THREE.Vector3(bridge.a.x, bridge.a.y, bridge.a.z);
   const yaw = Math.atan2(bridge.b.x - bridge.a.x, bridge.b.z - bridge.a.z);
   const wood = new WoodBuffers();
@@ -149,14 +182,27 @@ export function buildBridge(bridge: BridgeDef, withCollision: boolean, lod: 0 | 
   const profile = (left: number, right: number, top: number, bottom: number) =>
     heights.map((height, i) => ring(left, right, height + top, height + bottom, span * i / segments));
   const deckAt = (z: number) => {
-    const sample = z / span * segments;
+    const sample = Math.min(z / span, 1) * segments;
     const i = Math.min(segments - 1, Math.floor(sample));
     return THREE.MathUtils.lerp(heights[i], heights[i + 1], sample - i);
   };
 
   const slab = profile(-half, half, 0, -thickness);
   wood.beam(slab, distance, true);
-  if (withCollision && detailed) addCollisionBeam(slab, collisionVertices, collisionIndices);
+  if (platform) {
+    const wide = half + platform.overhang;
+    const height = heights[segments];
+    const end = span + platform.depth;
+    wood.beam([
+      ring(-wide, wide, height, height - thickness, span),
+      ring(-wide, wide, height, height - thickness, end),
+    ], [distance[segments], distance[segments] + platform.depth], true);
+    if (withCollision && detailed) {
+      addPierDeckCollision(half, wide, span, platform.depth, height, thickness, collisionVertices, collisionIndices);
+    }
+  } else if (withCollision && detailed) {
+    addCollisionBeam(slab, collisionVertices, collisionIndices);
+  }
 
   wood.tint.setHex(0xb08b68);
   const postHalf = Math.min(0.12, bridge.width * 0.08);
@@ -169,39 +215,59 @@ export function buildBridge(bridge: BridgeDef, withCollision: boolean, lod: 0 | 
       wood.beam(profile(x - postHalf * 1.18, x + postHalf * 1.18, -thickness * 0.55, -thickness - 0.12), distance);
     }
     if (!bridge.railings) continue;
-
-    const handrailHalf = postHalf * 0.72;
-    const handrailDepth = Math.min(0.12, railHeight * 0.18);
-    const baseRailTop = railHeight * 0.21;
-    wood.beam(profile(x - handrailHalf, x + handrailHalf, railHeight, railHeight - handrailDepth), distance);
-    if (detailed) {
-      wood.beam(profile(x - handrailHalf * 0.85, x + handrailHalf * 0.85, baseRailTop, baseRailTop - 0.065), distance);
+    const gaps = railGaps?.[side === -1 ? 0 : 1] ?? [];
+    const runs: [number, number][] = [];
+    let cursor = 0;
+    for (const [start, end] of gaps) {
+      if (start > cursor) runs.push([cursor, start]);
+      cursor = Math.max(cursor, end);
     }
-    if (withCollision && detailed) {
-      addCollisionBeam(profile(x - handrailHalf, x + handrailHalf, railHeight, 0), collisionVertices, collisionIndices);
-    }
+    if (cursor < span) runs.push([cursor, span]);
+    for (const [start, end] of runs) {
+      if (end - start <= 2 * (postHalf + 0.015)) continue;
+      const railProfile = gaps.length
+        ? (left: number, right: number, top: number, bottom: number) => [start, end].map((z) => {
+          const y = deckAt(z);
+          return ring(left, right, y + top, y + bottom, z);
+        })
+        : profile;
+      const railDistance = gaps.length
+        ? [start, start + Math.hypot(end - start, deckAt(end) - deckAt(start))]
+        : distance;
 
-    const inset = postHalf + 0.015;
-    const bays = Math.ceil((span - 2 * inset) / (detailed ? 5.6 : 2.8));
-    const spacing = (span - 2 * inset) / bays;
-    for (let bay = 0; bay <= bays; bay++) {
-      const z = inset + spacing * bay;
-      const y = bridgeHeight(bridge, z / span);
-      wood.box(lower, upper, y + railHeight + 0.10, y - thickness - 0.10, z - postHalf, z + postHalf);
-      if (!detailed) continue;
-      const capHalf = postHalf + 0.025;
-      wood.box(x - capHalf, x + capHalf, y + railHeight + 0.15, y + railHeight + 0.10, z - capHalf, z + capHalf);
-      const crownHalf = capHalf * 0.61;
-      wood.box(x - crownHalf, x + crownHalf, y + railHeight + 0.18, y + railHeight + 0.15, z - crownHalf, z + crownHalf);
+      const handrailHalf = postHalf * 0.72;
+      const handrailDepth = Math.min(0.12, railHeight * 0.18);
+      const baseRailTop = railHeight * 0.21;
+      wood.beam(railProfile(x - handrailHalf, x + handrailHalf, railHeight, railHeight - handrailDepth), railDistance);
+      if (detailed) {
+        wood.beam(railProfile(x - handrailHalf * 0.85, x + handrailHalf * 0.85, baseRailTop, baseRailTop - 0.065), railDistance);
+      }
+      if (withCollision && detailed) {
+        addCollisionBeam(railProfile(x - handrailHalf, x + handrailHalf, railHeight, 0), collisionVertices, collisionIndices);
+      }
 
-      if (bay === bays) continue;
-      const divisions = Math.ceil(spacing / 0.29);
-      for (let k = 1; k < divisions; k++) {
-        const at = z + spacing * k / divisions;
-        const height = bridgeHeight(bridge, at / span);
-        const radius = postHalf * 0.35;
-        wood.box(x - radius, x + radius, height + railHeight - handrailDepth * 0.45,
-          height + baseRailTop - 0.025, at - radius, at + radius);
+      const inset = postHalf + 0.015;
+      const bays = Math.ceil((end - start - 2 * inset) / (detailed ? 5.6 : 2.8));
+      const spacing = (end - start - 2 * inset) / bays;
+      for (let bay = 0; bay <= bays; bay++) {
+        const z = start + inset + spacing * bay;
+        const y = bridgeHeight(bridge, z / span);
+        wood.box(lower, upper, y + railHeight + 0.10, y - thickness - 0.10, z - postHalf, z + postHalf);
+        if (!detailed) continue;
+        const capHalf = postHalf + 0.025;
+        wood.box(x - capHalf, x + capHalf, y + railHeight + 0.15, y + railHeight + 0.10, z - capHalf, z + capHalf);
+        const crownHalf = capHalf * 0.61;
+        wood.box(x - crownHalf, x + crownHalf, y + railHeight + 0.18, y + railHeight + 0.15, z - crownHalf, z + crownHalf);
+
+        if (bay === bays) continue;
+        const divisions = Math.ceil(spacing / 0.29);
+        for (let k = 1; k < divisions; k++) {
+          const at = z + spacing * k / divisions;
+          const height = bridgeHeight(bridge, at / span);
+          const radius = postHalf * 0.35;
+          wood.box(x - radius, x + radius, height + railHeight - handrailDepth * 0.45,
+            height + baseRailTop - 0.025, at - radius, at + radius);
+        }
       }
     }
   }
@@ -218,7 +284,8 @@ export function buildBridge(bridge: BridgeDef, withCollision: boolean, lod: 0 | 
     along.push(z1);
     // Match every bend of the deck so that the cap stays underneath even on short, steep arches.
     const underside = along.map((at) => deckAt(at) - thickness);
-    const capWidth = Math.min(half, offset + halfWidth + 0.07);
+    const deckHalfWidth = platform && z > span ? half + platform.overhang : half;
+    const capWidth = Math.min(deckHalfWidth, offset + halfWidth + 0.07);
     const cap = along.map((at, i) => ring(-capWidth, capWidth,
       underside[i] + 0.025, underside[i] - SUPPORT_CAP_HEIGHT, at));
     wood.beam(cap, along);

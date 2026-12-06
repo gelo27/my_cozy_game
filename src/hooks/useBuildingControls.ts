@@ -67,6 +67,10 @@ export function useBuildingControls(
     redoPaint: () => withBuild(build => build.redoPaint()),
 
     selectPiece: (type: BuildingPieceType) => withBuild(build => build.setPieceType(type)),
+    selectBlueprint: (id: string) => withBuild(build => build.selectBlueprint(id)),
+    startBlueprintSelection: () => withBuild(build => build.startBlueprintSelection()),
+    cancelBlueprintTool: () => withBuild(build => build.cancelBlueprintTool()),
+    saveSelectedBlueprint: (name: string) => withBuild(build => build.saveSelectedBlueprint(name)),
 
     rotatePiece: () => withBuild(build => build.rotatePiece(true)),
 
@@ -93,6 +97,8 @@ export function useBuildingControls(
       confirmWith(() => buildAbility!.confirmAll(), t('build.confirmedAll')),
 
     setRoofStyle: (style: RoofStyle) => withBuild(build => build.setRoofStyle(style)),
+    setRoofAtticFinish: (finish: string) => withBuild(build => build.setRoofAtticFinish(finish)),
+    toggleGableWindowTool: () => withBuild(build => build.toggleGableWindowTool()),
 
     fillOutline: () =>
       withBuild(build => {

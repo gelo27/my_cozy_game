@@ -52,6 +52,8 @@ export enum BuildingPieceType {
   WOOD_RAILING_2M = 'WOOD_RAILING_2M',
   WOOD_RAILING_1M = 'WOOD_RAILING_1M',
   WOOD_STAIR_RAILING_2X2 = 'WOOD_STAIR_RAILING_2X2',
+  WOOD_STAIR_RAILING_2X1 = 'WOOD_STAIR_RAILING_2X1',
+  WOOD_STAIR_RAILING_2X3 = 'WOOD_STAIR_RAILING_2X3',
   WHITE_DECORATIVE_FENCE_1M = 'WHITE_DECORATIVE_FENCE_1M',
   FURN_DINING_TABLE = 'FURN_DINING_TABLE',
   FURN_COFFEE_TABLE = 'FURN_COFFEE_TABLE',
@@ -66,6 +68,8 @@ export enum BuildingPieceType {
   FURN_BOOKSHELF = 'FURN_BOOKSHELF',
   FURN_CHANDELIER = 'FURN_CHANDELIER',
   FURN_TABLE_LAMP = 'FURN_TABLE_LAMP',
+  FURN_STONE_FIREPLACE = 'FURN_STONE_FIREPLACE',
+  ROOF_STONE_CHIMNEY = 'ROOF_STONE_CHIMNEY',
   // Greenhouse (glasshouse) pieces: same footprint and snapping as their wooden twins
   GLASS_WALL_2X3 = 'GLASS_WALL_2X3',
   GLASS_WALL_1X3 = 'GLASS_WALL_1X3',
@@ -154,6 +158,7 @@ export interface BuiltPiece {
   roofConfig?: ProceduralRoofConfig;
   /** Shingle style of a procedural roof (each roof keeps its own) */
   roofStyle?: RoofStyle;
+  roofAtticFinish?: string;
   isOpen?: boolean;
   lastSwingMultiplier?: number;
 }
@@ -172,6 +177,7 @@ export type PieceKind =
   | 'doorway'
   | 'stairs'
   | 'roof'
+  | 'roofFixture'
   | 'pillar'
   | 'railing'
   | 'furniture';
@@ -252,6 +258,8 @@ export const PIECE_TRAITS: Record<BuildingPieceType, PieceTraits> = {
   [T.WOOD_RAILING_2M]: { kind: 'railing' },
   [T.WOOD_RAILING_1M]: { kind: 'railing' },
   [T.WOOD_STAIR_RAILING_2X2]: { kind: 'railing' },
+  [T.WOOD_STAIR_RAILING_2X1]: { kind: 'railing' },
+  [T.WOOD_STAIR_RAILING_2X3]: { kind: 'railing' },
   [T.WHITE_DECORATIVE_FENCE_1M]: { kind: 'railing' },
 
   [T.FURN_DINING_TABLE]: { kind: 'furniture' },
@@ -267,6 +275,8 @@ export const PIECE_TRAITS: Record<BuildingPieceType, PieceTraits> = {
   [T.FURN_BOOKSHELF]: { kind: 'furniture' },
   [T.FURN_CHANDELIER]: { kind: 'furniture', ceilingHung: true },
   [T.FURN_TABLE_LAMP]: { kind: 'furniture' },
+  [T.FURN_STONE_FIREPLACE]: { kind: 'furniture' },
+  [T.ROOF_STONE_CHIMNEY]: { kind: 'roofFixture' },
 
   // Greenhouse: same footprint and snapping as their wooden twins
   [T.GLASS_WALL_2X3]: { kind: 'wall', glass: true, shape: T.WOOD_WALL_2X3 },
@@ -426,6 +436,11 @@ export type HouseRoofKind = 'gable' | 'hip' | 'gambrel' | 'mansard';
 
 export interface BuildingTelemetry {
   isBuildModeActive: boolean;
+  activeBlueprintId?: string | null;
+  savedBlueprints?: readonly { id: string; name: string }[];
+  blueprintSelectionStage?: 'wall' | 'name';
+  blueprintCanMark?: boolean;
+  blueprintDraftSize?: number;
   selectedPieceType: BuildingPieceType | null;
   selectedPieceName: string;
   isSnapped: boolean;
@@ -453,6 +468,7 @@ export interface BuildingTelemetry {
   fillPreviewCount?: number;
   /** Style of the selected roof, or the one new roofs get */
   currentRoofStyle?: RoofStyle;
+  currentRoofAtticFinish?: string;
   /** A shingle roof is selected, so the style buttons restyle it */
   isRoofSelected?: boolean;
   /** A wall is selected or under the cursor: "roof the whole house" can run */
@@ -463,6 +479,8 @@ export interface BuildingTelemetry {
   fillKind?: 'walls' | 'ceiling' | null;
   /** Dormer panel of the selected shingle roof */
   dormer?: DormerTelemetry | null;
+  canPlaceGableWindow?: boolean;
+  gableWindowTool?: boolean;
 }
 
 export interface DormerTelemetry {
@@ -498,6 +516,7 @@ export interface SavedPieceData {
   isOpen?: boolean;
   roofConfig?: ProceduralRoofConfig;
   roofStyle?: RoofStyle;
+  roofAtticFinish?: string;
 }
 
 export interface BuildingSceneExportData {
@@ -507,6 +526,7 @@ export interface BuildingSceneExportData {
   metadata: {
     totalPieces: number;
     customizedCells: number;
+    stairLayoutVersion?: 2;
     /** Scene-wide roof style of older saves; roofs now carry their own */
     roofStyle?: string;
     confirmed: boolean;

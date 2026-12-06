@@ -1005,16 +1005,26 @@ export class TerrainSystem {
    * sampled with the surface weights, so it costs no draw call; only the touched rows upload.
    */
   public setWetness(gx: number, gz: number, w: number, h: number, value: number): void {
-    const v = Math.max(0, Math.min(255, Math.round(value)));
+    this.writeSplatChannel(gx, gz, w, h, 2, Math.max(0, Math.min(255, Math.round(value))));
+  }
+
+  /** Marks cultivated ground in splatB's red channel without changing its terrain tile. */
+  public setCultivated(gx: number, gz: number, w: number, h: number, cultivated: boolean): void {
+    this.writeSplatChannel(gx, gz, w, h, 0, cultivated ? 255 : 0);
+  }
+
+  private writeSplatChannel(gx: number, gz: number, w: number, h: number, channel: 0 | 2, v: number): void {
     const b = this.splatB.image.data as Uint8Array;
-    const x0 = Math.max(0, gx + WORLD_HALF);
-    const x1 = Math.min(N - 1, gx + WORLD_HALF + w - 1);
+    const ixStart = Math.floor(gx) + WORLD_HALF;
+    const izStart = Math.floor(gz) + WORLD_HALF;
+    const x0 = Math.max(0, ixStart);
+    const x1 = Math.min(N - 1, ixStart + w - 1);
     if (x1 < x0) return;
     let changed = false;
-    for (let iz = Math.max(0, gz + WORLD_HALF); iz <= Math.min(N - 1, gz + WORLD_HALF + h - 1); iz++) {
+    for (let iz = Math.max(0, izStart); iz <= Math.min(N - 1, izStart + h - 1); iz++) {
       let rowChanged = false;
       for (let ix = x0; ix <= x1; ix++) {
-        const o = (iz * N + ix) * 4 + 2;
+        const o = (iz * N + ix) * 4 + channel;
         if (b[o] !== v) {
           b[o] = v;
           rowChanged = true;
@@ -1231,6 +1241,7 @@ ${SNOW_GLINT_GLSL}
 #endif
 vec3 terrainColor() {
   vec2 suv = (vTerrWorld.xz + uWorldSize * 0.5) / uWorldSize;
+  vec4 groundDetail = texture2D(tSplatB, suv);
   vec2 uv = vTerrWorld.xz * 0.5;
   vec2 duvX = dFdx(uv), duvY = dFdy(uv);
   vec3 worldDX = dFdx(vTerrWorld), worldDY = dFdy(vTerrWorld);
@@ -1323,6 +1334,15 @@ vec3 terrainColor() {
         continue;
       }
       vec3 layerColor = terrSurfaceColor(uv, duvX, duvY, id);
+      if (id == ${TerrainTileType.DIRT_ROAD} && groundDetail.r > 0.48) {
+        // Four furrows per three metres, with one world-space phase across all fields.
+        float row = (vTerrWorld.x + sin(vTerrWorld.z * 2.4) * 0.035) * (4.0 / 3.0);
+        float ridge = 0.5 - 0.5 * cos(row * 6.2831853);
+        float visibleRidge = 1.0 - smoothstep(0.12, 0.52, (abs(worldDX.x) + abs(worldDY.x)) * (4.0 / 3.0));
+        float relief = mix(0.79, mix(0.44, 1.14, ridge), visibleRidge);
+        vec3 tilled = layerColor * vec3(0.84, 0.63, 0.48) * relief;
+        layerColor = mix(layerColor, tilled, smoothstep(0.48, 0.72, groundDetail.r));
+      }
       if (cell.y != 0) {
         layerColor = terrCurb(layerColor, id, cell.y, fract(tp + 0.5), uv, duvX, duvY);
       }
@@ -1365,7 +1385,7 @@ vec3 terrainColor() {
   // Damp soil: watered fields, and in the rain every patch of bare earth (the dirt layer) as one
   // surface; dark wet earth, a little mottled, under the snow
   // splatB.a: ground under a roof (greenhouse, house) stays dry in the rain and gets no snow
-  vec2 wetDry = texture2D(tSplatB, suv).ba;
+  vec2 wetDry = groundDetail.ba;
   float roofed = wetDry.y;
   float wet = max(wetDry.x, uRainWet * earthW * (1.0 - roofed));
   if (wet > 0.004) c = mix(c, vec3(0.0123, 0.0052, 0.003), wet * (0.82 + 0.36 * n));

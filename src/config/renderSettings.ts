@@ -21,7 +21,6 @@ export interface RenderSettings {
   toneMapping: keyof typeof TONE_MAPPING;
   exposure: number;
   outputColorSpace: keyof typeof OUTPUT_COLOR_SPACE;
-  ssgi: boolean;
   roofGarlands: boolean;
 }
 
@@ -29,7 +28,6 @@ export const DEFAULT_RENDER_SETTINGS: Readonly<RenderSettings> = {
   toneMapping: 'aces',
   exposure: 1.05,
   outputColorSpace: 'srgb',
-  ssgi: true,
   roofGarlands: false,
 };
 
@@ -48,7 +46,7 @@ export function loadRenderSettings(): RenderSettings {
 
 export function normalizeRenderSettings(input: unknown, fallback: Readonly<RenderSettings>): RenderSettings {
   if (input === null || typeof input !== 'object') return { ...fallback };
-  const { toneMapping, exposure, outputColorSpace, ssgi, roofGarlands } = input as Partial<Record<keyof RenderSettings, unknown>>;
+  const { toneMapping, exposure, outputColorSpace, roofGarlands } = input as Partial<Record<keyof RenderSettings, unknown>>;
   return {
     toneMapping: typeof toneMapping === 'string' && Object.hasOwn(TONE_MAPPING, toneMapping)
       ? toneMapping as RenderSettings['toneMapping'] : fallback.toneMapping,
@@ -56,7 +54,6 @@ export function normalizeRenderSettings(input: unknown, fallback: Readonly<Rende
       ? Math.min(MAX_EXPOSURE, Math.max(MIN_EXPOSURE, exposure)) : fallback.exposure,
     outputColorSpace: typeof outputColorSpace === 'string' && Object.hasOwn(OUTPUT_COLOR_SPACE, outputColorSpace)
       ? outputColorSpace as RenderSettings['outputColorSpace'] : fallback.outputColorSpace,
-    ssgi: typeof ssgi === 'boolean' ? ssgi : fallback.ssgi,
     roofGarlands: typeof roofGarlands === 'boolean' ? roofGarlands : fallback.roofGarlands,
   };
 }

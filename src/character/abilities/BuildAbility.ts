@@ -12,6 +12,9 @@ import type { OutlineFillKind } from '../../building/OutlineFill';
 import { RoofStyle } from '../../building/ProceduralRoofSystem';
 import { BUILDING_PIECES } from '../../building/config/BuildingPiecesConfig';
 import { BuildingManager } from '../../building/BuildingManager';
+import { BlueprintPlacement, type BlueprintFieldCheck, type BlueprintTerrain } from '../../building/BlueprintPlacement';
+import { BlueprintSelection } from '../../building/BlueprintSelection';
+import { blueprintParts, loadBlueprints, saveBlueprint, STARTER_BLUEPRINT_ID, type SavedBlueprint } from '../../building/BuildingBlueprint';
 import { SnapSystem } from '../../building/SnapSystem';
 import { PreviewGhostRenderer } from '../../building/PreviewGhostRenderer';
 import { PieceSelectionSystem } from '../../building/PieceSelectionSystem';
@@ -82,6 +85,12 @@ export class BuildAbility implements IAbility {
   public pieceSelectionSystem: PieceSelectionSystem | null = null;
   /** Location rule supplied by the engine; building and painting are disabled in caves. */
   private canBuildHere: () => boolean = () => true;
+  private blueprintEnvironment: { terrain: BlueprintTerrain; fieldCheck: BlueprintFieldCheck } | null = null;
+  private blueprintPreview: { id: string; placement: BlueprintPlacement; saved?: SavedBlueprint } | null = null;
+  private activeBlueprintId: string | null = null;
+  private blueprintSelection: BlueprintSelection | null = null;
+  private savedBlueprints: readonly SavedBlueprint[] = [];
+  private blueprintStorageReady = false;
 
   public currentSnapResult: SnapResult | null = null;
   public aimedPieceId: string | null = null;
@@ -92,6 +101,7 @@ export class BuildAbility implements IAbility {
   private houseRoofTool: HouseRoofKind | null = null;
   /** Dormer tool on: clicks on the selected roof's slopes place dormers */
   private dormerTool = false;
+  private gableWindowTool = false;
   /** Style and size the next dormer gets (and the picked one shows) */
   private dormerSettings: { style: DormerStyle; width: number; height: number } = {
     style: 'gable', width: DORMER_WIDTH.initial, height: DORMER_HEIGHT.initial,
@@ -139,8 +149,10 @@ export class BuildAbility implements IAbility {
       this.pieceSelectionSystem.deselect();
     }
     if (!this.isBuildModeActive) {
+      this.cancelBlueprintTool();
       this.houseRoofTool = null;
       this.dormerTool = false;
+      this.gableWindowTool = false;
       this.activeDormer = null;
       this.buildingManager?.clearDormerPreviews();
     }
@@ -157,7 +169,9 @@ export class BuildAbility implements IAbility {
         this.isBuildModeActive = false;
         this.ghostRenderer?.setVisible(false);
       }
+      this.cancelBlueprintTool();
       this.pieceSelectionSystem?.deselect();
+      this.gableWindowTool = false;
       // Ensure walls are baked and continuous for seamless painting
       if (this.buildingManager) {
         this.buildingManager.confirmWalls();
@@ -243,8 +257,10 @@ export class BuildAbility implements IAbility {
 
   public setPieceType(type: BuildingPieceType | null): void {
     if (type !== null && !this.canBuildHere()) return;
+    this.cancelBlueprintTool();
     this.houseRoofTool = null;
     this.dormerTool = false;
+    this.gableWindowTool = false;
     if (type === null) {
       this.currentPieceType = null;
       this.selectedIndex = -1;
@@ -289,12 +305,101 @@ export class BuildAbility implements IAbility {
     return this.currentPieceType;
   }
 
+  public configureBlueprints(terrain: BlueprintTerrain, fieldCheck: BlueprintFieldCheck): void {
+    this.blueprintEnvironment = { terrain, fieldCheck };
+    try {
+      this.savedBlueprints = loadBlueprints(localStorage);
+      this.blueprintStorageReady = true;
+    } catch (error) {
+      console.warn('[BuildAbility] Could not read blueprints:', error);
+    }
+  }
+
+  public selectBlueprint(id: string): void {
+    if (this.activeBlueprintId === id) {
+      this.cancelBlueprintTool();
+      return;
+    }
+    const manager = this.buildingManager;
+    const environment = this.blueprintEnvironment;
+    if (!this.isBuildModeActive || !this.canBuildHere() || !manager || !environment) return;
+    const saved = this.savedBlueprints.find(blueprint => blueprint.id === id);
+    if (!saved && id !== STARTER_BLUEPRINT_ID) return;
+
+    this.clearSelectionForBlueprint();
+    if (this.blueprintPreview?.id !== id) {
+      this.blueprintPreview?.placement.dispose();
+      this.blueprintPreview = null;
+      try {
+        const { terrain, fieldCheck } = environment;
+        const placement = saved
+          ? new BlueprintPlacement(manager.scene, terrain, fieldCheck, blueprintParts(saved), saved.footprint, 0)
+          : new BlueprintPlacement(manager.scene, terrain, fieldCheck);
+        this.blueprintPreview = { id, placement, saved };
+      } catch (error) {
+        console.warn('[BuildAbility] Could not preview blueprint:', error);
+        this.onHouseRoofMessage?.(false, t('build.blueprint.failed'));
+        return;
+      }
+    }
+    this.activeBlueprintId = id;
+    this.manualYaw = 0;
+    audioEngine.playBuildSelect();
+  }
+
+  public startBlueprintSelection(): void {
+    const manager = this.buildingManager;
+    const environment = this.blueprintEnvironment;
+    if (!this.isBuildModeActive || !this.canBuildHere() || !manager || !environment) return;
+    if (!this.blueprintStorageReady) {
+      this.onHouseRoofMessage?.(false, t('build.blueprint.saveError'));
+      return;
+    }
+    this.clearSelectionForBlueprint();
+    this.blueprintSelection = new BlueprintSelection(manager.scene, environment.terrain);
+    audioEngine.playBuildSelect();
+  }
+
+  public saveSelectedBlueprint(name: string): boolean {
+    const draft = this.blueprintSelection?.draft;
+    const title = name.trim();
+    if (!draft || !title || !this.blueprintStorageReady) return false;
+    try {
+      const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join('');
+      const saved = { ...draft, id, name: title, savedAt: Date.now() };
+      saveBlueprint(localStorage, saved);
+      this.savedBlueprints = [saved, ...this.savedBlueprints];
+    } catch (error) {
+      console.warn('[BuildAbility] Could not save blueprint:', error);
+      this.onHouseRoofMessage?.(false, t('build.blueprint.saveError'));
+      return false;
+    }
+    this.cancelBlueprintTool();
+    this.onHouseRoofMessage?.(true, t('build.blueprint.saved'));
+    return true;
+  }
+
+  public cancelBlueprintTool(): void {
+    this.activeBlueprintId = null;
+    this.blueprintPreview?.placement.hide();
+    this.blueprintSelection?.dispose();
+    this.blueprintSelection = null;
+  }
+
+  private clearSelectionForBlueprint(): void {
+    this.setPieceType(null);
+    this.pieceSelectionSystem?.deselect();
+    this.buildingManager?.clearDormerPreviews();
+    this.currentSnapResult = null;
+    this.aimedPieceId = null;
+  }
+
   public rotatePiece(clockwise: boolean = true): void {
     if (!this.canBuildHere()) return;
     const angleDelta = clockwise ? this.rotationStep : -this.rotationStep;
 
     // 1. If a ghost piece is actively selected for placement in the dock, rotate its preview yaw
-    if (this.currentPieceType !== null) {
+    if (this.currentPieceType !== null || this.activeBlueprintId) {
       this.manualYaw += angleDelta;
       this.manualYaw = ((this.manualYaw % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
       audioEngine.playBuildSelect();
@@ -493,6 +598,11 @@ export class BuildAbility implements IAbility {
     // When in Build Mode: holster weapons so weapon firing does not interfere
     context.activeWeapon = 0;
 
+    if ((this.activeBlueprintId || this.blueprintSelection) && (escPressed || input.buildDemolishJustPressed)) {
+      this.cancelBlueprintTool();
+      return;
+    }
+
     // 2. Select / Toggle Piece via hotkeys [1] to [9]
     const toggleSlot = (idx: number) => {
       if (idx >= 0 && idx < PIECE_TYPES_ORDER.length) {
@@ -514,9 +624,7 @@ export class BuildAbility implements IAbility {
       if (input.buildSelectSlot >= 0 && input.buildSelectSlot < PIECE_TYPES_ORDER.length) {
         toggleSlot(input.buildSelectSlot);
       } else if (input.buildSelectSlot === -1) {
-        this.currentPieceType = null;
-        this.selectedIndex = -1;
-        this.ghostRenderer?.setVisible(false);
+        this.setPieceType(null);
       }
       input.buildSelectSlot = undefined;
     }
@@ -529,6 +637,7 @@ export class BuildAbility implements IAbility {
     if (escPressed) {
       this.houseRoofTool = null;
       this.dormerTool = false;
+      this.gableWindowTool = false;
       this.currentPieceType = null;
       this.selectedIndex = -1;
       this.ghostRenderer?.setVisible(false);
@@ -552,6 +661,41 @@ export class BuildAbility implements IAbility {
     if (!isTouchDevice && mouseRay) {
       rayOrigin = mouseRay.origin;
       rayDir = mouseRay.direction;
+    }
+
+    if (this.blueprintSelection) {
+      const selection = this.blueprintSelection;
+      if (selection.draft) return;
+      const tap = input.buildCanvasTap as THREE.Vector2 | undefined;
+      if (tap && context.camera?.camera) {
+        BuildAbility._raycaster.setFromCamera(tap, context.camera.camera);
+        rayOrigin = BuildAbility._raycaster.ray.origin;
+        rayDir = BuildAbility._raycaster.ray.direction;
+      }
+      const origin = cutawayRayStart(rayOrigin, rayDir, BuildAbility._cutOrigin);
+      const target = this.buildingManager.findPieceUnderRay(origin, rayDir, 25, context.collider);
+      selection.update(this.buildingManager, target);
+      if (tap || input.buildPlaceJustPressed) {
+        if (selection.canChooseWall) selection.capture(this.buildingManager);
+        else if (selection.reason) this.onHouseRoofMessage?.(false, t(selection.reason));
+      }
+      return;
+    }
+    if (this.activeBlueprintId && this.blueprintPreview) {
+      const { placement, saved } = this.blueprintPreview;
+      if (input.reloadJustPressed || input.buildRotateJustPressed) this.rotatePiece();
+      placement.update(rayOrigin, rayDir, this.manualYaw, context.physics, !!input.buildPlaceJustPressed);
+      if (input.buildPlaceJustPressed && !placement.reason) {
+        const ok = this.buildingManager.placeBlueprint(
+          placement.parts, placement.origin, placement.rotation, saved?.wallPainting,
+        ).length > 0;
+        if (ok) {
+          audioEngine.at(placement.origin).playBuildPlace(true);
+          if (!input.buildPlaceKeepPiece) this.cancelBlueprintTool();
+        }
+        this.onHouseRoofMessage?.(ok, t(ok ? 'build.blueprint.placed' : 'build.blueprint.failed'));
+      }
+      return;
     }
     // Pieces cut away between the camera and the player are seen through, so aim past them too
     rayOrigin = cutawayRayStart(rayOrigin, rayDir, BuildAbility._cutOrigin);
@@ -631,7 +775,7 @@ export class BuildAbility implements IAbility {
     // --- DRAG-TO-DUPLICATE INTERACTION LOOP ---
     if (this.pieceSelectionSystem && this.buildingManager) {
       // 1. Check if user just pressed mouse button down on an extension arrow to begin dragging
-      if (input.isMouseDownJustPressed) {
+      if (input.isMouseDownJustPressed && !this.gableWindowTool) {
         // The fill icon acts on the click (release) below; pressing on it starts no drag
         if (this.pieceSelectionSystem.raycastFillButton(arrowRayOrigin, arrowRayDir)) return;
         const hitArrowSide = this.pieceSelectionSystem.raycastArrows(arrowRayOrigin, arrowRayDir);
@@ -685,6 +829,23 @@ export class BuildAbility implements IAbility {
     // 7. Click Interaction:
     // Uses exclusively input.buildPlaceJustPressed (clean mouse release without camera dragging or UI clicks)
     const isClickJustPressed = input.buildPlaceJustPressed;
+    if (this.gableWindowTool) {
+      const roof = this.getSelectedShingleRoof();
+      if (!roof || !this.buildingManager.hasRoofGables(roof)) {
+        this.gableWindowTool = false;
+      } else if (isClickJustPressed) {
+        const result = targetPiece?.id === roof.id
+          ? this.buildingManager.toggleGableWindow(roof.id, rayOrigin, rayDir)
+          : null;
+        const message = result === 'added' ? 'build.gableWindow.added'
+          : result === 'removed' ? 'build.gableWindow.removed'
+          : result === 'noFit' ? 'build.gableWindow.noFit' : 'build.gableWindow.aim';
+        const ok = result === 'added' || result === 'removed';
+        if (ok) audioEngine.playBuildSelect();
+        this.onHouseRoofMessage?.(ok, t(message));
+        return;
+      }
+    }
     if (this.updateDormers(rayOrigin, rayDir, targetPiece, isClickJustPressed)) return;
     if (isClickJustPressed && this.houseRoofTool) {
       // Whole-house roof tool: the clicked wall's house gets the roof
@@ -804,17 +965,23 @@ export class BuildAbility implements IAbility {
       ? this.buildingManager?.wallPaintingSystem.wallpaperMap.get(this.currentHoverCellInfo.currentWallpaperId)
       : null;
 
+    const selectedRoof = this.getSelectedShingleRoof();
+    const reason = this.blueprintSelection ? this.blueprintSelection.reason
+      : this.activeBlueprintId ? this.blueprintPreview?.placement.reason : this.currentSnapResult?.validationReason;
     return {
       isBuildModeActive: this.isBuildModeActive,
+      activeBlueprintId: this.activeBlueprintId,
+      savedBlueprints: this.savedBlueprints,
+      blueprintSelectionStage: this.blueprintSelection?.stage,
+      blueprintCanMark: this.blueprintSelection?.canChooseWall,
+      blueprintDraftSize: this.blueprintSelection?.draft?.pieces.length,
       selectedPieceType: currentPieceType,
       selectedPieceName: pieceDef ? localName(pieceDef) : t('build.noneSelected'),
       isSnapped: this.currentSnapResult?.isSnapped ?? false,
       snappingEnabled: this.snappingEnabled,
-      isValidPlacement: this.currentSnapResult?.isValidPlacement ?? false,
+      isValidPlacement: this.activeBlueprintId ? reason === null : (this.currentSnapResult?.isValidPlacement ?? false),
       // SnapSystem reports the reason as an i18n key
-      placementReason: this.currentSnapResult?.validationReason
-        ? t(this.currentSnapResult.validationReason as TKey)
-        : null,
+      placementReason: reason ? t(reason as TKey) : null,
       totalPiecesBuilt: this.buildingManager ? this.buildingManager.getPieceCount() : 0,
       aimingAtPieceId: this.aimedPieceId,
       unconfirmedWallsCount: this.buildingManager ? this.buildingManager.getUnconfirmedWallCount() : 0,
@@ -834,18 +1001,35 @@ export class BuildAbility implements IAbility {
       canUndoPaint: this.buildingManager?.wallPaintingSystem.canUndo() ?? false,
       canRedoPaint: this.buildingManager?.wallPaintingSystem.canRedo() ?? false,
       fillPreviewCount: this.currentFillFaces?.length ?? 0,
-      isRoofSelected: !!this.getSelectedShingleRoof(),
+      isRoofSelected: !!selectedRoof,
       canRoofHouse: !!this.houseRoofWall(),
       houseRoofTool: this.houseRoofTool,
       fillKind: this.fillTargetKind(),
       dormer: this.dormerTelemetry(),
-      currentRoofStyle: this.getSelectedShingleRoof()?.roofStyle ?? this.buildingManager?.defaultRoofStyle,
+      canPlaceGableWindow: !!selectedRoof && !!this.buildingManager?.hasRoofGables(selectedRoof),
+      gableWindowTool: this.gableWindowTool,
+      currentRoofStyle: selectedRoof?.roofStyle ?? this.buildingManager?.defaultRoofStyle,
+      currentRoofAtticFinish: selectedRoof?.roofAtticFinish ?? this.buildingManager?.defaultRoofAtticFinish,
     };
   }
 
   private getSelectedShingleRoof(): BuiltPiece | null {
     const piece = this.pieceSelectionSystem?.getSelectedPiece();
     return piece && isProceduralRoofPiece(piece.type) && !isGlassRoofPiece(piece.type) ? piece : null;
+  }
+
+  public toggleGableWindowTool(): void {
+    const bm = this.buildingManager;
+    const roof = this.getSelectedShingleRoof();
+    if (!this.isBuildModeActive || !this.canBuildHere() || !bm || !roof || !bm.hasRoofGables(roof)) return;
+    const active = !this.gableWindowTool;
+    if (active) {
+      this.setPieceType(null);
+      this.activeDormer = null;
+      bm.clearDormerPreviews();
+    }
+    this.gableWindowTool = active;
+    audioEngine.playBuildSelect();
   }
 
   // ----------------------------------------------------------------------------------- dormers
@@ -941,6 +1125,7 @@ export class BuildAbility implements IAbility {
     const next = { ...this.dormerSettings };
     switch (action.kind) {
       case 'tool':
+        this.gableWindowTool = false;
         this.dormerTool = !this.dormerTool;
         if (this.dormerTool) this.activeDormer = null;
         else bm.clearDormerPreviews();
@@ -997,10 +1182,12 @@ export class BuildAbility implements IAbility {
       this.isBuildModeActive = true;
       if (this.isPaintingModeActive) this.setPaintingMode(false);
     }
+    this.cancelBlueprintTool();
     this.currentPieceType = null;
     this.selectedIndex = -1;
     this.ghostRenderer?.setVisible(false);
     this.pieceSelectionSystem?.deselect();
+    this.gableWindowTool = false;
     this.houseRoofTool = kind;
     audioEngine.playBuildSelect();
     return { ok: true, message: t('build.houseRoof.pickWall') };
@@ -1058,6 +1245,13 @@ export class BuildAbility implements IAbility {
     if (roof) this.buildingManager.setRoofStyle(roof.id, style);
   }
 
+  public setRoofAtticFinish(finish: string): void {
+    if (!this.canBuildHere() || !this.buildingManager) return;
+    const roof = this.getSelectedShingleRoof();
+    if (roof) this.buildingManager.setRoofAtticFinish(roof.id, finish);
+    else this.buildingManager.defaultRoofAtticFinish = finish;
+  }
+
   public confirmWalls(): boolean {
     if (!this.canBuildHere()) return false;
     if (!this.buildingManager) return false;
@@ -1099,6 +1293,9 @@ export class BuildAbility implements IAbility {
   }
 
   public cleanup(): void {
+    this.cancelBlueprintTool();
+    this.blueprintPreview?.placement.dispose();
+    this.blueprintPreview = null;
     if (this.ghostRenderer) {
       this.ghostRenderer.dispose();
     }
