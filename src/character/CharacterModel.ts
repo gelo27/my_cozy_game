@@ -5,6 +5,7 @@ import { CHARACTER_CONFIG } from '../config/constants';
 import { createTool, loadToolModel, type ToolModelId } from './ToolModels';
 import { FarmingMeshGenerator } from '../farming/FarmingMeshGenerator';
 import { BakedLocomotion } from './BakedLocomotion';
+import { applyFaceShader, FaceAnimation } from './FaceAnimation';
 import type { NpcAtlasRegion, NpcRenderPart } from './NpcAppearance';
 
 export interface AnimationState {
@@ -116,6 +117,7 @@ const SURFACE_SWIM_DEPTH = 0.5;
 const SURFACE_SWIM_PITCH = -0.32;
 
 export class CharacterModel {
+  public readonly faceAnimation = new FaceAnimation();
   public group: THREE.Group;
   public leanVisualEntity: THREE.Group;
   public squashGroup: THREE.Group;
@@ -404,8 +406,9 @@ export class CharacterModel {
       });
       mesh.material = lambertMat;
       this.materials.push(lambertMat);
-      this.npcParts.push({ mesh });
       this.waterEffectsProjection?.applyProjectedCaustics(lambertMat);
+      const face = mesh.name === 'head_mesh' ? this.faceAnimation.bind(mesh, lambertMat) : undefined;
+      this.npcParts.push({ mesh, face });
     });
 
     // Attach weapon pivot to the tool hand; tools are modelled in meters, so undo the model scale
@@ -1098,6 +1101,11 @@ export class CharacterModel {
     accelerationRatio: number = 0,
     bakedPoseInterval: number | null = null
   ): void {
+    const working = this.isPlayingOneShot('CHOP') || this.isPlayingOneShot('MINE') ||
+      this.isPlayingOneShot('WATER') || state.isAiming || state.isClimbingMoving;
+    this.faceAnimation.action = !state.isGrounded && !state.isSwimming && state.verticalVelocity < -9
+      ? 'surprised' : working || state.isSprinting ? 'focused' :
+        this.isPlayingOneShot('PICKUP_ONE_HAND') ? 'happy' : 'calm';
     let turnDelta = 0;
 
     // 1. Smooth model rotation to face movement or aiming direction
@@ -1448,6 +1456,12 @@ export class CharacterModel {
   public applyCausticsProjection(waterEffects: { applyProjectedCaustics: (mat: THREE.Material) => void }): void {
     this.waterEffectsProjection = waterEffects;
     this.materials.forEach((m) => waterEffects.applyProjectedCaustics(m));
+    const head = this.npcParts.find((part) => part.face);
+    if (head?.face && head.mesh.material instanceof THREE.MeshLambertMaterial) {
+      const material = head.mesh.material;
+      material.customProgramCacheKey = THREE.Material.prototype.customProgramCacheKey;
+      applyFaceShader(material, head.face.texture, head.face.frame);
+    }
   }
 }
 

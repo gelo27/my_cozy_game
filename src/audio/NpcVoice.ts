@@ -7,6 +7,7 @@ import classicTimings from './voices/classic-timings.json';
 import chipmunkTimings from './voices/chipmunk-timings.json';
 import NPC_PHRASES from './voices/phrases.json';
 import { getStressOverride, loadCustomStress, type NpcPhrase } from './voices/NpcStress';
+import type { FaceAnimation, SpeakingMood } from '../character/FaceAnimation';
 
 export { NPC_PHRASES };
 export type { NpcPhrase };
@@ -19,6 +20,7 @@ interface Subtitle {
 interface Speaker {
   name: string;
   slot?: number;
+  model?: { faceAnimation: FaceAnimation };
 }
 
 interface Voice {
@@ -26,6 +28,24 @@ interface Voice {
   priority: boolean;
   source?: AudioBufferSourceNode;
   panner?: PannerNode;
+  stopMouth?: () => void;
+}
+
+const speechMoods: Partial<Record<NpcPhrase, SpeakingMood>> = {
+  morning: 'happy', hello: 'happy', hi: 'happy', evening: 'happy', thanks: 'happy',
+  done: 'proud', ready: 'proud', finished: 'proud',
+};
+
+function speechMouth(ctx: AudioContext, buffer: AudioBuffer, start: number, offset: number, duration: number, rate: number): () => number {
+  const audio = buffer.getChannelData(0);
+  const step = Math.max(1, Math.floor(buffer.sampleRate / 600));
+  const end = Math.min(audio.length, Math.ceil((offset + duration) * buffer.sampleRate));
+  return () => {
+    const index = Math.floor((offset + (ctx.currentTime - start) * rate) * buffer.sampleRate);
+    let energy = 0;
+    for (let i = index; i < Math.min(end, index + step * 12); i += step) energy += audio[i] ** 2;
+    return energy > 0.075 ? 2 : energy > 0.004 ? 1 : 0;
+  };
 }
 
 const voiceUrls: Record<NpcVoiceStyle, Record<Lang, string>> = {
@@ -176,12 +196,18 @@ export class NpcVoice {
     source.playbackRate.value = rate;
     source.connect(output);
     source.onended = () => this.stop(voice, true);
-    source.start(0, offset, duration);
+    const start = ctx.currentTime;
+    source.start(start, offset, duration);
+    if (speaker?.model) {
+      voice.stopMouth = speaker.model.faceAnimation.speak(speechMoods[phrase] ?? 'calm',
+        speechMouth(ctx, buffer, start, offset, duration, rate));
+    }
     return true;
   }
 
   private stop(voice: Voice, ended = false): void {
     this.playing.delete(voice);
+    voice.stopMouth?.();
     if (voice.source) {
       voice.source.onended = null;
       if (!ended) voice.source.stop();

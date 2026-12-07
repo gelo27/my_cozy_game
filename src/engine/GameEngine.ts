@@ -28,18 +28,19 @@ import { UnderwaterParticles } from '../particles/UnderwaterParticles';
 import { BuildingManager } from '../building/BuildingManager';
 import { PreviewGhostRenderer } from '../building/PreviewGhostRenderer';
 import { patchCutawayMaterials, updateCutaway } from '../building/BuildCutaway';
-import { BuildingTelemetry } from '../building/types/BuildingTypes';
+import { BuildingPieceType, type BuildingTelemetry } from '../building/types/BuildingTypes';
 import { InventoryManager } from '../inventory/InventoryManager';
 import { FarmingManager } from '../farming/FarmingManager';
 import { FarmInteractionPrompt } from '../farming/types/FarmingTypes';
 import { ForestZone } from '../forest/ForestZone';
 import { FURNITURE_LIGHTS, FURNITURE_MATERIALS } from '../building/furniture/FurnitureCatalog';
+import { FIREPLACE_FLAME, FIREPLACE_LIGHT } from '../building/config/meshes/FireplaceGeometry';
 import { keepOwnMaterial } from '../building/TextureArrayMaterials';
 import type { ExtraLight } from '../world/NightLighting';
 import { RoofGarlands } from '../building/RoofGarlands';
 import { RoofDrips } from '../building/RoofDrips';
 import { CoastAudio, CoastState } from '../audio/CoastAudio';
-import { AmbientAudio } from '../audio/AmbientAudio';
+import { AmbientAudio, FIRE_EARSHOT } from '../audio/AmbientAudio';
 import { audioEngine } from '../audio/AudioEngine';
 import { music, type MusicWorldState } from '../audio/music/MusicDirector';
 import { caveAudio } from '../audio/CaveAudio';
@@ -330,7 +331,7 @@ export class GameEngine {
   private readonly wheatRustle = new WheatRustle();
   private prevSwimming = false;
   private prevVelY = 0;
-  private campfireTimer = 0;
+  private fireAudioTimer = 0;
   private landTimer = 0;
   /** Pause menu open: no simulation, no rendering (the last frame stays on the canvas). */
   private paused = false;
@@ -353,7 +354,7 @@ export class GameEngine {
   private readonly birdPerches: THREE.Vector3[] = [];
   /** 0..1 how much forest is around the player (number of trees within earshot). */
   private forestNear = 0;
-  private nearestCampfire: THREE.Vector3 | null = null;
+  private nearestFire: THREE.Vector3 | null = null;
   private waterTimer = 0;
   /** Where the river sound is aimed: glides after the nearest point on the river. */
   private readonly riverTarget = new THREE.Vector3();
@@ -742,6 +743,17 @@ export class GameEngine {
         () => {
           const out: ExtraLight[] = exploration ? exploration.getLights() : [];
           for (const piece of buildingManager.getAllPieces()) {
+            if (piece.type === BuildingPieceType.FURN_STONE_FIREPLACE) {
+              const pos = FIREPLACE_LIGHT.clone().applyQuaternion(piece.quaternion).add(piece.position);
+              const flame = FIREPLACE_FLAME.clone().applyQuaternion(piece.quaternion).add(piece.position);
+              const range = 3.4;
+              out.push({
+                x: pos.x, y: pos.y, z: pos.z, range, halo: 0, intensity: 1.65, color: [1, 0.48, 0.18],
+                box: buildingManager.getLightVolume(pos, range), daylight: true, flicker: true,
+                flame: { x: flame.x, y: flame.y, z: flame.z, size: 0.56, sheltered: true },
+              });
+              continue;
+            }
             const light = FURNITURE_LIGHTS[piece.type];
             if (!light) continue;
             const pos = new THREE.Vector3(piece.position.x, piece.position.y + light.yOffset, piece.position.z);
@@ -1851,7 +1863,7 @@ export class GameEngine {
     }
   }
 
-  /** Listener at the camera; ambience (rain, wind, campfire, engine) around the player. */
+  /** Listener at the camera; ambience (rain, wind, fire, engine) around the player. */
   private updateAudio(dt: number, playerPos: THREE.Vector3, ride: VehicleController | MopedController | BoatController | BulldozerController | null): void {
     const w = this.world;
     if (!w) return;
@@ -1894,11 +1906,22 @@ export class GameEngine {
     this.wheatRustle.setPosition(playerPos.x, playerPos.y - 0.5, playerPos.z);
     this.wheatRustle.update(dt, rustle.energy, rustle.hits, rustle.dry, Math.max(w.weather.rainIntensity, fields.rainWet ? 0.6 : 0));
 
-    this.campfireTimer -= dt;
-    if (this.campfireTimer <= 0) {
-      this.campfireTimer = 0.5;
-      const fire = w.props.findNearest('campfire', playerPos, 30);
-      this.nearestCampfire = fire ? fire.position.clone().setY(fire.position.y + 0.4) : null;
+    this.fireAudioTimer -= dt;
+    if (this.fireAudioTimer <= 0) {
+      this.fireAudioTimer = 0.5;
+      const listener = this.listenerPos;
+      const campfire = w.props.findNearest('campfire', listener, FIRE_EARSHOT + 0.4);
+      this.nearestFire = campfire ? campfire.position.clone().setY(campfire.position.y + 0.4) : null;
+      let nearestDistanceSq = Math.min(FIRE_EARSHOT ** 2, this.nearestFire?.distanceToSquared(listener) ?? Infinity);
+      const buildings = w.character.buildAbility?.buildingManager;
+      for (const piece of buildings?.getPiecesNear(listener, FIRE_EARSHOT + FIREPLACE_FLAME.length()) ?? []) {
+        if (piece.type !== BuildingPieceType.FURN_STONE_FIREPLACE) continue;
+        const position = FIREPLACE_FLAME.clone().applyQuaternion(piece.quaternion).add(piece.position);
+        const distanceSq = position.distanceToSquared(listener);
+        if (distanceSq >= nearestDistanceSq) continue;
+        this.nearestFire = position;
+        nearestDistanceSq = distanceSq;
+      }
     }
     // Distance to the nearest dry land: ring-sample the terrain twice a second
     this.landTimer -= dt;
@@ -1998,7 +2021,7 @@ export class GameEngine {
       night: snd.insects * weather.nightFactor * outdoors * (portal ? 1 : this.landNear),
       underRoof,
       portal,
-      campfire: this.nearestCampfire,
+      fire: this.nearestFire,
       engine: ride
         ? { position: ride.getPosition(), speedKmh: ride.speedKmh, kind: ride === w.moped ? 'scooter' : ride === w.boat ? 'boat' : 'truck' }
         : null,

@@ -24,8 +24,8 @@ export interface AmbientState {
   snow: number;
   /** True when a roof or big static collider is above the player: rain sounds muffled. */
   underRoof: boolean;
-  /** Nearest burning campfire within earshot, or null. */
-  campfire: THREE.Vector3 | null;
+  /** Nearest campfire or fireplace within earshot, or null. */
+  fire: THREE.Vector3 | null;
   /** Nearest river (a point gliding along its centre line, loudness 0..1 before falloff), or null. */
   river: { position: THREE.Vector3; loud: number } | null;
   /** Waterfalls within earshot, each at a fixed spot. */
@@ -52,8 +52,8 @@ interface WaterLoop {
   panner: PannerNode;
 }
 
-/** The campfire falls silent at this distance (m). */
-const FIRE_EARSHOT = 14;
+/** Fire crackle falls silent at this distance (m). */
+export const FIRE_EARSHOT = 14;
 
 interface CricketVoice {
   osc: OscillatorNode;
@@ -130,7 +130,7 @@ interface Crickets {
  *   becomes the dull drumming you hear indoors;
  * - wind: slow-modulated low noise for storms and snow;
  * - thunder: a delayed rumble from a random direction after each lightning flash;
- * - campfire: crackle placed at the nearest fire (a PannerNode, only while within earshot);
+ * - fire: crackle placed at the nearest fire (a PannerNode, only while within earshot);
  * - engine: a filtered sawtooth at the car whose pitch follows its speed.
  * Every loop starts lazily on the first need and only its gain/filter params change per frame.
  */
@@ -311,10 +311,10 @@ export class AmbientAudio {
       }
     }
 
-    // Campfire: the loop only exists while a fire is close enough to hear
-    if (s.campfire && s.campfire.distanceToSquared(s.listener) < FIRE_EARSHOT * FIRE_EARSHOT) {
-      if (!this.fire) this.fire = this.startFire(ctx, s.campfire);
-      if (this.fire) audioEngine.setPannerPos(this.fire.panner, s.campfire);
+    // The crackle only plays while a fire is close enough to hear.
+    if (s.fire && s.fire.distanceToSquared(s.listener) < FIRE_EARSHOT * FIRE_EARSHOT) {
+      if (!this.fire) this.fire = this.startFire(ctx, s.fire);
+      if (this.fire) audioEngine.setPannerPos(this.fire.panner, s.fire);
     } else if (this.fire) {
       this.stop(this.fire.gain, [this.fire.src], [this.fire.panner]);
       this.fire = null;

@@ -170,6 +170,8 @@ export interface FlameSpot {
   z: number;
   /** Flame height in metres. */
   size: number;
+  /** A fire inside a hearth is sheltered from wind and separated from the player. */
+  sheltered?: boolean;
 }
 
 /**
@@ -445,7 +447,7 @@ export class FlameField {
    */
   private catchFire(player: THREE.Vector3): void {
     for (const s of this.spots) {
-      if (!inFlame(player, s.x, s.y, s.z, s.size)) continue;
+      if (s.sheltered || !inFlame(player, s.x, s.y, s.z, s.size)) continue;
       fireFx.ignitePlayer('campfire');
       if (campfireTick <= 0) {
         campfireTick = CAMPFIRE_TICK;
@@ -492,8 +494,8 @@ export class FlameField {
       this.sparkList[nSparks++] = s;
     };
     for (const s of this.picked) {
-      i = this.writeFlame(i, s.x, s.y, s.z, UP, s.size, s.seed, 1, 0);
-      addSparks(s.x, s.y, s.z, s.size);
+      i = this.writeFlame(i, s.x, s.y, s.z, UP, s.size, s.seed, 1, s.sheltered ? MODE_STILL : 0);
+      if (!s.sheltered) addSparks(s.x, s.y, s.z, s.size);
     }
 
     const far2 = FAR * FAR;

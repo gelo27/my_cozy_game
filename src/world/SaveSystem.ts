@@ -201,6 +201,7 @@ function isBuildingSave(value: unknown): boolean {
   if (metadata.totalPieces !== value.pieces.length) return false;
   if (metadata.roofStyle !== undefined && typeof metadata.roofStyle !== 'string') return false;
   if (metadata.stairLayoutVersion !== undefined && metadata.stairLayoutVersion !== 2) return false;
+  if (metadata.fireplaceLayoutVersion !== undefined && metadata.fireplaceLayoutVersion !== 2) return false;
   if (!value.pieces.every(isSavedPiece)) return false;
   if (value.wallPainting !== undefined &&
       (!isRecord(value.wallPainting) || !Object.values(value.wallPainting).every((v) => typeof v === 'string'))) return false;

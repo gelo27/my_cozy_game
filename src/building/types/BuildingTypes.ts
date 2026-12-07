@@ -527,6 +527,7 @@ export interface BuildingSceneExportData {
     totalPieces: number;
     customizedCells: number;
     stairLayoutVersion?: 2;
+    fireplaceLayoutVersion?: 2;
     /** Scene-wide roof style of older saves; roofs now carry their own */
     roofStyle?: string;
     confirmed: boolean;

@@ -456,7 +456,7 @@ const PIECE_ITEMS: PieceItemConfig[] = [
 
   // Furniture
   { type: BuildingPieceType.ROOF_STONE_CHIMNEY, category: PieceCategory.ROOFS, icon: <BrickWall className="w-5 h-5" />, dimBadge: '0.9×0.8 м' },
-  { type: BuildingPieceType.FURN_STONE_FIREPLACE, category: PieceCategory.FURNITURE, icon: <Flame className="w-5 h-5" />, dimBadge: '1.9×1.9 м' },
+  { type: BuildingPieceType.FURN_STONE_FIREPLACE, category: PieceCategory.FURNITURE, icon: <Flame className="w-5 h-5" />, dimBadge: '1.66×1.64 м' },
   { type: BuildingPieceType.FURN_DINING_TABLE, category: PieceCategory.FURNITURE, icon: <Table2 className="w-5 h-5" />, dimBadge: '1.6×0.9м' },
   { type: BuildingPieceType.FURN_COFFEE_TABLE, category: PieceCategory.FURNITURE, icon: <Table2 className="w-4 h-4" />, dimBadge: '1.0×0.6м' },
   { type: BuildingPieceType.FURN_WOOD_CHAIR, category: PieceCategory.FURNITURE, icon: <Armchair className="w-4 h-4" />, dimBadge: 'Стілець' },

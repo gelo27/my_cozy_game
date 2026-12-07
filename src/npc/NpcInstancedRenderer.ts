@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { CharacterModel } from '../character/CharacterModel';
+import { applyFaceShader, isFaceNear, type FaceAnimation } from '../character/FaceAnimation';
 import type { NpcAtlasRegion, NpcRenderPart } from '../character/NpcAppearance';
 import type { WorkerNPC } from './WorkerNPC';
 
@@ -15,6 +16,7 @@ class NpcMeshBatch {
     source: THREE.MeshLambertMaterial,
     private readonly map: THREE.Texture | null,
     private readonly usesAtlas: boolean,
+    private readonly faceTexture: THREE.Texture | undefined,
     capacity: number,
   ) {
     this.material = source.clone();
@@ -28,18 +30,20 @@ class NpcMeshBatch {
         );
       };
     }
+    if (faceTexture) applyFaceShader(this.material, faceTexture);
     this.mesh = this.createMesh(capacity);
   }
 
-  public matches(source: THREE.MeshLambertMaterial, map: THREE.Texture | null, usesAtlas: boolean): boolean {
+  public matches(source: THREE.MeshLambertMaterial, map: THREE.Texture | null, usesAtlas: boolean,
+    faceTexture: THREE.Texture | undefined): boolean {
     const material = this.material;
-    return this.map === map && this.usesAtlas === usesAtlas &&
+    return this.map === map && this.usesAtlas === usesAtlas && this.faceTexture === faceTexture &&
       material.side === source.side && material.vertexColors === source.vertexColors &&
       material.alphaTest === source.alphaTest && material.fog === source.fog &&
       material.alphaToCoverage === source.alphaToCoverage && material.toneMapped === source.toneMapped;
   }
 
-  public append(matrix: THREE.Matrix4, color: THREE.Color, atlas: NpcAtlasRegion | undefined): void {
+  public append(matrix: THREE.Matrix4, color: THREE.Color, atlas: NpcAtlasRegion | undefined, faceFrame: number): void {
     const index = this.mesh.count;
     if (index === this.mesh.instanceMatrix.count) this.grow();
     this.mesh.setMatrixAt(index, matrix);
@@ -48,6 +52,7 @@ class NpcMeshBatch {
       const uv = atlas?.uv ?? IDENTITY_UV;
       this.mesh.geometry.getAttribute('npcAtlasRegion').setXYZW(index, uv.x, uv.y, uv.z, uv.w);
     }
+    if (this.faceTexture) this.mesh.geometry.getAttribute('characterFaceFrame').setX(index, faceFrame);
     this.mesh.count++;
   }
 
@@ -59,6 +64,7 @@ class NpcMeshBatch {
     this.upload(mesh.instanceMatrix, mesh.count);
     if (mesh.instanceColor) this.upload(mesh.instanceColor, mesh.count);
     if (this.usesAtlas) this.upload(mesh.geometry.getAttribute('npcAtlasRegion') as THREE.InstancedBufferAttribute, mesh.count);
+    if (this.faceTexture) this.upload(mesh.geometry.getAttribute('characterFaceFrame') as THREE.InstancedBufferAttribute, mesh.count);
   }
 
   public dispose(): void {
@@ -73,9 +79,12 @@ class NpcMeshBatch {
   }
 
   private createMesh(capacity: number): THREE.InstancedMesh {
-    const geometry = this.usesAtlas ? this.geometry.clone() : this.geometry;
+    const geometry = this.usesAtlas || this.faceTexture ? this.geometry.clone() : this.geometry;
     if (this.usesAtlas) geometry.setAttribute('npcAtlasRegion', new THREE.InstancedBufferAttribute(
       new Float32Array(capacity * 4), 4,
+    ).setUsage(THREE.DynamicDrawUsage));
+    if (this.faceTexture) geometry.setAttribute('characterFaceFrame', new THREE.InstancedBufferAttribute(
+      new Float32Array(capacity), 1,
     ).setUsage(THREE.DynamicDrawUsage));
     const mesh = new THREE.InstancedMesh(geometry, this.material, capacity);
     mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
@@ -101,13 +110,16 @@ class NpcMeshBatch {
     if (this.usesAtlas) this.mesh.geometry.getAttribute('npcAtlasRegion').array.set(
       old.geometry.getAttribute('npcAtlasRegion').array,
     );
+    if (this.faceTexture) this.mesh.geometry.getAttribute('characterFaceFrame').array.set(
+      old.geometry.getAttribute('characterFaceFrame').array,
+    );
     this.disposeMesh(old);
   }
 
   private disposeMesh(mesh: THREE.InstancedMesh): void {
     mesh.removeFromParent();
     mesh.dispose();
-    if (this.usesAtlas) mesh.geometry.dispose();
+    if (this.usesAtlas || this.faceTexture) mesh.geometry.dispose();
   }
 }
 
@@ -121,12 +133,14 @@ export class NpcInstancedRenderer {
   private readonly viewProjection = new THREE.Matrix4();
   private readonly bounds = new THREE.Sphere();
   private renderDepth = 0;
+  private frameTime = 0;
 
   constructor(private readonly scene: THREE.Scene, private readonly capacity: number) {}
 
   public prepare(camera: THREE.Camera, companion: CharacterModel | undefined,
     workers: readonly Pick<WorkerNPC, 'model' | 'renderLabels'>[] = [], workerDistanceSq = Infinity): void {
     if (this.renderDepth++ > 0) return;
+    this.frameTime = performance.now();
     this.viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     this.frustum.setFromProjectionMatrix(this.viewProjection, camera.coordinateSystem, camera.reversedDepth);
     this.cameraPosition.setFromMatrixPosition(camera.matrixWorld);
@@ -170,10 +184,11 @@ export class NpcInstancedRenderer {
 
   private appendModel(model: CharacterModel, camera: THREE.Camera): void {
     if (!model.group.visible) return;
-    for (const part of model.npcRenderParts) this.appendPart(part, camera);
+    const detailed = isFaceNear(model.group.position.distanceToSquared(this.cameraPosition));
+    for (const part of model.npcRenderParts) this.appendPart(part, camera, model.faceAnimation, detailed);
   }
 
-  private appendPart({ mesh, atlas }: NpcRenderPart, camera: THREE.Camera): void {
+  private appendPart({ mesh, atlas, face }: NpcRenderPart, camera: THREE.Camera, animation: FaceAnimation, detailed: boolean): void {
     if (!mesh.layers.test(camera.layers) || !this.isVisibleInScene(mesh)) return;
     const material = mesh.material;
     if (!(material instanceof THREE.MeshLambertMaterial) || !material.visible || material.transparent ||
@@ -183,7 +198,7 @@ export class NpcInstancedRenderer {
       material.lightMap || material.aoMap || material.specularMap || material.emissiveMap || material.alphaMap ||
       material.bumpMap || material.normalMap || material.displacementMap || material.envMap ||
       material.emissive.r || material.emissive.g || material.emissive.b ||
-      material.onBeforeCompile !== THREE.Material.prototype.onBeforeCompile ||
+      material.onBeforeCompile !== (face?.batchableHook ?? THREE.Material.prototype.onBeforeCompile) ||
       mesh.castShadow || mesh.receiveShadow || mesh.renderOrder !== 0 ||
       (mesh as THREE.SkinnedMesh).isSkinnedMesh || (mesh as THREE.InstancedMesh).isInstancedMesh ||
       mesh.morphTargetInfluences || mesh.matrixWorld.determinant() <= 0) return;
@@ -200,12 +215,12 @@ export class NpcInstancedRenderer {
     const map = atlas?.texture ?? material.map;
     let groups = this.batches.get(geometry);
     if (!groups) this.batches.set(geometry, groups = []);
-    let batch = groups.find((group) => group.matches(material, map, !!atlas));
+    let batch = groups.find((group) => group.matches(material, map, !!atlas, face?.texture));
     if (!batch) {
-      batch = new NpcMeshBatch(this.scene, geometry, material, map, !!atlas, this.capacity);
+      batch = new NpcMeshBatch(this.scene, geometry, material, map, !!atlas, face?.texture, this.capacity);
       groups.push(batch);
     }
-    batch.append(mesh.matrixWorld, material.color, atlas);
+    batch.append(mesh.matrixWorld, material.color, atlas, face ? animation.frameAt(this.frameTime, detailed) : 0);
     this.hideSource(mesh);
   }
 

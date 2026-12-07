@@ -4,6 +4,7 @@ import { BuildingPieceType, BuildingSceneExportData, BuiltPiece, SavedPieceData,
 import { isProceduralRoofPiece } from './config/BuildingPiecesConfig';
 import { MODULE_SIZE } from './config/BuildingConstants';
 import { stairFlight, stairRailing } from './config/StairDimensions';
+import { FIREPLACE_BASE_SHIFT } from './config/meshes/FireplaceGeometry';
 import { normalizeRoofStyle } from './ProceduralRoofSystem';
 import { normalizeRoofAtticFinish } from './WallpaperCatalog';
 import { sanitizeDormers } from './RoofDormers';
@@ -112,6 +113,7 @@ export function exportBuildingScene(
       totalPieces: savedPieces.length,
       customizedCells: customizedCellsCount,
       stairLayoutVersion: 2,
+      fireplaceLayoutVersion: 2,
       confirmed: buildingManager.getUnconfirmedWallCount() === 0 &&
                  buildingManager.getUnconfirmedFloorCount() === 0 &&
                  buildingManager.getUnconfirmedFoundationCount() === 0,
@@ -235,6 +237,7 @@ export function parseBuildingSceneJson(jsonContent: string | object): BuildingSc
       totalPieces: normalizedPieces.length,
       customizedCells: parsed.wallPainting ? Object.keys(parsed.wallPainting).length : 0,
       stairLayoutVersion: parsed.metadata?.stairLayoutVersion === 2 ? 2 : undefined,
+      fireplaceLayoutVersion: parsed.metadata?.fireplaceLayoutVersion === 2 ? 2 : undefined,
       roofStyle: typeof parsed.metadata?.roofStyle === 'string' ? parsed.metadata.roofStyle : undefined,
       confirmed: parsed.metadata?.confirmed ?? true,
     },
@@ -286,6 +289,11 @@ export function importBuildingScene(
           const shift = new THREE.Vector3(0, 0, (oldRun - flight.run) / 2);
           pos.add(shift.applyQuaternion(quat.clone().normalize()));
         }
+      }
+
+      if (pieceData.type === BuildingPieceType.FURN_STONE_FIREPLACE && data.metadata.fireplaceLayoutVersion !== 2) {
+        // Older scenes stored the centre of a taller mesh. Keep its base on the floor.
+        pos.sub(new THREE.Vector3(0, FIREPLACE_BASE_SHIFT, 0).applyQuaternion(quat.clone().normalize()));
       }
 
       const piece = buildingManager.placePiece(pieceData.type, pos, quat, pieceData.id, true, true);

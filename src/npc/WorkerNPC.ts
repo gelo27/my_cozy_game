@@ -916,6 +916,7 @@ export class WorkerNPC extends NPCAgent {
     g.rotation.x = -Math.PI / 2;
     this.zzz.visible = true;
     this.tag.sprite.visible = false;
+    this.model.faceAnimation.asleep = true;
     this.sleepPoseTime = 0;
   }
 
@@ -925,6 +926,7 @@ export class WorkerNPC extends NPCAgent {
     this.napping = false;
     this.model.group.rotation.x = 0;
     this.zzz.visible = false;
+    this.model.faceAnimation.asleep = false;
     if (this.sleepingInBed && this.bed) this.placeAt(this.bed.stand);
     this.sleepingInBed = false;
     this.target = null;

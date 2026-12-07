@@ -430,6 +430,7 @@ export class GameplayManager {
 
   /** Takes hearts; out of them the player faints and wakes at the bed. Returns true on fainting. */
   private takeDamage(halves: number): boolean {
+    if (halves > 0 && playerHealth.halves > 0) this.character.model.faceAnimation.hurt(performance.now());
     if (!playerHealth.damage(halves)) return false;
     this.onNotify(t('health.fainted'), 'warning');
     fireFx.douse();

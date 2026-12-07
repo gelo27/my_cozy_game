@@ -1,4 +1,5 @@
 import type * as THREE from 'three';
+import type { FaceRenderData } from './FaceAnimation';
 
 export interface NpcAtlasRegion {
   readonly texture: THREE.Texture;
@@ -9,4 +10,5 @@ export interface NpcAtlasRegion {
 export interface NpcRenderPart {
   readonly mesh: THREE.Mesh;
   atlas?: NpcAtlasRegion;
+  face?: FaceRenderData;
 }

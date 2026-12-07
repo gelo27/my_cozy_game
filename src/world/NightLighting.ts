@@ -371,8 +371,10 @@ export interface ExtraLight {
   box?: THREE.Box3 | null;
   /** Furniture lamps can also light their house in daylight. */
   furniture?: boolean;
-  /** A visible animated flame at this light (torches): base height and flame height in metres. */
-  flame?: { y: number; size: number };
+  /** Visible flame. Its base may be offset from the centre of the light. */
+  flame?: Omit<FlameSpot, 'x' | 'z'> & Partial<Pick<FlameSpot, 'x' | 'z'>>;
+  /** Daytime light regardless of room occupancy. */
+  daylight?: boolean;
 }
 
 const byDistance = (a: { d: number }, b: { d: number }): number => a.d - b.d;
@@ -391,6 +393,7 @@ interface LightSource {
   seed: number;
   box: THREE.Box3 | null;
   furniture: boolean;
+  daylight?: boolean;
   /** Steady and outside any room: its light on the ground is baked (GroundLight). */
   baked: boolean;
   facade?: boolean;
@@ -433,6 +436,7 @@ export class NightLighting {
   private selectTimer = 0;
   private occupancyTimer = 0;
   private occupiedRoom: InteriorRoom | null = null;
+  private roomLampsOn = false;
   private missedRoomSample = false;
   private readonly daySources = new Set<LightSource>();
   /** Wanted sources (nearest that can reach the view), refreshed a few times per second. */
@@ -796,16 +800,17 @@ export class NightLighting {
     }
     const roomChanged = room !== this.occupiedRoom;
     if (!roomChanged && !rebuild) return null;
-    const hadDayLights = this.daySources.size > 0;
+    const hadDayLights = this.roomLampsOn;
+    this.roomLampsOn = false;
     this.occupiedRoom = room;
     this.daySources.clear();
-    if (room) {
-      for (const source of this.sources) {
-        if (source.furniture && interiors.roomInHouseAt(room.houseKey, source.pos) === room) this.daySources.add(source);
-      }
+    for (const source of this.sources) {
+      const roomLamp = room !== null && source.furniture && interiors.roomInHouseAt(room.houseKey, source.pos) === room;
+      if (source.daylight || roomLamp) this.daySources.add(source);
+      this.roomLampsOn ||= roomLamp;
     }
     this.selectTimer = 0;
-    const hasDayLights = this.daySources.size > 0;
+    const hasDayLights = this.roomLampsOn;
     if (hasDayLights !== hadDayLights || (roomChanged && hasDayLights)) return hasDayLights;
     return null;
   }
@@ -882,7 +887,7 @@ export class NightLighting {
     }
     for (const l of this.extraProvider?.() ?? []) {
       const pos = new THREE.Vector3(l.x, l.y, l.z);
-      if (l.flame) flames.push({ x: l.x, y: l.flame.y, z: l.z, size: l.flame.size });
+      if (l.flame) flames.push({ ...l.flame, x: l.flame.x ?? l.x, z: l.flame.z ?? l.z });
       const color = l.color ? new THREE.Color(...l.color) : LAMP_COLOR.clone();
       this.sources.push({
         pos,
@@ -892,9 +897,10 @@ export class NightLighting {
         seed: Math.random(),
         box: l.box ?? null,
         furniture: l.furniture ?? false,
+        daylight: l.daylight,
         baked: !l.flicker && !l.box,
       });
-      if (h < MAX_HALOS) {
+      if (l.halo > 0 && h < MAX_HALOS) {
         this.haloPos.set([pos.x, pos.y, pos.z], h * 3);
         this.haloSizePulse[h * 2] = l.halo;
         this.haloSizePulse[h * 2 + 1] = l.flicker ? 1 : 0;

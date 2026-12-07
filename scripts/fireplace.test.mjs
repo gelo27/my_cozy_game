@@ -41,14 +41,16 @@ after(async () => {
   delete globalThis.Path2D;
 });
 
-test('fireplace and chimney use cached, bounded meshes with at most two material groups', () => {
+test('fireplace and chimney use cached, bounded meshes with a single material', () => {
   const { FURN_STONE_FIREPLACE: fireplace, ROOF_STONE_CHIMNEY: chimney } = types;
-  for (const [type, groups] of [[fireplace, 2], [chimney, 1]]) {
+  for (const [type, triangleLimit] of [[fireplace, 200], [chimney, 4000]]) {
     const template = config.getPieceMeshTemplate(type);
     assert.equal(template, config.getPieceMeshTemplate(type));
-    assert.equal(template.geometry.groups.length, groups);
-    assert.equal(template.materials.length, groups);
-    assert.ok(template.geometry.getAttribute('position').count / 3 < 4000);
+    assert.equal(template.geometry.groups.length, 1);
+    assert.equal(template.materials.length, 1);
+    assert.ok(template.materials[0].map);
+    const triangles = (template.geometry.index?.count ?? template.geometry.getAttribute('position').count) / 3;
+    assert.ok(triangles < triangleLimit, `${type}: ${triangles} triangles`);
     const size = template.boundingBox.getSize(new Vector3());
     assert.ok(size.distanceTo(config.BUILDING_PIECES[type].dimensions) < 1e-5, `${type} bounds: ${size.toArray()}`);
   }
@@ -104,6 +106,12 @@ test('build previews place on the intended surfaces and chimney stays vertical o
       assert.ok(restored.position.distanceTo(piece.position) < 0.002);
       assert.equal(restored.staticBody.numColliders(), 1);
     }
+    const legacy = structuredClone(saved);
+    delete legacy.metadata.fireplaceLayoutVersion;
+    legacy.pieces.find((piece) => piece.id === fireplacePiece.id).position[1] += 0.14;
+    assert.ok(serialization.importBuildingScene(manager, legacy).success);
+    const restoredFireplace = manager.getAllPieces().find((piece) => piece.id === fireplacePiece.id);
+    assert.ok(Math.abs(restoredFireplace.worldBoundingBox.min.y - floor.worldBoundingBox.max.y) < 0.001);
   } finally {
     manager.dispose();
     physics.dispose();
