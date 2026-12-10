@@ -129,7 +129,8 @@ export interface FadeRange {
 export const TREE_FADE_RANGE: FadeRange = { value: new THREE.Vector2(200, 240) };
 export const BUSH_FADE_RANGE: FadeRange = { value: new THREE.Vector2(112, 130) };
 
-const distanceTwins = new Map<THREE.Material, THREE.Material>();
+// Trees and bushes share an atlas material but fade at different distances.
+const distanceTwins = new WeakMap<FadeRange, WeakMap<THREE.Material, THREE.Material>>();
 const chunkTwins = new Map<THREE.Material, THREE.Material>();
 
 function injectDistanceMask(shader: THREE.WebGLProgramParametersWithUniforms): void {
@@ -172,7 +173,9 @@ export function acquireChunkDither(base: THREE.Material): THREE.Material {
  * Twins of materials that share a program (every field crop) share one program too.
  */
 export function acquireDistanceDither(base: THREE.Material, range: FadeRange): THREE.Material {
-  let m = distanceTwins.get(base);
+  let twins = distanceTwins.get(range);
+  if (!twins) distanceTwins.set(range, twins = new WeakMap());
+  let m = twins.get(base);
   if (m) return m;
   m = base.clone();
   m.onBeforeCompile = (shader, renderer) => {
@@ -199,6 +202,6 @@ export function acquireDistanceDither(base: THREE.Material, range: FadeRange): T
   const key = base.customProgramCacheKey();
   m.customProgramCacheKey = () => `dist-dither-${key}`;
   inheritVertexLightingQuality(base, m);
-  distanceTwins.set(base, m);
+  twins.set(base, m);
   return m;
 }

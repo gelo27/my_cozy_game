@@ -1,22 +1,26 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Pencil, Play, Square } from 'lucide-react';
-import { NPC_PHRASES, type NpcPhrase, type NpcVoice } from '../../audio/NpcVoice';
+import { getNpcSpeechLanguage, NPC_GAME_VOICE_STYLE, NPC_PHRASES, type NpcPhrase, type NpcVoice } from '../../audio/NpcVoice';
+import { defaultNpcDelivery, getNpcDelivery, NPC_INTENT_LABELS, setNpcDelivery, type NpcDelivery } from '../../audio/voices/NpcDelivery';
 import { defaultStressText, getStressOverride, setStressText } from '../../audio/voices/NpcStress';
 import { STRESS_MARK, stripStress, stressVowels } from '../../audio/voices/npc-stress.mjs';
-import { onUserSettingsChange, updateUserSettings, userSettings, type NpcVoiceStyle } from '../../config/userSettings';
-import { getLang, LANGS, type Lang } from '../../i18n/i18n';
-import { chip, Section } from './EditorWidgets';
+import type { NpcSpeechLanguage, NpcVoiceStyle } from '../../config/userSettings';
+import { LANGS } from '../../i18n/i18n';
+import { chip, Section, Slider } from './EditorWidgets';
 
 const phrases = Object.keys(NPC_PHRASES) as NpcPhrase[];
+const languages = [...LANGS, { id: 'ru', label: 'RU' }] as const;
 const styles: { id: NpcVoiceStyle; label: string }[] = [
-  { id: 'modern', label: 'Формантний v4' },
+  { id: 'modern', label: 'Студія мовлення' },
   { id: 'classic', label: 'Попередній' },
-  { id: 'chipmunk', label: 'Бурундук' },
+  { id: 'chipmunk', label: 'Бурундук · Voice Studio' },
 ];
 
-function StressEditor({ phrase, language, onChange }: { phrase: NpcPhrase; language: Lang; onChange(): void }) {
+function PhraseEditor({ phrase, language, onChange }: { phrase: NpcPhrase; language: NpcSpeechLanguage; onChange(): void }) {
   const original = defaultStressText(phrase, language);
+  const defaultDelivery = defaultNpcDelivery(phrase);
   const [text, setText] = useState(() => getStressOverride(phrase, language) ?? original);
+  const [delivery, setDelivery] = useState(() => getNpcDelivery(phrase, language));
   const parts = [...text.matchAll(/[\p{L}\u0301'’]+|[^\p{L}\u0301'’]+/gu)];
 
   function apply(next: string) {
@@ -25,8 +29,39 @@ function StressEditor({ phrase, language, onChange }: { phrase: NpcPhrase; langu
     setText(next);
   }
 
+  function applyDelivery(next: NpcDelivery) {
+    onChange();
+    setNpcDelivery(phrase, language, next);
+    setDelivery(next);
+  }
+
   return (
     <div className="mb-1 rounded-lg bg-black/20 p-2 text-xs">
+      <fieldset className="mb-2 space-y-2 border-b border-white/10 pb-2">
+        <legend className="mb-1 font-semibold text-zinc-200">Намір та інтонація</legend>
+        <label className="flex items-center justify-between gap-2 text-zinc-400">
+          <span>Намір репліки</span>
+          <select
+            value={delivery.intent}
+            onChange={(e) => applyDelivery({ ...delivery, intent: e.currentTarget.value as NpcDelivery['intent'] })}
+            className="min-h-8 min-w-0 rounded border border-white/10 bg-zinc-900 px-1.5 text-zinc-100"
+          >
+            {Object.entries(NPC_INTENT_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select>
+        </label>
+        <Slider
+          label="Виразність інтонації"
+          value={delivery.intonation}
+          min={0}
+          max={2}
+          step={0.05}
+          fmt={(value) => `${Math.round(value * 100)}%`}
+          onChange={(intonation) => applyDelivery({ ...delivery, intonation })}
+        />
+        {(delivery.intent !== defaultDelivery.intent || delivery.intonation !== defaultDelivery.intonation) && (
+          <button type="button" className={chip(false)} onClick={() => applyDelivery(defaultDelivery)}>Скинути намір та інтонацію</button>
+        )}
+      </fieldset>
       <p className="mb-1 text-zinc-400">Натисни на голосну, щоб поставити або зняти наголос.</p>
       <div className="flex flex-wrap items-center whitespace-pre-wrap">
         {parts.map(({ 0: part, index }) => {
@@ -61,9 +96,8 @@ function StressEditor({ phrase, language, onChange }: { phrase: NpcPhrase; langu
 }
 
 export function NpcVoicePanel({ voice }: { voice: NpcVoice }) {
-  const [language, setLanguage] = useState<Lang>(getLang);
-  const activeStyle = useSyncExternalStore(onUserSettingsChange, () => userSettings.npcVoiceStyle);
-  const [style, setStyle] = useState(activeStyle);
+  const [language, setLanguage] = useState(getNpcSpeechLanguage);
+  const [style, setStyle] = useState<NpcVoiceStyle>(NPC_GAME_VOICE_STYLE);
   const [editing, setEditing] = useState<NpcPhrase | null>(null);
   const [failed, setFailed] = useState(false);
   const request = useRef(0);
@@ -88,7 +122,7 @@ export function NpcVoicePanel({ voice }: { voice: NpcVoice }) {
   return (
     <Section title="Репліки NPC">
       <div className="mb-2 flex items-center gap-1" aria-label="Мова озвучки">
-        {LANGS.map(({ id, label }) => (
+        {languages.map(({ id, label }) => (
           <button key={id} className={chip(language === id)} aria-pressed={language === id} onClick={() => {
             stop();
             setFailed(false);
@@ -109,13 +143,6 @@ export function NpcVoicePanel({ voice }: { voice: NpcVoice }) {
           }}>{label}</button>
         ))}
       </div>
-      {activeStyle === style ? (
-        <p className="px-2 text-xs text-zinc-400">Цей голос використовується в грі.</p>
-      ) : (
-        <button className={`${chip(false)} self-start`} onClick={() => {
-          updateUserSettings({ npcVoiceStyle: style });
-        }}>Застосувати голос у грі</button>
-      )}
       <ul className="space-y-1">
         {phrases.map((phrase) => (
           <li key={phrase}>
@@ -127,14 +154,14 @@ export function NpcVoicePanel({ voice }: { voice: NpcVoice }) {
               {style !== 'classic' && (
                 <button
                   className={chip(editing === phrase)}
-                  aria-label={`Змінити наголос у фразі «${NPC_PHRASES[phrase][language]}»`}
+                  aria-label={`Налаштувати репліку «${NPC_PHRASES[phrase][language]}»`}
                   aria-expanded={editing === phrase}
                   onClick={() => setEditing(editing === phrase ? null : phrase)}
                 ><Pencil className="h-3.5 w-3.5" /></button>
               )}
             </div>
             {style !== 'classic' && editing === phrase && (
-              <StressEditor key={language} phrase={phrase} language={language} onChange={() => {
+              <PhraseEditor key={language} phrase={phrase} language={language} onChange={() => {
                 stop();
                 setFailed(false);
               }} />

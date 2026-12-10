@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Sparkles, Droplet, Wheat, Sprout, Axe, Pickaxe, Coffee, Zap, Utensils, X } from 'lucide-react';
+import { ArrowLeft, Sparkles, Droplet, Wheat, Sprout, Axe, Pickaxe, Coffee, Music2, Square, Zap, Utensils, X } from 'lucide-react';
+import { NPC_SONGS, type NpcSongId } from '../../audio/voices/npcSongs';
 import { GameplayManager } from '../../gameplay/GameplayManager';
 import { WORKER_ROLES, WorkerRole } from '../../npc/TaskBoard';
 import { t, useLang } from '../../i18n/i18n';
@@ -26,7 +27,9 @@ const ROLE_LABEL: Record<WorkerRole, TKey> = {
 
 /** The menu closes when the player walks this far from where it was opened (m). */
 const CLOSE_DIST = 3;
-const N = WORKER_ROLES.length;
+const OPTIONS = [...WORKER_ROLES, 'sing'] as const;
+const SONG_IDS = Object.keys(NPC_SONGS) as NpcSongId[];
+const N = OPTIONS.length;
 const STEP = (Math.PI * 2) / N;
 
 /** SVG path of one ring sector (angles from 12 o'clock, clockwise). */
@@ -43,31 +46,45 @@ interface Snap {
   energy: number;
   food: number;
   doing: string;
+  singing: boolean;
 }
 
 /**
  * Radial job menu for a farmhand (E next to one). Works the same with a mouse and a finger:
- * point / drag towards a sector and click / release, or tap it; 1-7 pick by number; a tap
+ * point / drag towards a sector and click / release, or tap it; 1-8 pick by number; a tap
  * outside the ring, the centre button, right click or Esc closes it.
  */
 export const WorkerRadialMenu: React.FC<{ gameplay: GameplayManager }> = ({ gameplay }) => {
   useLang();
   const ringRef = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<number | null>(null);
+  const [showSongs, setShowSongs] = useState(false);
   const pressed = useRef(false);
 
   const read = (): Snap | null => {
     const w = gameplay.menuWorker;
     const crew = gameplay.workers;
     if (!w || !crew) return null;
-    return { name: w.name, role: w.role, energy: Math.round(w.energy), food: Math.round(w.food), doing: crew.doingText(w) };
+    return {
+      name: w.name, role: w.role, energy: Math.round(w.energy), food: Math.round(w.food),
+      doing: w.singing ? t('workers.singing', { song: NPC_SONGS[w.singing] }) : crew.doingText(w),
+      singing: w.singing !== null,
+    };
   };
   const [snap, setSnap] = useState(read);
 
   const close = () => gameplay.openPanel(null);
   const pick = (i: number) => {
     const w = gameplay.menuWorker;
-    if (w) gameplay.setWorkerRole(w, WORKER_ROLES[i]);
+    const option = OPTIONS[i];
+    if (option === 'sing') {
+      if (w?.singing) gameplay.setWorkerSong(null);
+      else if (w) {
+        pressed.current = false;
+        setHover(null);
+        setShowSongs(true);
+      }
+    } else if (w && option) gameplay.setWorkerRole(w, option);
   };
 
   // Live worker stats; closes once the worker is gone or the player walks off (the worker itself
@@ -85,19 +102,22 @@ export const WorkerRadialMenu: React.FC<{ gameplay: GameplayManager }> = ({ game
     return () => window.clearInterval(id);
   }, [gameplay]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 1-7 pick a job (the hotbar leaves the number keys alone while a panel is open)
+  // The hotbar leaves the number keys alone while a panel is open.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const n = Number(e.key);
-      if (Number.isInteger(n) && n >= 1 && n <= N && !e.ctrlKey && !e.metaKey) {
+      const count = showSongs ? SONG_IDS.length : N;
+      if (Number.isInteger(n) && n >= 1 && n <= count && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         e.stopImmediatePropagation();
-        pick(n - 1);
+        if (e.repeat) return;
+        if (showSongs) gameplay.setWorkerSong(SONG_IDS[n - 1]);
+        else pick(n - 1);
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [gameplay]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [gameplay, showSongs]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** Sector under the pointer: by direction from the centre, beyond a small dead zone. */
   const sectorAt = (x: number, y: number): { i: number | null; outside: boolean } => {
@@ -138,8 +158,41 @@ export const WorkerRadialMenu: React.FC<{ gameplay: GameplayManager }> = ({ game
 
   if (!snap) return null;
 
+  if (showSongs) {
+    return (
+      <div
+        className="absolute inset-0 z-[42] flex items-center justify-center bg-black/25 pointer-events-auto"
+        onClick={(e) => { if (e.target === e.currentTarget) close(); }}
+        onContextMenu={(e) => { e.preventDefault(); close(); }}
+      >
+        <section aria-label={t('workers.chooseSong')} className="w-[min(86vw,300px)] rounded-2xl border-2 border-[#e9dcc3] bg-[#fffaf0] p-4 text-[#4a3b2a] shadow-xl">
+          <h2 className="mb-3 text-center text-sm font-extrabold">{t('workers.chooseSong')}</h2>
+          <div className="space-y-2">
+            {SONG_IDS.map((id, index) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => gameplay.setWorkerSong(id)}
+                className="flex min-h-11 w-full items-center gap-2 rounded-xl border border-[#e9dcc3] px-3 text-left text-sm font-bold hover:bg-[#e8d4ad]"
+              >
+                <Music2 className="h-4 w-4 shrink-0" />
+                <span className="flex-1" lang="ru">{NPC_SONGS[id]}</span>
+                <kbd className="hidden text-xs text-[#8a7556] [@media(hover:hover)]:block">{index + 1}</kbd>
+              </button>
+            ))}
+          </div>
+          <button type="button" onClick={() => setShowSongs(false)} className="mt-3 flex min-h-9 items-center gap-2 rounded-lg px-2 text-xs font-bold hover:bg-[#e8d4ad]">
+            <ArrowLeft className="h-4 w-4" />
+            {t('workers.backToActions')}
+          </button>
+        </section>
+      </div>
+    );
+  }
+
   const current = WORKER_ROLES.indexOf(snap.role);
   const shown = hover ?? current;
+  const songLabel = snap.singing ? 'workers.stopSong' : 'workers.sing';
   const R_OUT = 100;
   const R_IN = 44;
 
@@ -161,9 +214,9 @@ export const WorkerRadialMenu: React.FC<{ gameplay: GameplayManager }> = ({ game
     >
       <div ref={ringRef} className="relative w-[min(82vw,340px)] aspect-square">
         <svg viewBox="-110 -110 220 220" className="absolute inset-0 w-full h-full drop-shadow-[0_8px_24px_rgba(60,40,10,0.35)]">
-          {WORKER_ROLES.map((r, i) => {
+          {OPTIONS.map((r, i) => {
             const hot = i === hover;
-            const on = i === current;
+            const on = i === current || (r === 'sing' && snap.singing);
             return (
               <path
                 key={r}
@@ -178,8 +231,8 @@ export const WorkerRadialMenu: React.FC<{ gameplay: GameplayManager }> = ({ game
         </svg>
 
         {/* Icons + labels on the sectors */}
-        {WORKER_ROLES.map((r, i) => {
-          const Icon = ROLE_ICON[r];
+        {OPTIONS.map((r, i) => {
+          const Icon = r === 'sing' ? (snap.singing ? Square : Music2) : ROLE_ICON[r];
           const a = i * STEP;
           const rr = ((R_IN + R_OUT) / 2 / 220) * 100; // % of the box
           const hot = i === hover;
@@ -192,7 +245,7 @@ export const WorkerRadialMenu: React.FC<{ gameplay: GameplayManager }> = ({ game
               style={{ left: `${50 + Math.sin(a) * rr}%`, top: `${50 - Math.cos(a) * rr}%` }}
             >
               <Icon className="w-6 h-6 sm:w-7 sm:h-7" />
-              <span className="text-[11px] sm:text-xs font-bold leading-none whitespace-nowrap">{t(ROLE_LABEL[r])}</span>
+              <span className="text-[11px] sm:text-xs font-bold leading-none whitespace-nowrap">{t(r === 'sing' ? songLabel : ROLE_LABEL[r])}</span>
               <span className={`text-[9px] font-black leading-none hidden [@media(hover:hover)]:block ${hot ? 'text-white/70' : 'text-[#a08a68]'}`}>{i + 1}</span>
             </div>
           );
@@ -210,7 +263,7 @@ export const WorkerRadialMenu: React.FC<{ gameplay: GameplayManager }> = ({ game
           aria-label="close"
         >
           <span className="text-[13px] sm:text-sm font-extrabold leading-tight truncate max-w-full">{snap.name}</span>
-          <span className="text-[10px] font-bold text-amber-700 leading-tight truncate max-w-full">{t(ROLE_LABEL[WORKER_ROLES[shown]])}</span>
+          <span className="text-[10px] font-bold text-amber-700 leading-tight truncate max-w-full">{t(OPTIONS[shown] === 'sing' ? songLabel : ROLE_LABEL[WORKER_ROLES[shown]])}</span>
           <span className="flex items-center gap-1.5 text-[10px] font-semibold text-[#8a7556] tabular-nums">
             <span className="flex items-center gap-0.5" title={t('workers.energy')}>
               <Zap className="w-3 h-3" />

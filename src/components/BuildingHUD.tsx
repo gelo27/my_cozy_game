@@ -43,6 +43,8 @@ import { BuildingPieceType, BuildingTelemetry, DormerAction, HouseRoofKind, Piec
 import { DORMER_STYLES } from '../building/RoofDormers';
 import { STARTER_BLUEPRINT_ID } from '../building/BuildingBlueprint';
 import { BUILDING_PIECES } from '../building/config/BuildingPiecesConfig';
+import buildingAtlasUrl from '../building/building-previews.png?url';
+import buildingAtlas from '../building/building-previews.json';
 import { DEFAULT_ROOF_STYLE, ROOF_STYLES, RoofStyle } from '../building/ProceduralRoofSystem';
 import { DEFAULT_ROOF_ATTIC_FINISH, ROOF_ATTIC_FINISHES } from '../building/WallpaperCatalog';
 import { InputManager } from '../input/InputManager';
@@ -488,6 +490,26 @@ const CATEGORY_TABS: { id: PieceCategory | 'ALL'; name: string; icon: React.Reac
 
 
 const CARD_LABEL = 'text-[9px] font-bold leading-[1.15] text-center px-1 w-full line-clamp-2 break-words';
+const BUILDING_PREVIEW_TILES = new Map(buildingAtlas.pieces.map((id, index) => [id, index]));
+
+function BuildingPreview({ tile, fallback }: { tile: number | undefined; fallback: React.ReactNode }) {
+  if (tile === undefined) {
+    return <span className="text-[#7a5a35] [&_svg]:w-6 [&_svg]:h-6 touch:[&_svg]:w-5 touch:[&_svg]:h-5 mt-2">{fallback}</span>;
+  }
+  const { tileSize, columns } = buildingAtlas;
+  return (
+    <span
+      aria-hidden="true"
+      className="shrink-0 bg-no-repeat"
+      style={{
+        width: tileSize,
+        height: tileSize,
+        backgroundImage: `url(${buildingAtlasUrl})`,
+        backgroundPosition: `${-(tile % columns) * tileSize}px ${-Math.floor(tile / columns) * tileSize}px`,
+      }}
+    />
+  );
+}
 
 function BlueprintNameForm({ count, onSave, onCancel }: { count: number; onSave(name: string): void; onCancel(): void }) {
   const [name, setName] = useState('');
@@ -692,6 +714,18 @@ export const BuildingHUD: React.FC<BuildingHUDProps> = ({
     </>
   );
 
+  const anchorActionToShelf = open && activeCategory !== 'BLUEPRINTS';
+  const placementAction = !namingBlueprint && (
+    <PrimaryAction
+      label={t(blueprintSelectionStage ? 'build.blueprint.chooseHouse' : 'bui.place')}
+      disabled={blueprintSelectionStage ? !telemetry.blueprintCanMark : !inHand || ((!!selectedPieceType || blueprintSelected) && !isValidPlacement)}
+      aboveShelf={anchorActionToShelf}
+      onPress={onPlace}
+    >
+      {blueprintSelectionStage ? <FilePlus2 className="w-6 h-6" /> : <Hammer className="w-7 h-7" />}
+    </PrimaryAction>
+  );
+
   return (
     <div className="pointer-events-none absolute inset-0 select-none overflow-hidden z-30">
       <ModeBar
@@ -725,15 +759,7 @@ export const BuildingHUD: React.FC<BuildingHUDProps> = ({
         )}
       </ToolColumn>
 
-      {!namingBlueprint && (
-        <PrimaryAction
-          label={t(blueprintSelectionStage ? 'build.blueprint.chooseHouse' : 'bui.place')}
-          disabled={blueprintSelectionStage ? !telemetry.blueprintCanMark : !inHand || ((!!selectedPieceType || blueprintSelected) && !isValidPlacement)}
-          onPress={onPlace}
-        >
-          {blueprintSelectionStage ? <FilePlus2 className="w-6 h-6" /> : <Hammer className="w-7 h-7" />}
-        </PrimaryAction>
-      )}
+      {!anchorActionToShelf && placementAction}
 
       <Shelf
         tabs={[
@@ -748,6 +774,7 @@ export const BuildingHUD: React.FC<BuildingHUDProps> = ({
         open={open}
         onToggle={() => setOpen((v) => !v)}
         extra={extra}
+        action={anchorActionToShelf && placementAction}
         current={
           blueprintSelected ? (
             <span className="shrink-0 hidden sm:flex items-center gap-1.5 h-9 px-3 rounded-full bg-amber-100 text-xs font-bold text-[#7a5a35]">
@@ -786,29 +813,35 @@ export const BuildingHUD: React.FC<BuildingHUDProps> = ({
         )}
         {filteredPieces.map((item) => {
           const def = BUILDING_PIECES[item.type];
+          const tile = BUILDING_PREVIEW_TILES.get(item.type);
           return (
-            <ShelfCard key={item.type} selected={selectedPieceType === item.type} title={localName(def)} onClick={() => onSelectPiece(item.type)}>
+            <ShelfCard key={item.type} largePreview={tile !== undefined} selected={selectedPieceType === item.type} title={localName(def)} onClick={() => onSelectPiece(item.type)}>
               <span className="absolute top-1 right-1.5 text-[9px] font-bold text-[#a08d70]">🌲{def?.woodCost}</span>
-              <span className="text-[#7a5a35] [&_svg]:w-6 [&_svg]:h-6 touch:[&_svg]:w-5 touch:[&_svg]:h-5 mt-2">{item.icon}</span>
+              <BuildingPreview tile={tile} fallback={item.icon} />
               <span className={`${CARD_LABEL} mt-0.5 text-[#4a3b2a]`}>{localName(def)}</span>
             </ShelfCard>
           );
         })}
         {onSelectHouseRoofTool &&
           (activeCategory === 'ALL' || activeCategory === PieceCategory.ROOFS) &&
-          HOUSE_ROOF_ITEMS.map((item) => (
-            <ShelfCard
-              key={`house-roof-${item.kind}`}
-              accent
-              selected={telemetry.houseRoofTool === item.kind}
-              title={t('build.houseRoof.toolTitle')}
-              onClick={() => onSelectHouseRoofTool(item.kind)}
-            >
-              <span className="absolute top-1 right-1.5 text-[9px] font-bold text-amber-700">{t('build.houseRoof.badge')}</span>
-              <span className="text-amber-700 [&_svg]:w-6 [&_svg]:h-6 touch:[&_svg]:w-5 touch:[&_svg]:h-5 mt-2">{item.icon}</span>
-              <span className={`${CARD_LABEL} mt-0.5 text-[#4a3b2a]`}>{t(item.name)}</span>
-            </ShelfCard>
-          ))}
+          HOUSE_ROOF_ITEMS.map((item) => {
+            const id = `house-roof-${item.kind}`;
+            const tile = BUILDING_PREVIEW_TILES.get(id);
+            return (
+              <ShelfCard
+                key={id}
+                largePreview={tile !== undefined}
+                accent
+                selected={telemetry.houseRoofTool === item.kind}
+                title={t('build.houseRoof.toolTitle')}
+                onClick={() => onSelectHouseRoofTool(item.kind)}
+              >
+                <span className="absolute top-1 right-1.5 text-[9px] font-bold text-amber-700">{t('build.houseRoof.badge')}</span>
+                <BuildingPreview tile={tile} fallback={item.icon} />
+                <span className={`${CARD_LABEL} mt-0.5 text-[#4a3b2a]`}>{t(item.name)}</span>
+              </ShelfCard>
+            );
+          })}
       </Shelf>
     </div>
   );

@@ -917,7 +917,7 @@ export class PropSystem {
   private makeLods(b: PropBatch): LodInstances | null {
     if (!b.lod) return null;
     const materials = b.hedgeMask !== undefined ? [foliageMaterialOf(HEDGE_TYPE)] : this.geometries.get(b.def.id)?.materials ?? (b.mesh.material as THREE.Material[]);
-    const billboard = this.treeBillboard(b);
+    const billboard = this.foliageBillboard(b);
     // With an impostor atlas, switch straight from the near mesh to the billboard.
     const geometries = billboard ? [b.lod[0], billboard] : b.lod;
     const farthest = billboard ? [TREE_BILLBOARD_MATERIAL]
@@ -942,10 +942,13 @@ export class PropSystem {
     this.pineGarlands.update(dt, night, outside ? distance : 0);
   }
 
-  private treeBillboard(b: PropBatch): THREE.BufferGeometry | null {
-    if (!b.lod || !TREE_TYPES.has(b.def.id)) return null;
-    const hasFoliage = b.def.id === 'tree_pine' ? b.lod[0].hasAttribute('sway') : b.lod.at(-1)?.hasAttribute('crownUv');
-    return hasFoliage ? getTreeBillboard(b.def.id) : null;
+  private foliageBillboard(b: PropBatch): THREE.BufferGeometry | null {
+    const type = b.def.id;
+    if (!b.lod || (type !== 'bush' && !TREE_TYPES.has(type))) return null;
+    const hasFoliage = type === 'tree_pine' || type === 'bush'
+      ? b.lod[0].hasAttribute('sway')
+      : b.lod.at(-1)?.hasAttribute('crownUv');
+    return hasFoliage ? getTreeBillboard(type) : null;
   }
 
   /** The LOD a prop wants from the last camera spot (`current` adds the hysteresis, -1 none). */
@@ -1195,7 +1198,7 @@ export class PropSystem {
     const fading = Math.hypot(fx, fz) > view - band - band * 0.15 - 1;
     if (fading === b.fading) return;
     b.fading = fading;
-    const solid = this.treeBillboard(b) ? [TREE_BILLBOARD_MATERIAL]
+    const solid = this.foliageBillboard(b) ? [TREE_BILLBOARD_MATERIAL]
       : b.lod?.at(-1)?.hasAttribute('crownUv') ? [CROWN_LOD_MATERIAL]
       : b.hedgeMask !== undefined ? [foliageMaterialOf(HEDGE_TYPE)] : this.geometries.get(b.def.id)?.materials;
     if (!solid) return;

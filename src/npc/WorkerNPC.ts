@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { PhysicsWorld } from '../physics/PhysicsWorld';
 import { GridNavigator } from '../navigation/GridNavigator';
 import { audioEngine } from '../audio/AudioEngine';
+import type { NpcSongId } from '../audio/voices/npcSongs';
 import { DoorControl, NPCAgent } from './NPCAgent';
 import { FarmTask, Items, TaskBoard, TaskKind, WorkerRole } from './TaskBoard';
 
@@ -15,6 +16,7 @@ export interface BedSpot {
   yaw: number;
   /** Walkable ground next to the bed (feet level). */
   stand: { x: number; y: number; z: number };
+  alternatives?: readonly { x: number; y: number; z: number }[];
 }
 
 export type WorkerActivity = 'work' | 'rest' | 'leisure' | 'toBed' | 'sleep';
@@ -85,8 +87,11 @@ const LEISURE_RADIUS = 4.5;
 /** Walking speeds (m/s): an unhurried farm pace, a stroll in free time. */
 const WORK_SPEED = 2.8;
 const LEISURE_SPEED = 2.0;
-/** Gives up walking to bed after this long (s): teleports when unseen, otherwise sleeps on the spot. */
+/** Retry the bed approach after this long, even if the route keeps making partial progress. */
 const ROUTE_GIVE_UP = 40;
+const BED_DOOR_SEARCH = 14;
+// Ground sleepers extend past their feet. Leave enough room for someone to pass the frame.
+const SLEEP_DOOR_CLEARANCE = 1.5;
 /** Feet this close in height to a trip's standing spot are on its floor (an upper storey is ~2 m up). */
 const SAME_FLOOR = 1.0;
 /** Drops a work / leisure spot it could not reach in this long (s). */
@@ -265,6 +270,9 @@ export class WorkerNPC extends NPCAgent {
   private dwell = 0;
   private stoopTimer = 0;
   private routeTime = 0;
+  private retreatingToSleep = false;
+  private bedApproach = 0;
+  private wakeStand: BedSpot['stand'] | null = null;
   private noRouteTime = 0;
   private thinkTimer: number;
   private sleepingInBed = false;
@@ -344,15 +352,17 @@ export class WorkerNPC extends NPCAgent {
    */
   /** The player has the job menu open for this worker: it stops and waits. */
   public talking = false;
+  public singing: NpcSongId | null = null;
 
   public update(dt: number, player: THREE.Vector3, hour: number, hours: number): void {
+    this.model.faceAnimation.setLookTarget(null);
     const rate = ENERGY_RATE[this.activity] * (this.activity === 'sleep' && !this.sleepingInBed ? GROUND_SLEEP : 1);
     this.energy = THREE.MathUtils.clamp(this.energy + rate * hours, 0, 100);
     this.food = THREE.MathUtils.clamp(this.food + HUNGER_RATE[this.activity] * hours, 0, 100);
 
-    // Talking to the player (the job menu is open): stands still facing them, no new plans. A swing
-    // or a pick-up already under way finishes first
-    if (this.talking && this.activity !== 'sleep') {
+    // While talking or singing, face the player and wait to make new plans.
+    if ((this.talking || this.singing) && this.activity !== 'sleep') {
+      this.model.faceAnimation.setLookTarget(player, 0.53);
       this.updateTag(player);
       this.drive(dt, null, 0, player, this.model.isActionLocked() ? null : player);
       return;
@@ -376,6 +386,7 @@ export class WorkerNPC extends NPCAgent {
     let goal: THREE.Vector3 | null = null;
     // Finishes bending down / pouring / swinging before it walks off (no pick-up on the move)
     if (this.target && this.model.isActionLocked()) {
+      this.model.faceAnimation.setLookTarget(this.aim ?? this.task?.pos ?? null);
       this.drive(dt, null, 0, player);
       return;
     }
@@ -385,10 +396,12 @@ export class WorkerNPC extends NPCAgent {
       // the target (a standing spot on the floor), not the aim (a chest, a crop: not at feet level)
       const sameFloor = !this.isSwimming && Math.abs(this.target.y - feet.y) < SAME_FLOOR;
       const d = sameFloor ? Math.hypot(aim.x - feet.x, aim.z - feet.z) : Infinity;
+      if (this.task && d < 2.5) this.model.faceAnimation.setLookTarget(aim);
       // Stuck close by also counts, unless a wall stands in between (it would sleep / work through it)
       const arrived =
         d < this.reach || (this.pathDone && d < this.reach + 1.2 && this.stuckTime > 0.3 && this.lineClear(feet, this.target));
-      this.routeTime += dt;
+      // Give a short queue time to clear. A permanently blocked trip still expires.
+      if (this.trafficWait === 0 || this.trafficWait > 4) this.routeTime += dt;
       // Standing with no route left while still far: there is no way there
       this.noRouteTime = this.pathDone && !arrived && this.speed < 0.1 ? this.noRouteTime + dt : 0;
       const hopeless = this.noRouteTime > NO_ROUTE_GIVE_UP;
@@ -397,12 +410,7 @@ export class WorkerNPC extends NPCAgent {
         // No way there: the next think picks another spot or job.
         this.giveUpTrip();
       } else if (this.activity === 'toBed') {
-        const seen = Math.hypot(player.x - feet.x, player.z - feet.z) < 25;
-        if (arrived || ((!this.isSwimming || !seen) && (hopeless || this.routeTime > ROUTE_GIVE_UP))) {
-          if (!arrived && !seen) this.placeAt(this.target);
-          this.fallAsleep(arrived || !seen);
-          return;
-        }
+        if (this.updateBedTrip(feet, sameFloor && d < this.reach, hopeless || this.routeTime > ROUTE_GIVE_UP)) return;
         goal = this.target;
       } else if (arrived) {
         // Brakes to a stop first: the job / chest animation never starts while still sliding
@@ -421,6 +429,7 @@ export class WorkerNPC extends NPCAgent {
     } else if (this.doing > 0 || this.impactIn >= 0 || this.yieldWait >= 0) {
       this.updateDoing(dt);
       const look = this.task && !this.errand ? this.task.pos : null;
+      this.model.faceAnimation.setLookTarget(look);
       this.drive(dt, null, 0, player, look);
       return;
     } else if (this.dwell > 0) {
@@ -462,10 +471,18 @@ export class WorkerNPC extends NPCAgent {
     const s = WORKER_SCHEDULE;
     const night = hour >= s.sleep || hour < s.wake;
     if (this.activity === 'sleep') {
-      if (!night && this.energy >= (this.napping ? NAP_UNTIL : WAKE_MIN)) this.wakeUp();
+      if (!this.sleepingInBed && this.nav.doorwayAt(this.getFeet(WorkerNPC._p), SLEEP_DOOR_CLEARANCE)) {
+        // Also recover sleepers that were saved at a threshold or now have a door beside them.
+        this.wakeUp();
+        this.goToBed();
+      } else if (!night && this.energy >= (this.napping ? NAP_UNTIL : WAKE_MIN)) this.wakeUp();
       return;
     }
-    if (this.activity === 'toBed') return;
+    if (this.activity === 'toBed') {
+      if (night || this.energy < EXHAUSTED) return;
+      this.wakeUp();
+      this.clearPath();
+    }
     if (night || this.energy < EXHAUSTED) {
       this.dropTask();
       this.endErrand();
@@ -888,12 +905,69 @@ export class WorkerNPC extends NPCAgent {
 
   private goToBed(): void {
     this.activity = 'toBed';
+    this.retreatingToSleep = false;
     // The day's yield is dropped off on the way (no carrying it to bed)
     this.unload();
     this.dwell = 0;
-    const p = this.bed?.stand ?? this.home;
-    this.setTrip(new THREE.Vector3(p.x, p.y, p.z), null, 0.5);
+    this.bedApproach = 0;
+    this.walkToBedApproach();
+  }
+
+  private walkToBedApproach(): void {
+    const p = (this.bedApproach > 0 ? this.bed?.alternatives?.[this.bedApproach - 1] : this.bed?.stand) ?? this.home;
+    this.setTrip(new THREE.Vector3(p.x, p.y, p.z), null, this.bed ? 0.32 : 0.5);
     this.clearPath();
+  }
+
+  protected planRoute(feet: THREE.Vector3, goal: THREE.Vector3) {
+    if (this.activity !== 'toBed' || !this.bed || this.retreatingToSleep) return super.planRoute(feet, goal);
+    // A bed can be just across a wall while the entrance is at the other end of the house.
+    return this.nav.findPath(feet, goal, this.planNodes, this.planSamples, BED_DOOR_SEARCH, true);
+  }
+
+  private updateBedTrip(feet: THREE.Vector3, close: boolean, expired: boolean): boolean {
+    const target = this.target!;
+    if (close && !this.crossingDoor && this.lineClear(feet, target) &&
+        !this.nav.doorBetween(feet, target, 'opening')) {
+      if (this.bed && !this.retreatingToSleep) {
+        // The approach must also be on the mattress side of any adjacent wall.
+        const bedFloor = { x: this.bed.lie.x, y: this.bed.stand.y, z: this.bed.lie.z };
+        if (this.lineClear(feet, bedFloor, 1.2)) {
+          this.wakeStand = target.clone();
+          this.fallAsleep(true);
+          return true;
+        }
+        expired ||= this.routeTime >= NO_ROUTE_GIVE_UP;
+      } else if (!this.nav.doorwayAt(feet, SLEEP_DOOR_CLEARANCE)) {
+        if (this.bed) {
+          this.retreatingToSleep = false;
+          this.walkToBedApproach();
+        } else {
+          this.fallAsleep(false);
+          return true;
+        }
+      } else {
+        expired = true;
+      }
+    }
+    if (!expired) return false;
+
+    const doorway = this.nav.doorwayAt(feet, SLEEP_DOOR_CLEARANCE);
+    this.bedApproach = (this.bedApproach + 1) % (1 + (this.bed?.alternatives?.length ?? 0));
+    if (doorway && !this.isSwimming) {
+      const clear = this.nav.doorwayEscape(feet, doorway, SLEEP_DOOR_CLEARANCE);
+      if (clear) {
+        this.setTrip(clear, null, 0.2);
+        this.clearPath();
+        this.retreatingToSleep = true;
+        return false;
+      }
+    }
+    // The house may become reachable when another villager moves or the building changes.
+    // Retry while awake instead of treating the last reachable grid cell as a sleeping spot.
+    this.retreatingToSleep = false;
+    this.walkToBedApproach();
+    return false;
   }
 
   /** Lies down: in the bed when it reached it (`inBed`), otherwise where it stands. */
@@ -907,6 +981,7 @@ export class WorkerNPC extends NPCAgent {
     this.sleepingInBed = inBed && !!this.bed;
     const g = this.model.group;
     if (this.sleepingInBed && this.bed) {
+      this.placeAt({ x: this.bed.lie.x, y: this.bed.stand.y, z: this.bed.lie.z });
       g.position.copy(this.bed.lie);
       this.model.setFacingAngleInstant(this.bed.yaw);
     } else {
@@ -927,7 +1002,8 @@ export class WorkerNPC extends NPCAgent {
     this.model.group.rotation.x = 0;
     this.zzz.visible = false;
     this.model.faceAnimation.asleep = false;
-    if (this.sleepingInBed && this.bed) this.placeAt(this.bed.stand);
+    if (this.sleepingInBed && this.bed) this.placeAt(this.wakeStand ?? this.bed.stand);
+    this.wakeStand = null;
     this.sleepingInBed = false;
     this.target = null;
     this.dwell = 1 + Math.random() * 2;
@@ -958,7 +1034,15 @@ export class WorkerNPC extends NPCAgent {
     this.unload();
     if (this.activity !== 'sleep') {
       if (this.bed) this.placeAt(this.bed.stand);
-      else this.placeAt(this.home);
+      else {
+        const doorway = this.nav.doorwayAt(this.home, SLEEP_DOOR_CLEARANCE);
+        const spot = doorway ? this.nav.doorwayEscape(this.home, doorway, SLEEP_DOOR_CLEARANCE) : this.home;
+        if (!spot) {
+          this.goToBed();
+          return;
+        }
+        this.placeAt(spot);
+      }
       this.fallAsleep(true);
     }
     this.energy = Math.min(100, this.energy + ENERGY_RATE.sleep * (this.sleepingInBed ? 1 : GROUND_SLEEP) * hours);
@@ -970,7 +1054,8 @@ export class WorkerNPC extends NPCAgent {
   /** A loaded save had it asleep: lies down on the spot until its bed is found (setBed). */
   public restoreAsleep(): void {
     this.dropTask();
-    this.fallAsleep(false);
+    if (this.nav.doorwayAt(this.getFeet(WorkerNPC._p), SLEEP_DOOR_CLEARANCE)) this.goToBed();
+    else this.fallAsleep(false);
     this.bedOnLoad = true;
   }
 
@@ -983,7 +1068,7 @@ export class WorkerNPC extends NPCAgent {
   /** The bed was removed or reassigned: wake up if lying in it. */
   public setBed(bed: BedSpot | null): void {
     if (this.bed?.key === bed?.key) return;
-    if (bed && this.bedOnLoad && this.activity === 'sleep' && !this.sleepingInBed) {
+    if (bed && this.bedOnLoad && !this.sleepingInBed) {
       // Restored from a save: straight into its bed
       this.bedOnLoad = false;
       this.bed = bed;

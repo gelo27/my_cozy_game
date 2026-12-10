@@ -17,7 +17,7 @@ material.onBeforeCompile = (shader) => {
   ignorePineInstanceTint(shader);
   shader.vertexShader = shader.vertexShader
     .replace('#include <common>', `#include <common>
-      attribute vec3 treeHighPlane;
+      attribute vec4 treeHighPlane; // high-view XY, snow weight, crown centre height
       attribute vec2 treeHighUv;`)
     .replace('#include <begin_vertex>', `#include <begin_vertex>
       #ifdef USE_INSTANCING
@@ -27,7 +27,7 @@ material.onBeforeCompile = (shader) => {
         float treeScale = length(mat3(modelMatrix) * instanceMatrix[1].xyz);
         vec3 eye = isOrthographic
           ? vec3(viewMatrix[0].z, viewMatrix[1].z, viewMatrix[2].z)
-          : cameraPosition - treeOrigin - vec3(0.0, 3.5 * treeScale, 0.0);
+          : cameraPosition - treeOrigin - vec3(0.0, treeHighPlane.w * treeScale, 0.0);
         float horizontal = length(eye.xz);
         vec2 right = horizontal > 0.0001 ? vec2(eye.z, -eye.x) / horizontal : vec2(1.0, 0.0);
         // The two images were baked at 16 and 39 degrees. Spread the change slightly across trees.
@@ -71,7 +71,7 @@ export function getTreeBillboard(type: string): THREE.BufferGeometry | null {
       const x = right ? 2 : 0, y = top ? 3 : 1;
       const low = views[0][part], high = views[1][part];
       positions.push(low.xy[x], low.xy[y], 0);
-      highPositions.push(high.xy[x], high.xy[y], part === 1 && top ? 1 : 0);
+      highPositions.push(high.xy[x], high.xy[y], part === 1 && top ? 1 : 0, type === 'bush' ? 0.48 : 3.5);
       normals.push(0, 1, 0);
       // Pixel rectangles are in PNG coordinates, with the origin at the top left.
       const v = top ? 1 : 3;
@@ -83,7 +83,7 @@ export function getTreeBillboard(type: string): THREE.BufferGeometry | null {
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
   geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geometry.setAttribute('treeHighPlane', new THREE.Float32BufferAttribute(highPositions, 3));
+  geometry.setAttribute('treeHighPlane', new THREE.Float32BufferAttribute(highPositions, 4));
   geometry.setAttribute('treeHighUv', new THREE.Float32BufferAttribute(highUvs, 2));
   geometry.setIndex([0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7]);
   geometry.addGroup(0, 12, 0);

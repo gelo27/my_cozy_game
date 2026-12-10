@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { after, before, test } from 'node:test';
-import { Color, ConeGeometry, DataUtils, Group, Matrix4, MeshBasicMaterial, Quaternion, Ray, Scene, Sphere, Vector3 } from 'three';
+import { Color, ConeGeometry, DataTexture, DataUtils, Group, Matrix4, MeshBasicMaterial, Quaternion, Ray, Scene, Sphere, Vector3 } from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { createServer } from 'vite';
 
@@ -63,6 +63,33 @@ before(async () => {
 
 after(async () => {
   await server?.close();
+});
+
+test('basin edits share RGBA rows with farms and roofs without overwriting their channels', async () => {
+  const { WORLD_SIZE: n } = await server.ssrLoadModule('/src/world/WorldSettings.ts');
+  const mid = n / 2, offset = (mid * n + mid) * 4;
+  const data = new Uint8Array(n * n * 4);
+  const terrain = Object.assign(Object.create(terrainConstants.TerrainSystem.prototype), {
+    heights: new Float32Array((n + 1) ** 2), groundData: data, splatB: new DataTexture(data, n, n),
+    shelteredCells: [], splatFullPending: false, puddleMaskDirty: { x0: n, z0: n, x1: -1, z1: -1 },
+  });
+  const texture = terrain.groundMaskTexture;
+  terrain.setCultivated(0, 0, 1, 1, true);
+  terrain.setWetness(0, 0, 1, 1, 93);
+  terrain.setShelter([{ x0: 0, z0: 0, x1: 1, z1: 1 }]);
+  texture.clearUpdateRanges();
+  terrain.heights[mid * (n + 1) + mid] = -0.5;
+  terrain.rebuildPuddleMask(mid - 1, mid, mid + 1, mid);
+  terrain.uploadPuddleMask();
+  assert.deepEqual(texture.updateRanges, [{ start: offset - 4, count: 12 }]);
+  assert.deepEqual([...data.slice(offset, offset + 4)], [255, 255, 93, 255]);
+  assert.equal(terrain.puddlePotentialAt(0, 0), 1);
+  terrain.heights.fill(0);
+  terrain.rebuildPuddleMask(0, 0, n - 1, n - 1);
+  terrain.uploadPuddleMask();
+  terrain.setWetness(0, 0, 1, 1, 12);
+  assert.deepEqual([...data.slice(offset, offset + 4)], [255, 0, 12, 255]);
+  assert.equal(texture.updateRanges.length, 0, 'local edit must not narrow a pending full upload');
 });
 
 test('blade grades across a chunk edge, softens its sides and skips an unchanged pass', () => {

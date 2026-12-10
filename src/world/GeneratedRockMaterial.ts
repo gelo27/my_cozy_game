@@ -5,7 +5,8 @@ import { uSnowCover, withSnowCover } from './SnowCover';
 import { injectSnowGlints } from './SnowGlints';
 import { withVertexLightingQuality } from './VertexLightingQuality';
 import { WORLD_HALF, WORLD_SIZE } from './WorldSettings';
-import { getRockSurfaceTexture, ROCK_SURFACE_TONE_GLSL } from './RockSurfaceTexture';
+import { getRockSurfaceTexture, rockSurfaceMean, ROCK_SURFACE_TONE_GLSL } from './RockSurfaceTexture';
+import { TEXTURE_SAMPLING_LOD_GLSL } from './TextureSamplingLod';
 
 export interface RockContactMaps {
   heights: THREE.DataTexture;
@@ -21,6 +22,7 @@ export function createGeneratedRockMaterial(contact?: RockContactMaps, previewMo
     appearance.call(this, shader, renderer);
     injectSnowGlints(shader);
     shader.uniforms.tRockSurface = { value: getRockSurfaceTexture() };
+    shader.uniforms.uRockSurfaceMean = { value: rockSurfaceMean };
     if (previewMode) shader.uniforms.uRockCoverPreview = previewMode;
     if (contact) {
       shader.uniforms.tRockHeights = { value: contact.heights };
@@ -45,6 +47,7 @@ export function createGeneratedRockMaterial(contact?: RockContactMaps, previewMo
         vRockWorldPosition = (modelMatrix * rockPosition).xyz;` : ''}`);
     shader.fragmentShader = shader.fragmentShader.replace('#include <common>', `#include <common>
       uniform sampler2D tRockSurface;
+      ${TEXTURE_SAMPLING_LOD_GLSL}
       ${ROCK_SURFACE_TONE_GLSL}
       varying vec3 vRockPosition;
       varying vec3 vRockNormal;
@@ -54,11 +57,17 @@ export function createGeneratedRockMaterial(contact?: RockContactMaps, previewMo
       ${contact ? ROCK_CONTACT_GLSL : ''}`)
       .replace('#include <color_fragment>', `#include <color_fragment>
         vec3 rockUV = vRockPosition * 0.78;
-        vec3 rockWeights = smoothstep(vec3(0.12), vec3(0.9), abs(normalize(vRockNormal)));
-        rockWeights /= dot(rockWeights, vec3(1.0));
-        vec3 rockDetail = texture2D(tRockSurface, rockUV.zy).rgb * rockWeights.x
-                       + texture2D(tRockSurface, rockUV.xz).rgb * rockWeights.y
-                       + texture2D(tRockSurface, rockUV.xy).rgb * rockWeights.z;
+        vec3 rockDx = dFdx(rockUV), rockDy = dFdy(rockUV);
+        float rockFade = textureDetailWeight(length(vViewPosition));
+        vec3 rockDetail = uRockSurfaceMean;
+        if (rockFade > 0.0) {
+          vec3 rockWeights = smoothstep(vec3(0.12), vec3(0.9), abs(normalize(vRockNormal)));
+          rockWeights /= dot(rockWeights, vec3(1.0));
+          vec3 grain = textureGrad(tRockSurface, rockUV.zy, rockDx.zy, rockDy.zy).rgb * rockWeights.x
+                     + textureGrad(tRockSurface, rockUV.xz, rockDx.xz, rockDy.xz).rgb * rockWeights.y
+                     + textureGrad(tRockSurface, rockUV.xy, rockDx.xy, rockDy.xy).rgb * rockWeights.z;
+          rockDetail = mix(rockDetail, grain, rockFade);
+        }
         diffuseColor.rgb *= rockSurfaceTone(rockDetail);
         ${contact ? 'diffuseColor.rgb = rockGroundContact(diffuseColor.rgb, rockDetail.gb, -vViewPosition);' : previewMode ? `
         if (uRockCoverPreview > 0.5) {

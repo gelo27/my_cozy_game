@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { BuildingTelemetry } from './building/types/BuildingTypes';
-import { GameEngine, DevStats, EngineMode, DEV_TOOLS_ENABLED } from './engine/GameEngine';
+import { GameEngine, type LoadingStage, DevStats, EngineMode, DEV_TOOLS_ENABLED } from './engine/GameEngine';
 import { GameplayHudState } from './gameplay/GameplayManager';
 import { useConsoleLog } from './hooks/useConsoleLog';
 import { useToast } from './hooks/useToast';
@@ -36,7 +36,7 @@ export default function App() {
   const containerRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<GameEngine | null>(null);
   const [engine, setEngine] = useState<GameEngine | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState<LoadingStage | 'ready' | null>('physics');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Live state pushed from the simulation loop (throttled by GameEngine)
@@ -133,11 +133,16 @@ export default function App() {
   useEffect(() => {
     if (!containerRef.current) return;
 
+    let hideLoading: number | undefined;
     const gameEngine = new GameEngine(containerRef.current, {
-      onReady: () => setLoading(false),
+      onLoadingStage: setLoading,
+      onReady: () => {
+        setLoading('ready');
+        hideLoading = window.setTimeout(() => setLoading(null), 220);
+      },
       onError: (message) => {
         setErrorMsg(message);
-        setLoading(false);
+        setLoading(null);
       },
       onLog: addLog,
       onStats: () => {},
@@ -168,6 +173,7 @@ export default function App() {
     setEngine(gameEngine);
 
     return () => {
+      clearTimeout(hideLoading);
       gameEngine.dispose();
       engineRef.current = null;
     };
@@ -358,7 +364,7 @@ export default function App() {
         )}
         {toast && <ToastPill toast={toast} />}
         {sceneFiles.isDragOver && <JsonDropOverlay />}
-        {loading && <LoadingOverlay />}
+        {loading && <LoadingOverlay stage={loading} />}
         {errorMsg && <ErrorOverlay message={errorMsg} />}
 
         {isEditor && showConsole && (

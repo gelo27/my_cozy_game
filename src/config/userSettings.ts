@@ -4,6 +4,7 @@
  */
 export type GraphicsQuality = 'standard' | 'performance';
 export type NpcVoiceStyle = 'modern' | 'classic' | 'chipmunk';
+export type NpcSpeechLanguage = 'en' | 'uk' | 'ru';
 
 export interface UserSettings {
   /** 0..1 */
@@ -13,7 +14,7 @@ export interface UserSettings {
   /** Reserved for future music; the bus already exists. */
   music: number;
   voice: number;
-  npcVoiceStyle: NpcVoiceStyle;
+  npcVoiceLanguage: NpcSpeechLanguage | 'auto';
   sfxOn: boolean;
   musicOn: boolean;
   voiceOn: boolean;
@@ -28,7 +29,7 @@ const DEFAULTS: UserSettings = {
   sfx: 1,
   music: 0.7,
   voice: 0.8,
-  npcVoiceStyle: 'modern',
+  npcVoiceLanguage: 'auto',
   sfxOn: true,
   musicOn: true,
   voiceOn: true,
@@ -51,8 +52,8 @@ function load(): UserSettings {
         if (v === 'standard' || v === 'performance') s.graphicsQuality = v;
         continue;
       }
-      if (k === 'npcVoiceStyle') {
-        if (v === 'modern' || v === 'classic' || v === 'chipmunk') s.npcVoiceStyle = v;
+      if (k === 'npcVoiceLanguage') {
+        if (v === 'auto' || v === 'en' || v === 'uk' || v === 'ru') s.npcVoiceLanguage = v;
         continue;
       }
       if (typeof v === typeof DEFAULTS[k] && (typeof v !== 'number' || Number.isFinite(v))) (s as Record<string, unknown>)[k] = v;

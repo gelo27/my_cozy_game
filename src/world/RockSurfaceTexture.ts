@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import { fineSurfaceGrain, periodicNoise, stoneSurfaceTone } from './SurfacePatterns';
 
 let surfaceTexture: THREE.DataTexture | undefined;
+/** Mean of the actual packed channels, including the moss and snow masks. */
+export const rockSurfaceMean = new THREE.Vector3();
 
 export function getRockSurfaceTexture(): THREE.DataTexture {
   if (surfaceTexture) return surfaceTexture;
@@ -20,7 +22,11 @@ export function getRockSurfaceTexture(): THREE.DataTexture {
     pixels[i + 1] = byte(organic);
     pixels[i + 2] = byte(grain);
     pixels[i + 3] = 255;
+    rockSurfaceMean.x += pixels[i];
+    rockSurfaceMean.y += pixels[i + 1];
+    rockSurfaceMean.z += pixels[i + 2];
   }
+  rockSurfaceMean.divideScalar(255 * side * side);
   const texture = new THREE.DataTexture(pixels, side, side);
   texture.name = 'Seamless rock, moss and snow detail';
   texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
@@ -33,6 +39,7 @@ export function getRockSurfaceTexture(): THREE.DataTexture {
 }
 
 export const ROCK_SURFACE_TONE_GLSL = `
+uniform vec3 uRockSurfaceMean;
 float rockSurfaceTone(vec3 detail) {
   return 0.72 + detail.r * 0.51 + detail.b * 0.12;
 }`;

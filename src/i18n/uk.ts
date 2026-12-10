@@ -2,7 +2,17 @@ import type { TKey } from './en';
 
 /** Ukrainian UI strings. The type forces every English key to have a translation. */
 export const uk: Record<TKey, string> = {
+  'loading.physics': 'Запуск фізики…',
+  'loading.terrain': 'Створення ландшафту…',
+  'loading.world': 'Завантаження світу…',
+  'loading.models': 'Завантаження моделей…',
+  'loading.shaders': 'Підготовка освітлення й ефектів…',
+  'loading.scene': 'Підготовка першого кадру…',
+  'loading.ready': 'Готово',
+
   'pause.voice': 'Голоси NPC',
+  'pause.voiceLanguage': 'Мова NPC',
+  'pause.voiceLanguageAuto': 'Як в інтерфейсі',
   'dozer.lowerBlade': 'Опустити відвал',
   'dozer.bladeMouse': 'ЛКМ',
   'dozer.raiseBlade': 'Підняти відвал',
@@ -149,7 +159,13 @@ export const uk: Record<TKey, string> = {
   'worker.name28': 'Андрій',
   'worker.name29': 'Дарина',
   'worker.talk': '{name}: змінити роботу',
-  'workers.menuHint': 'оберіть роботу · Esc — закрити',
+  'workers.menuHint': 'оберіть дію · Esc — закрити',
+  'workers.sing': 'Співати',
+  'workers.stopSong': 'Стоп',
+  'workers.singing': 'Співає «{song}»',
+  'workers.chooseSong': 'Вибери пісню',
+  'workers.backToActions': 'Назад до дій',
+  'workers.songUnavailable': 'Не вдалося відтворити пісню. Перевірте гучність голосів NPC у меню паузи.',
   'worker.status': '{name} ({role}) · енергія {energy}% · {activity}',
   'worker.act.work': 'працює',
   'worker.act.rest': 'відпочиває (втома)',

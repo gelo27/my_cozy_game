@@ -1,14 +1,14 @@
 {
-  "morning": { "en": "Good morning!", "uk": "Доброго ранку!" },
-  "hello": { "en": "Hello there!", "uk": "Привіт!" },
-  "hi": { "en": "Hi there!", "uk": "Вітаю!" },
-  "evening": { "en": "Good evening!", "uk": "Добрий вечір!" },
-  "done": { "en": "All done!", "uk": "Готово!" },
-  "ready": { "en": "There we go!", "uk": "Ось і все!" },
-  "finished": { "en": "That's done!", "uk": "Вже готово!" },
-  "accept": { "en": "You got it!", "uk": "Добре!" },
-  "okay": { "en": "All right!", "uk": "Гаразд!" },
-  "follow": { "en": "Right behind you!", "uk": "Я за тобою!" },
-  "wait": { "en": "I'll wait here.", "uk": "Я тут зачекаю." },
-  "thanks": { "en": "Thank you!", "uk": "Дякую!" }
+  "morning": { "en": "Good morning!", "uk": "Доброго ранку!", "ru": "Доброе утро!" },
+  "hello": { "en": "Hello there!", "uk": "Привіт!", "ru": "Привет!" },
+  "hi": { "en": "Hi there!", "uk": "Вітаю!", "ru": "Здравствуй!" },
+  "evening": { "en": "Good evening!", "uk": "Добрий вечір!", "ru": "Добрый вечер!" },
+  "done": { "en": "All done!", "uk": "Готово!", "ru": "Готово!" },
+  "ready": { "en": "There we go!", "uk": "Ось і все!", "ru": "Вот и всё!" },
+  "finished": { "en": "That's done!", "uk": "Вже готово!", "ru": "Уже готово!" },
+  "accept": { "en": "You got it!", "uk": "Добре!", "ru": "Хорошо!" },
+  "okay": { "en": "All right!", "uk": "Гаразд!", "ru": "Ладно!" },
+  "follow": { "en": "Right behind you!", "uk": "Я за тобою!", "ru": "Я за тобой!" },
+  "wait": { "en": "I'll wait here.", "uk": "Я тут зачекаю.", "ru": "Я подожду здесь." },
+  "thanks": { "en": "Thank you!", "uk": "Дякую!", "ru": "Спасибо!" }
 }

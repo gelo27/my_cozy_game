@@ -104,9 +104,10 @@ export const ToolButton: React.FC<{
 );
 
 /** Phones: the big primary button (place / paint) under the right thumb. */
-export const PrimaryAction: React.FC<{ label: string; disabled?: boolean; onPress(): void; children: React.ReactNode }> = ({
+export const PrimaryAction: React.FC<{ label: string; disabled?: boolean; aboveShelf?: boolean; onPress(): void; children: React.ReactNode }> = ({
   label,
   disabled,
+  aboveShelf,
   onPress,
   children,
 }) => (
@@ -117,7 +118,9 @@ export const PrimaryAction: React.FC<{ label: string; disabled?: boolean; onPres
       if (!disabled) onPress();
     }}
     aria-label={label}
-    className={`hidden touch:flex absolute right-3 bottom-[156px] short:bottom-[136px] short:right-[104px] pointer-events-auto w-[72px] h-[72px] short:w-16 short:h-16 rounded-full flex-col items-center justify-center gap-0.5 text-white font-bold text-[10px] border-4 shadow-[0_10px_30px_rgba(60,40,10,0.4)] active:scale-90 transition touch-none ${
+    className={`hidden touch:flex absolute pointer-events-auto w-[72px] h-[72px] short:w-16 short:h-16 rounded-full flex-col items-center justify-center gap-0.5 text-white font-bold text-[10px] border-4 shadow-[0_10px_30px_rgba(60,40,10,0.4)] active:scale-90 transition touch-none ${
+      aboveShelf ? 'bottom-full mb-2 right-1 short:right-[96px]' : 'bottom-[156px] right-3 short:bottom-[136px] short:right-[104px]'
+    } ${
       disabled ? 'bg-stone-400 border-stone-300 opacity-70' : 'bg-amber-500 border-amber-300'
     }`}
   >
@@ -165,13 +168,15 @@ export const Shelf: React.FC<{
   extra?: React.ReactNode;
   /** What the folded shelf shows next to the chips (the item in hand) */
   current?: React.ReactNode;
+  action?: React.ReactNode;
   children: React.ReactNode;
-}> = ({ tabs, active, onTab, open, onToggle, extra, current, children }) => {
+}> = ({ tabs, active, onTab, open, onToggle, extra, current, action, children }) => {
   const wheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (e.deltaY !== 0 && Math.abs(e.deltaY) > Math.abs(e.deltaX)) e.currentTarget.scrollLeft += e.deltaY;
   };
   return (
     <div className="absolute bottom-3 touch:bottom-2 inset-x-2 mx-auto max-w-4xl touch:max-w-none pointer-events-auto">
+      {action}
       <div className={`${panel} rounded-3xl touch:rounded-2xl p-2 flex flex-col gap-2`}>
         <div className="flex items-center gap-2">
           <div onWheel={wheel} className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
@@ -216,14 +221,17 @@ export const Shelf: React.FC<{
 export const ShelfCard: React.FC<{
   selected?: boolean;
   accent?: boolean;
+  largePreview?: boolean;
   title: string;
   onClick(): void;
   children: React.ReactNode;
-}> = ({ selected, accent, title, onClick, children }) => (
+}> = ({ selected, accent, largePreview, title, onClick, children }) => (
   <button
     onClick={onClick}
     title={title}
-    className={`relative shrink-0 w-[84px] h-[84px] touch:w-[72px] touch:h-[72px] short:w-16 short:h-16 rounded-2xl touch:rounded-xl border-2 flex flex-col items-center justify-center overflow-hidden transition active:scale-95 ${
+    className={`relative shrink-0 rounded-2xl touch:rounded-xl border-2 flex flex-col items-center justify-center overflow-hidden transition active:scale-95 ${
+      largePreview ? 'w-[84px] touch:w-[72px] h-[104px] pt-3' : 'w-[84px] h-[84px] touch:w-[72px] touch:h-[72px] short:w-16 short:h-16'
+    } ${
       selected
         ? 'border-amber-500 bg-amber-50 shadow-[0_0_0_3px_rgba(245,158,11,0.25)]'
         : accent

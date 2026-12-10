@@ -76,7 +76,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
 
   const panelOpen = !!hud?.panel;
   useEffect(() => {
-    // An open panel owns the number keys (the worker radial menu picks jobs with 1-7)
+    // An open panel owns the number keys (the worker radial menu uses 1-8).
     if (hidden || panelOpen) return;
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;

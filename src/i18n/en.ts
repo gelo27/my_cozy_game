@@ -3,6 +3,14 @@
  * (enforced by its Record<TKey, string> type). `{name}` placeholders are filled by t().
  */
 export const en = {
+  'loading.physics': 'Starting physics…',
+  'loading.terrain': 'Building terrain…',
+  'loading.world': 'Loading world…',
+  'loading.models': 'Loading models…',
+  'loading.shaders': 'Preparing lighting and effects…',
+  'loading.scene': 'Preparing the first frame…',
+  'loading.ready': 'Ready',
+
   // Common
   'common.close': 'Close',
   'common.closeEsc': 'Close (Esc)',
@@ -153,7 +161,13 @@ export const en = {
   'worker.name28': 'Andriy',
   'worker.name29': 'Daryna',
   'worker.talk': '{name}: change job',
-  'workers.menuHint': 'pick a job · Esc to close',
+  'workers.menuHint': 'pick an action · Esc to close',
+  'workers.sing': 'Sing',
+  'workers.stopSong': 'Stop',
+  'workers.singing': 'Singing “{song}”',
+  'workers.chooseSong': 'Choose a song',
+  'workers.backToActions': 'Back to actions',
+  'workers.songUnavailable': 'The song could not play. Check NPC voice volume in the pause menu.',
   'worker.status': '{name} ({role}) · energy {energy}% · {activity}',
   'worker.act.work': 'working',
   'worker.act.rest': 'resting, tired',
@@ -611,6 +625,8 @@ export const en = {
   'pause.controls': 'Controls',
   'pause.sensitivity': 'Mouse speed',
   'pause.invertY': 'Invert Y',
+  'pause.voiceLanguage': 'NPC speech language',
+  'pause.voiceLanguageAuto': 'Match interface',
   'pause.hint': 'Esc — resume',
   'pause.reset': 'Defaults',
 } as const;

@@ -439,17 +439,17 @@ export class WorkerManager {
     const yaw = Math.atan2(-head.x, -head.z);
     // Step out on the side of the slot (either side for a single bed), by the middle of the bed
     const side = slotX < 0 ? -1 : 1;
-    let stand = null;
-    for (const sx of [side, -side]) {
-      const p = new THREE.Vector3(sx * (width / 2 + 0.45), 0, 0.2).applyQuaternion(piece.quaternion).add(piece.position);
+    const approaches: BedSpot['stand'][] = [];
+    const sideOffset = width / 2 + 0.45;
+    for (const [x, z] of [[side * sideOffset, 0.2], [-side * sideOffset, 0.2], [slotX, 1.5]]) {
+      const p = new THREE.Vector3(x, 0, z).applyQuaternion(piece.quaternion).add(piece.position);
       p.y = piece.position.y - BED_HALF_HEIGHT;
-      stand = this.nav.snap(p.x, p.z, p.y) ?? this.nav.nearestWalkable(p, 4);
-      // Not on the bed's own floor (the top of a well or a table next to it): try the other side
-      if (stand && Math.abs(stand.y - p.y) > 0.35) stand = null;
-      if (stand) break;
+      const y = this.nav.routeHeight(p.x, p.z, p.y, p.x, p.z, undefined, true);
+      if (Math.abs(y - p.y) <= 0.35) approaches.push({ x: p.x, y, z: p.z });
     }
+    const [stand, ...alternatives] = approaches;
     if (!stand) return null;
-    return { key, lie: this.lieOf(piece, slotX), yaw, stand };
+    return { key, lie: this.lieOf(piece, slotX), yaw, stand, alternatives };
   }
 }
 

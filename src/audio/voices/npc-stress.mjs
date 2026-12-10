@@ -12,6 +12,7 @@ export function stripStress(text) {
 
 export function stressVowels(word, language) {
     if (language === 'uk') return [...word.matchAll(/[аеєиіїоуюя]/giu)].map(match => match.index);
+    if (language === 'ru') return [...word.matchAll(/[аеёиоуыэюя]/giu)].map(match => match.index);
     if (word.toLowerCase() === 'evening') return [0, 4]; // The second "e" is silent.
     return [...word.matchAll(/[aeiou]+/gi)].map(match => match.index);
 }

@@ -107,7 +107,7 @@ export function bakeIceSurface(size: number, lake: boolean): Uint8ClampedArray {
 }
 
 export const ICE_SURFACE_GLSL = /* glsl */ `
-vec3 terrIceColor(vec2 uv, vec2 dx, vec2 dy, float layer, bool lake) {
+vec3 terrIceColor(vec2 uv, vec2 dx, vec2 dy, float layer, bool lake, float surfaceDetail) {
   // The larger repeat gives the lake fewer, wider slabs. Both variants use world-space UVs.
   float scale = lake ? 0.18 : 0.48;
   uv *= scale;
@@ -121,7 +121,7 @@ vec3 terrIceColor(vec2 uv, vec2 dx, vec2 dy, float layer, bool lake) {
 #ifndef TERRAIN_LITE
   // Mipmapped details transition back to the unshifted mask as the pixel footprint grows.
   float footprintSq = max(dot(dx, dx), dot(dy, dy));
-  float detail = 1.0 - smoothstep(0.0004, 0.0036, footprintSq);
+  float detail = surfaceDetail * (1.0 - smoothstep(0.0004, 0.0036, footprintSq));
   if (detail > 0.0) {
     vec3 ray = refract(-viewDir, normal, 0.76);
     // Ray offset per metre of depth, converted to texture coordinates.

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { NPCAgent, NPC_WALK, type DoorControl } from '../npc/NPCAgent';
+import { NpcTraffic } from '../npc/NpcTraffic';
 import type { PhysicsWorld } from '../physics/PhysicsWorld';
 import type { GridNavigator, RouteInspection } from './GridNavigator';
 import type { RoadGraph } from './RoadGraph';
@@ -33,7 +34,7 @@ class TestAgent extends NPCAgent {
   public onPlan?: (start: THREE.Vector3, result: RouteInspection) => void;
 
   constructor(physics: PhysicsWorld, scene: THREE.Scene, nav: GridNavigator, start: THREE.Vector3, doors: DoorControl) {
-    super(physics, scene, nav, start, 'Route test', doors, 0xffc275, 'route');
+    super(physics, scene, nav, start, 'Route test', doors, 0xffc275, 'route', new NpcTraffic());
   }
 
   public walk(dt: number, goal: THREE.Vector3): void {

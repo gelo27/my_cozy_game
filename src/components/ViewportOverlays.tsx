@@ -1,4 +1,6 @@
 import React from 'react';
+import type { LoadingStage } from '../engine/GameEngine';
+import { t } from '../i18n/i18n';
 import { Upload } from 'lucide-react';
 import { ToastMessage } from '../hooks/useToast';
 
@@ -24,15 +26,28 @@ export const JsonDropOverlay: React.FC = () => (
   </div>
 );
 
-export const LoadingOverlay: React.FC = () => (
-  <div className="absolute inset-0 bg-[#0c0c0c]/90 flex flex-col items-center justify-center text-white z-50 p-6">
-    <div className="w-10 h-10 border-2 border-blue-500 border-t-transparent rounded-full animate-spin mb-3" />
-    <h2 className="text-xs font-bold tracking-widest uppercase text-blue-400">
-      INITIALIZING RAPIER 3D PHYSICS PIPELINE...
-    </h2>
-    <p className="text-[10px] text-gray-500 mt-1">
-      Constructing ECS entities, static colliders, and dynamic player capsule
-    </p>
+// Milestones reflect startup work, not downloaded bytes.
+const progress = { physics: 5, terrain: 15, world: 38, models: 60, shaders: 75, scene: 92, ready: 100 };
+
+export const LoadingOverlay: React.FC<{ stage: LoadingStage | 'ready' }> = ({ stage }) => (
+  <div className="absolute inset-0 z-50 grid place-items-center bg-[#101413] px-8 font-sans">
+    <div className="w-full max-w-sm">
+      <div
+        role="progressbar"
+        aria-labelledby="loading-stage"
+        aria-valuenow={progress[stage]}
+        className="h-1.5 overflow-hidden rounded-full bg-white/12"
+      >
+        <div
+          className="h-full origin-left rounded-full bg-[#bce6bb] motion-safe:transition-transform motion-safe:duration-200 ease-out"
+          style={{ transform: `scaleX(${progress[stage] / 100})` }}
+        />
+      </div>
+      <div className="mt-3 flex items-baseline justify-between gap-3 text-sm text-[#d1dbd3]">
+        <span id="loading-stage" role="status">{t(`loading.${stage}`)}</span>
+        <span aria-hidden="true" className="tabular-nums text-[#9eafa5]">{progress[stage]}%</span>
+      </div>
+    </div>
   </div>
 );
 

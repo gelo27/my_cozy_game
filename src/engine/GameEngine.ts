@@ -197,11 +197,14 @@ export interface DevStats {
   pieces: number;
 }
 
+export type LoadingStage = 'physics' | 'terrain' | 'world' | 'models' | 'shaders' | 'scene';
+
 /**
  * Bridge from the simulation loop to the React UI.
  * All callbacks are throttled by the engine; none of them run every frame.
  */
 export interface GameEngineCallbacks {
+  onLoadingStage(stage: LoadingStage): void;
   onReady(): void;
   onError(message: string): void;
   onLog(type: ConsoleLogEntry['type'], message: string): void;
@@ -680,9 +683,24 @@ export class GameEngine {
     this.callbacks.onModeChange(mode);
   }
 
+  /** Give React and the browser a frame to paint before synchronous scene work. */
+  private async showLoadingStage(stage: LoadingStage): Promise<void> {
+    this.callbacks.onLoadingStage(stage);
+    if (document.hidden) return;
+    await new Promise<void>((resolve) => {
+      const fallback = window.setTimeout(resolve, 100);
+      requestAnimationFrame(() => {
+        clearTimeout(fallback);
+        window.setTimeout(resolve, 0);
+      });
+    });
+  }
+
   private async init(): Promise<void> {
     try {
       await this.physics.init();
+      if (this.isDisposed) return;
+      await this.showLoadingStage('terrain');
       if (this.isDisposed) return;
 
       const { scene, physics, callbacks } = this;
@@ -1064,6 +1082,8 @@ export class GameEngine {
         editor.clearHistory();
       };
 
+      await this.showLoadingStage('world');
+      if (this.isDisposed) return;
       // Resume the last session, else start in the shipped default world, else dress a fresh one
       const resumed = this.world.saves.load(AUTOSAVE_SLOT);
       if (this.world.saves.needsRecovery) throw new Error(t('pause.saveRecoveryFailed'));
@@ -1091,6 +1111,8 @@ export class GameEngine {
       if (DEV_TOOLS_ENABLED) (window as unknown as { dev: unknown }).dev = this.createDevApi();
 
       // Compile every shader now, behind the loading screen, instead of on first sight in play
+      await this.showLoadingStage('models');
+      if (this.isDisposed) return;
       await this.prewarmShaders();
       if (this.isDisposed) return;
 
@@ -1127,14 +1149,15 @@ export class GameEngine {
         loadCropBillboards(), loadTreeModels(), loadAppleModels()]);
       await Promise.race([assets, new Promise((r) => setTimeout(r, 6000))]);
       if (this.isDisposed) return;
-      // Let the models' own load callbacks attach their meshes to the scene first
-      await new Promise((r) => setTimeout(r, 0));
+      await this.showLoadingStage('shaders');
       if (this.isDisposed) return;
       this.world?.terrain.updateLod(this.camera.camera.position);
+      this.prepareBuildingShaders();
       const timeout = new Promise<void>((r) => setTimeout(r, 4000));
       await Promise.race([this.renderer.compileAsync(this.scene, this.camera.camera).then(() => undefined), timeout]);
       if (this.isDisposed) return;
-      this.flushBuildings();
+      await this.showLoadingStage('scene');
+      if (this.isDisposed) return;
       this.warmUpGpuUploads(this.camera.camera);
     } catch (err) {
       console.warn('Shader prewarm failed', err);
@@ -1143,8 +1166,12 @@ export class GameEngine {
     this.shaderPrewarmPrograms = this.renderer.info.programs?.length ?? 0;
   }
 
-  private flushBuildings(): void {
-    this.world?.character.buildAbility?.buildingManager?.flushPendingRegeneration();
+  private prepareBuildingShaders(): void {
+    const buildings = this.world?.character.buildAbility?.buildingManager;
+    if (!buildings) return;
+    buildings.flushPendingRegeneration();
+    // Compile the cutaway variant on load with its effect inactive.
+    patchCutawayMaterials(buildings.group);
   }
 
   /** Set when a save was loaded during play: the next frame first runs warmUpGpuUploads. */
@@ -1645,6 +1672,7 @@ export class GameEngine {
     if (this.gpuWarmupPending) {
       this.gpuWarmupPending = false;
       w.terrain.updateLod(camera.position);
+      this.prepareBuildingShaders();
       this.warmUpGpuUploads(camera);
     }
     w.terrain.updateLod(camera.position, seaLevel);

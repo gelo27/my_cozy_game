@@ -18,7 +18,8 @@ import { causticsUniforms, CAUSTICS_GLSL } from '../scene/WaterEffects';
 import { rippleSimUniforms } from '../scene/WaterRippleSim';
 import { TRAIL_HALF, TRAIL_SIZE } from './GrassTrail';
 import { paintGroundSurface } from './TerrainSurfaceTextures';
-import { getRockSurfaceTexture, ROCK_SURFACE_TONE_GLSL } from './RockSurfaceTexture';
+import { getRockSurfaceTexture, rockSurfaceMean, ROCK_SURFACE_TONE_GLSL } from './RockSurfaceTexture';
+import { TEXTURE_SAMPLING_LOD_GLSL } from './TextureSamplingLod';
 import { ROCK_PALETTES } from './GeneratedRocks';
 import { periodicNoise } from './SurfacePatterns';
 import type { RockContactMaps } from './GeneratedRockMaterial';
@@ -150,12 +151,10 @@ export class TerrainSystem {
   private readonly tileTex: THREE.DataTexture;
   private rockHeightMap?: { texture: THREE.DataTexture; data: Uint16Array };
   private tileFullPending = true;
+  /** Linear RGBA8 per cell: cultivated, basin potential, wetness, shelter. No surface IDs here. */
+  private readonly groundData = new Uint8Array(N * N * 4);
   private readonly splatB: THREE.DataTexture;
-  /** CPU-built basin mask (R8, one texel per terrain cell); refreshed only when heights change. */
-  private readonly puddleMaskData = new Uint8Array(N * N);
-  private readonly puddleMaskTex: THREE.DataTexture;
   private puddleMaskDirty = { x0: 0, z0: 0, x1: N - 1, z1: N - 1 };
-  private puddleMaskFullPending = true;
   private splatDirty = true;
   /**
    * A whole-texture splat upload is queued for this frame's render: partial ranges must not be
@@ -222,24 +221,19 @@ export class TerrainSystem {
     this.tileTex.generateMipmaps = false;
     this.tileTex.unpackAlignment = 1;
     this.tileTex.onUpdate = () => { this.tileFullPending = false; };
-    this.splatB = new THREE.DataTexture(new Uint8Array(N * N * 4), N, N, THREE.RGBAFormat);
+    this.splatB = new THREE.DataTexture(this.groundData, N, N, THREE.RGBAFormat);
     this.splatB.magFilter = THREE.LinearFilter;
     this.splatB.minFilter = THREE.LinearFilter;
     this.splatB.generateMipmaps = false;
     this.splatB.needsUpdate = true;
-    this.puddleMaskTex = new THREE.DataTexture(this.puddleMaskData, N, N, THREE.RedFormat, THREE.UnsignedByteType);
-    this.puddleMaskTex.magFilter = THREE.LinearFilter;
-    this.puddleMaskTex.minFilter = THREE.LinearFilter;
-    this.puddleMaskTex.generateMipmaps = false;
-    this.puddleMaskTex.unpackAlignment = 1;
-    this.puddleMaskTex.colorSpace = THREE.NoColorSpace;
+    this.splatB.colorSpace = THREE.NoColorSpace;
+    this.splatB.onUpdate = () => { this.splatFullPending = false; };
 
     this.material = this.createMaterial();
     this.generateDefaultWorld();
     riverWorld.setPlacementGround((x, z) => this.getPlacementHeight(x, z));
     this.recutTerrainRivers();
     this.rebuildPuddleMask(0, 0, N - 1, N - 1);
-    this.puddleMaskFullPending = true;
     this.buildChunks();
     this.createWorldBounds();
   }
@@ -353,7 +347,7 @@ export class TerrainSystem {
     const ix = Math.floor(x + WORLD_HALF);
     const iz = Math.floor(z + WORLD_HALF);
     if (ix < 0 || iz < 0 || ix >= N || iz >= N) return 0;
-    return this.puddleMaskData[iz * N + ix] / 255;
+    return this.groundData[(iz * N + ix) * 4 + 1] / 255;
   }
 
   /** Painted and natural puddles can hold rain only above the local surface water. */
@@ -364,7 +358,7 @@ export class TerrainSystem {
   }
 
   /** Texture shared with terrain / grass shaders; no per-frame copies. */
-  public get puddleMaskTexture(): THREE.Texture { return this.puddleMaskTex; }
+  public get groundMaskTexture(): THREE.Texture { return this.splatB; }
   public get puddleFill(): number { return this.uniforms.uPuddleFill.value; }
 
   // ---------------------------------------------------------------- editing
@@ -580,8 +574,6 @@ export class TerrainSystem {
   public update(dt: number): void {
     this.uniforms.uWaterLevel.value = worldSettings.waterLevel;
     this.uniforms.uTerrTime.value = (this.uniforms.uTerrTime.value + dt) % 1000;
-    // Last frame's render took the queued full upload
-    this.splatFullPending = false;
     if (this.dirtyChunks.size) {
       for (const c of this.dirtyChunks) this.writeChunkGeometry(c);
       this.dirtyChunks.clear();
@@ -590,7 +582,7 @@ export class TerrainSystem {
       this.uploadSplat();
       this.splatDirty = false;
     }
-    if (this.puddleMaskFullPending || this.puddleMaskDirty.x0 <= this.puddleMaskDirty.x1) this.uploadPuddleMask();
+    if (this.puddleMaskDirty.x0 <= this.puddleMaskDirty.x1) this.uploadPuddleMask();
     this.physicsTimer -= dt;
     if (this.physicsDirtyChunks.size && this.physicsTimer <= 0) {
       this.rebuildDirtyColliders();
@@ -615,7 +607,7 @@ export class TerrainSystem {
       const basin = ((near + far) / 16) - center;
       const slope = Math.hypot((sample(x + 1, z) - sample(x - 1, z)) * 0.5, (sample(x, z + 1) - sample(x, z - 1)) * 0.5);
       const basinMask = THREE.MathUtils.smoothstep(basin, 0.08, 0.42) * (1 - THREE.MathUtils.smoothstep(slope, 0.16, 0.5));
-      this.puddleMaskData[z * N + x] = Math.round(basinMask * 255);
+      this.groundData[(z * N + x) * 4 + 1] = Math.round(basinMask * 255);
     }
     const r = this.puddleMaskDirty;
     r.x0 = Math.min(r.x0, ax); r.z0 = Math.min(r.z0, az);
@@ -625,15 +617,16 @@ export class TerrainSystem {
   private uploadPuddleMask(): void {
     const r = this.puddleMaskDirty;
     const rows = r.z1 - r.z0 + 1;
-    if (this.puddleMaskFullPending || rows * (r.x1 - r.x0 + 1) > (N * N) / 4) {
-      this.puddleMaskTex.clearUpdateRanges();
-      this.puddleMaskFullPending = true;
-    } else {
-      const count = (r.x1 - r.x0 + 1) * 4;
-      for (let z = r.z0; z <= r.z1; z++) this.puddleMaskTex.addUpdateRange((z * N + r.x0) * 4, count);
+    if (!this.splatFullPending) {
+      if (rows * (r.x1 - r.x0 + 1) > (N * N) / 4) {
+        this.splatB.clearUpdateRanges();
+        this.splatFullPending = true;
+      } else {
+        const count = (r.x1 - r.x0 + 1) * 4;
+        for (let z = r.z0; z <= r.z1; z++) this.splatB.addUpdateRange((z * N + r.x0) * 4, count);
+      }
+      this.splatB.needsUpdate = true;
     }
-    this.puddleMaskTex.needsUpdate = true;
-    this.puddleMaskFullPending = false;
     r.x0 = N; r.z0 = N; r.x1 = -1; r.z1 = -1;
   }
 
@@ -943,13 +936,6 @@ export class TerrainSystem {
     const x0 = Math.max(0, r.x0 - 1), z0 = Math.max(0, r.z0 - 1);
     const x1 = Math.min(N - 1, r.x1 + 1), z1 = Math.min(N - 1, r.z1 + 1);
     writeTerrainTileRules(this.tileData, this.tiles, N, x0, z0, x1, z1);
-    if (this.splatFullPending || (r.z1 - r.z0 + 1) * (r.x1 - r.x0 + 1) > (N * N) / 4) {
-      if (!this.splatFullPending) {
-        this.splatB.clearUpdateRanges();
-        this.splatB.needsUpdate = true;
-      }
-      this.splatFullPending = true;
-    }
     if (this.tileFullPending || (z1 - z0 + 1) * (x1 - x0 + 1) > (N * N) / 4) {
       this.tileTex.clearUpdateRanges();
       this.tileFullPending = true;
@@ -1014,7 +1000,7 @@ export class TerrainSystem {
   }
 
   private writeSplatChannel(gx: number, gz: number, w: number, h: number, channel: 0 | 2, v: number): void {
-    const b = this.splatB.image.data as Uint8Array;
+    const b = this.groundData;
     const ixStart = Math.floor(gx) + WORLD_HALF;
     const izStart = Math.floor(gz) + WORLD_HALF;
     const x0 = Math.max(0, ixStart);
@@ -1045,7 +1031,7 @@ export class TerrainSystem {
    * rain and get no fallen snow. Replaces the previous set; kept in splatB's alpha channel.
    */
   public setShelter(rects: { x0: number; z0: number; x1: number; z1: number }[]): void {
-    const b = this.splatB.image.data as Uint8Array;
+    const b = this.groundData;
     const next: number[] = [];
     for (const r of rects) {
       // Cells whose centre lies inside the rectangle
@@ -1079,7 +1065,7 @@ export class TerrainSystem {
     const ix = Math.floor(x) + WORLD_HALF;
     const iz = Math.floor(z) + WORLD_HALF;
     if (ix < 0 || iz < 0 || ix >= N || iz >= N) return false;
-    return (this.splatB.image.data as Uint8Array)[(iz * N + ix) * 4 + 3] > 127;
+    return this.groundData[(iz * N + ix) * 4 + 3] > 127;
   }
 
   private createMaterial(): THREE.MeshLambertMaterial {
@@ -1104,9 +1090,9 @@ export class TerrainSystem {
         tRiver: { value: riverWorld.texture },
         tTiles: { value: this.tileTex },
         tSplatB: { value: this.splatB },
-        tPuddleMask: { value: this.puddleMaskTex },
         uWorldSize: { value: WORLD_SIZE },
         uCliffTint: { value: cliffTint },
+        uRockSurfaceMean: { value: rockSurfaceMean },
       });
       for (const [k, v] of Object.entries(layers)) shader.uniforms[k] = { value: v };
 
@@ -1130,6 +1116,7 @@ varying float vShade;
 uniform sampler2D tGrass, tRock, tTiles, tSplatB, tRiver;
 uniform vec3 uCliffTint;
 ${ROCK_SURFACE_TONE_GLSL}
+${TEXTURE_SAMPLING_LOD_GLSL}
 uniform highp sampler2DArray tLayers;
 ${SURFACE_GLSL}
 uniform float uWorldSize;
@@ -1137,7 +1124,6 @@ uniform float uWaterLevel;
 uniform float uRainWet;
 uniform float uRainFall;
 uniform float uPuddleFill;
-uniform sampler2D tPuddleMask;
 uniform vec3 uPuddleSkyH, uPuddleSkyZ, uPuddleCloud, uPuddleCloudShade, uPuddleSunDir, uPuddleSunColor;
 uniform float uPuddleCloudCover;
 uniform float uTerrTime;
@@ -1161,7 +1147,8 @@ vec3 rockCliffSample(vec2 uv, vec2 dx, vec2 dy, float variantMix) {
   vec3 b = textureGrad(tRock, turn * uv + vec2(0.57, 0.27), turn * dx, turn * dy).rgb;
   return mix(a, b, smoothstep(-0.4, 0.4, variantMix));
 }
-vec3 rockTriplanar(vec3 worldDX, vec3 worldDY) {
+vec3 rockTriplanar(vec3 worldDX, vec3 worldDY, float detail) {
+  if (detail <= 0.0) return uCliffTint * rockSurfaceTone(uRockSurfaceMean);
   vec3 w = abs(normalize(vTerrN));
   w = w * w * w * w;
   w /= w.x + w.y + w.z;
@@ -1178,12 +1165,19 @@ vec3 rockTriplanar(vec3 worldDX, vec3 worldDY) {
   if (w.y > 0.01) { c += rockCliffSample(p.xz, dx.xz, dy.xz, variantMix) * w.y; weight += w.y; }
   if (w.x > 0.01) { c += rockCliffSample(p.zy + 0.37, dx.zy, dy.zy, variantMix) * w.x; weight += w.x; }
   if (w.z > 0.01) { c += rockCliffSample(p.xy + 0.71, dx.xy, dy.xy, variantMix) * w.z; weight += w.z; }
-  return uCliffTint * rockSurfaceTone(c / weight);
+  return uCliffTint * rockSurfaceTone(mix(uRockSurfaceMean, c / weight, detail));
 }
 #ifndef TERRAIN_LITE
 // Three neighbouring hex centres form a triangle. Each centre has a fixed transform:
 // both sides of a triangle edge use the same two samples there, so no seam can appear.
-vec3 terrHexColor(vec2 uv, vec2 dx, vec2 dy, int layer) {
+vec3 terrHexColor(vec2 uv, vec2 dx, vec2 dy, int layer, float detail) {
+  // Only the transition band needs both the regular and stochastic samples.
+  vec3 base = vec3(0.0);
+  if (detail < 1.0) {
+    base = layer < 0 ? textureGrad(tGrass, uv, dx, dy).rgb
+      : textureGrad(tLayers, vec3(uv, float(layer)), dx, dy).rgb;
+    if (detail <= 0.0) return base;
+  }
   vec2 skew = vec2(uv.x - uv.y * 0.5773503, uv.y * 1.1547005) * 0.81;
   ivec2 cell = ivec2(floor(skew));
   vec2 f = fract(skew);
@@ -1212,7 +1206,7 @@ vec3 terrHexColor(vec2 uv, vec2 dx, vec2 dy, int layer) {
       : textureGrad(tLayers, vec3(p, float(layer)), gx, gy).rgb;
     color += sampleColor * w[i];
   }
-  return color;
+  return mix(base, color, detail);
 }
 #endif
 // Reflect into the procedural sky shared by ice and rain puddles.
@@ -1228,11 +1222,11 @@ vec3 terrSkyReflection(vec3 ray, bool polished) {
   return sky + uPuddleSunColor * sunReflection * (polished ? 2.25 : 0.75);
 }
 ${ICE_SURFACE_GLSL}
-vec3 terrSurfaceColor(vec2 uv, vec2 dx, vec2 dy, int id) {
+vec3 terrSurfaceColor(vec2 uv, vec2 dx, vec2 dy, int id, float detail) {
   bool lakeIce = id == ${TerrainTileType.LAKE_ICE};
-  if (lakeIce || id == ${TerrainTileType.ICE}) return terrIceColor(uv, dx, dy, float(T_LAYER[id]), lakeIce);
+  if (lakeIce || id == ${TerrainTileType.ICE}) return terrIceColor(uv, dx, dy, float(T_LAYER[id]), lakeIce, detail);
 #ifndef TERRAIN_LITE
-  if (T_HEX[id] > 0.5) return terrHexColor(uv, dx, dy, T_LAYER[id]);
+  if (T_HEX[id] > 0.5) return terrHexColor(uv, dx, dy, T_LAYER[id], detail);
 #endif
   return textureGrad(tLayers, vec3(uv, float(T_LAYER[id])), dx, dy).rgb;
 }
@@ -1240,6 +1234,7 @@ vec3 terrSurfaceColor(vec2 uv, vec2 dx, vec2 dy, int id) {
 ${SNOW_GLINT_GLSL}
 #endif
 vec3 terrainColor() {
+  float surfaceDetail = textureDetailWeight(distance(cameraPosition, vTerrWorld));
   vec2 suv = (vTerrWorld.xz + uWorldSize * 0.5) / uWorldSize;
   vec4 groundDetail = texture2D(tSplatB, suv);
   vec2 uv = vTerrWorld.xz * 0.5;
@@ -1333,7 +1328,7 @@ vec3 terrainColor() {
         snowTileW += w;
         continue;
       }
-      vec3 layerColor = terrSurfaceColor(uv, duvX, duvY, id);
+      vec3 layerColor = terrSurfaceColor(uv, duvX, duvY, id, surfaceDetail);
       if (id == ${TerrainTileType.DIRT_ROAD} && groundDetail.r > 0.48) {
         // Four furrows per three metres, with one world-space phase across all fields.
         float row = (vTerrWorld.x + sin(vTerrWorld.z * 2.4) * 0.035) * (4.0 / 3.0);
@@ -1366,7 +1361,7 @@ vec3 terrainColor() {
     (1.0 - smoothstep(waterY + 0.08, waterY + 0.32, vTerrWorld.y)) * smoothstep(0.8, 0.97, river.g), riverBank);
   float bedSand = smoothstep(0.0, 0.08, waterY - vTerrWorld.y) * smoothstep(0.0, 0.8, river.g);
   if (!hasSandColor && (beach > 0.001 || bedSand > 0.0)) {
-    sandColor = terrSurfaceColor(uv, duvX, duvY, ${TerrainTileType.SAND_BEACH});
+    sandColor = terrSurfaceColor(uv, duvX, duvY, ${TerrainTileType.SAND_BEACH}, surfaceDetail);
   }
   // Skip the grass fetches where it is fully covered by a painted surface or shore sand.
   vec3 c = paintedColor;
@@ -1374,14 +1369,14 @@ vec3 terrainColor() {
 #ifdef TERRAIN_LITE
     vec3 grassColor = textureGrad(tGrass, uv, duvX, duvY).rgb;
 #else
-    vec3 grassColor = terrHexColor(uv, duvX, duvY, -1);
+    vec3 grassColor = terrHexColor(uv, duvX, duvY, -1, surfaceDetail);
 #endif
     c = mix(grassColor, paintedColor, paintedCover);
   }
   // Painted sand is already part of the surface blend above; the shore adds sand on top
   if (beach > 0.001) c = mix(c, sandColor, beach);
   float rock = 1.0 - smoothstep(0.62, 0.8, vTerrUpY);
-  if (rock > 0.001) c = mix(c, rockTriplanar(worldDX, worldDY), rock);
+  if (rock > 0.001) c = mix(c, rockTriplanar(worldDX, worldDY, surfaceDetail), rock);
   // Damp soil: watered fields, and in the rain every patch of bare earth (the dirt layer) as one
   // surface; dark wet earth, a little mottled, under the snow
   // splatB.a: ground under a roof (greenhouse, house) stays dry in the rain and gets no snow
@@ -1393,8 +1388,8 @@ vec3 terrainColor() {
   if (vTerrWorld.y <= waterY + ${PUDDLE_SHORE_CLEARANCE}) {
     puddleW = 0.0;
   } else if (uPuddleFill > 0.01) {
-    // The CPU-built mask marks concave basins from terrain heights; read it only while wet.
-    float autoPool = texture2D(tPuddleMask, suv).r * (1.0 - roofed) * smoothstep(0.02, 0.18, uPuddleFill);
+    // Reuse the basin channel of the same filtered cell sample.
+    float autoPool = groundDetail.g * (1.0 - roofed) * smoothstep(0.02, 0.18, uPuddleFill);
     puddleW = max(puddleW, autoPool);
   }
   // Mud and puddle beds: footprints pressed in (dark, wet hollows), and a wet sheen of the sky,

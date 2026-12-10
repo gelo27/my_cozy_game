@@ -78,6 +78,8 @@ export class GrassField {
   /** Blocked by buildings / props (0..255), per 1 m vertex: only the density reads it. */
   private readonly blocked = new Uint8Array(V * V);
   private readonly dataTex: THREE.DataTexture;
+  // A hidden field may receive more edits before the renderer consumes its full upload.
+  private dataFullPending = true;
 
   private readonly uniforms = {
     uNoiseTex: noiseTexUniform,
@@ -101,7 +103,7 @@ export class GrassField {
     uGrTrailC: { value: new THREE.Vector2() },
     uGrTrailK: { value: veg.grassTrail },
     uGrSnow: { value: 0 },
-    uGrPuddleMask: { value: null as THREE.Texture | null },
+    uGrGroundMask: { value: null as THREE.Texture | null },
     uGrPuddleFill: { value: 0 },
   };
   /** 0..1 fallen snow (WeatherSystem.snowCover): blades sink into it, frost over and barely sway. */
@@ -126,6 +128,7 @@ export class GrassField {
     this.heightTex = new THREE.DataTexture(this.heightData, V, V, THREE.RedFormat, THREE.HalfFloatType);
     this.dataTex = new THREE.DataTexture(this.data, V, V, THREE.RGBAFormat);
     this.flowerTex = new THREE.DataTexture(this.flowerData, V, V, THREE.RedFormat);
+    this.dataTex.onUpdate = () => { this.dataFullPending = false; };
     this.flowerTex.unpackAlignment = 1; // 1 byte per texel, rows of odd width
     for (const t of [this.heightTex, this.dataTex, this.flowerTex]) {
       t.magFilter = t.minFilter = THREE.LinearFilter;
@@ -136,7 +139,7 @@ export class GrassField {
     this.uniforms.uGrData.value = this.dataTex;
     this.uniforms.uGrFlower.value = this.flowerTex;
     this.uniforms.uGrColor.value = terrain.grassLayer;
-    this.uniforms.uGrPuddleMask.value = terrain.puddleMaskTexture;
+    this.uniforms.uGrGroundMask.value = terrain.groundMaskTexture;
     this.uniforms.uGrTrail.value = this.trail.texture;
     terrain.setSnowTrail(this.trail.texture, this.trail.center);
 
@@ -329,13 +332,15 @@ export class GrassField {
     if (isEmpty(r)) return;
     const tex = this.dataTex;
     const fl = this.flowerTex;
-    if (r.z1 - r.z0 + 1 <= MAX_RANGE_ROWS) {
+    if (!this.dataFullPending && r.z1 - r.z0 + 1 <= MAX_RANGE_ROWS) {
       const count = r.x1 - r.x0 + 1;
       for (let z = r.z0; z <= r.z1; z++) {
         tex.addUpdateRange((z * V + r.x0) * 4, count * 4);
-        fl.addUpdateRange(z * V + r.x0, count);
+        // Three's WebGL uploader uses four range units per texel even for R8.
+        fl.addUpdateRange((z * V + r.x0) * 4, count * 4);
       }
     } else {
+      this.dataFullPending = true;
       tex.clearUpdateRanges();
       fl.clearUpdateRanges();
     }
@@ -394,7 +399,7 @@ uniform float uGrSea;
 uniform sampler2D uGrHeight;
 uniform sampler2D uGrData;
 uniform sampler2D uGrFlower;
-uniform sampler2D uGrPuddleMask;
+uniform sampler2D uGrGroundMask;
 uniform float uGrPuddleFill;
 uniform sampler2D uGrRiver;
 uniform sampler2D uGrColor;
@@ -423,8 +428,14 @@ float GR_SIZE = uGrSize;
 vec2 grLocal = mod(position.xz - uGrCenter + GR_SIZE * 0.5, GR_SIZE) - GR_SIZE * 0.5;
 vec2 grRoot = uGrCenter + grLocal;
 vec2 grUv = (grRoot + ${half}) / ${size};
-float grY = texture2D(uGrHeight, grUv).r;
 vec4 grD = texture2D(uGrData, grUv);
+// All three vertices share the root. A zero-height blade cannot contribute any pixels.
+float grEdge = 1.0 - smoothstep(GR_SIZE * 0.22, GR_SIZE * 0.49, length(grLocal));
+if (grEdge <= 0.0 || grD.r <= 0.02) {
+  gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+  return;
+}
+float grY = texture2D(uGrHeight, grUv).r;
 vGrShade = grD.g;
 // Same sand rule as the terrain: none on the beach, the river gravel or under water
 vec2 grRiver = texture2D(uGrRiver, grUv).rg;
@@ -432,10 +443,9 @@ float grWaterY = grRiver.g > 0.5 ? max(uGrSea, grRiver.r) : uGrSea;
 float grBeach = (grRiver.g > 0.5 && grWaterY > uGrSea + 0.3)
   ? smoothstep(grWaterY + 0.32, grWaterY + 0.08, grY) * smoothstep(0.8, 0.97, grRiver.g)
   : smoothstep(grWaterY + 0.55, grWaterY + 0.15, grY);
-float grEdge = 1.0 - smoothstep(GR_SIZE * 0.22, GR_SIZE * 0.49, length(grLocal));
 float grDens = grD.r * (1.0 - grBeach);
-float grPool = grY > grWaterY + ${PUDDLE_SHORE_CLEARANCE}
-  ? texture2D(uGrPuddleMask, grUv).r * smoothstep(0.02, 0.2, uGrPuddleFill)
+float grPool = uGrPuddleFill > 0.02 && grY > grWaterY + ${PUDDLE_SHORE_CLEARANCE}
+  ? texture2D(uGrGroundMask, grUv).g * smoothstep(0.02, 0.2, uGrPuddleFill)
   : 0.0;
 // Height: per blade, clumps of taller and shorter grass, thinning out at density borders
 float grClump = grNoise(grRoot * 0.21) * 0.7 + grNoise(grRoot * 0.73 + 5.3) * 0.3;
@@ -446,8 +456,11 @@ float grSnowK = uGrSnow * smoothstep(-0.2, 0.25, uGrSnow * 1.6 - 0.55 + (grClump
 grH *= clamp(1.0 - grSnowK * 1.25, 0.0, 1.0);
 // White flowers: on the flowered meadow about one blade in thirty stands a little taller and
 // carries a flower at its tip (none under snow); same value on all three vertices of a blade
-float grFlK = texture2D(uGrFlower, grUv).r;
-vGrFlower = (fract(aGrRnd.x * 91.7 + aGrRnd.z * 37.3) < 0.035 * grFlK && grSnowK < 0.25) ? 1.0 : 0.0;
+float grFlowerRoll = fract(aGrRnd.x * 91.7 + aGrRnd.z * 37.3);
+vGrFlower = 0.0;
+if (grFlowerRoll < 0.035 && grSnowK < 0.25) {
+  vGrFlower = grFlowerRoll < 0.035 * texture2D(uGrFlower, grUv).r ? 1.0 : 0.0;
+}
 grH *= 1.0 + vGrFlower * 0.3;
 int grVi = gl_VertexID % 3;
 vGrTip = grVi == 2 ? 1.0 : 0.0;

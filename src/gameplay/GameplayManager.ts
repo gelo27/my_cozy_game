@@ -15,6 +15,7 @@ import { SlingshotSystem } from './Slingshot';
 import { LockOnSystem } from './LockOn';
 import { hitFx } from './HitFeedback';
 import { slingshotSounds } from '../audio/SlingshotSounds';
+import type { NpcSongId } from '../audio/voices/npcSongs';
 import { playerHealth } from './PlayerHealth';
 import { fireFx } from '../world/FlameField';
 import { riverWorld } from '../world/rivers/RiverWorld';
@@ -469,6 +470,7 @@ export class GameplayManager {
       this.companion.update(dt, anchor, !this.anchorOverride && !!this.character.swimAbility?.isSwimming);
     }
     this.npcAudioDriving = isDriving;
+    this.npcVoice.updateListener(pos);
     this.workers?.update(dt, pos, animationView);
     this.npcGreetingTimer -= dt;
     if (this.npcGreetingTimer <= 0) {
@@ -892,6 +894,7 @@ export class GameplayManager {
     const w = this.workers?.byId(id);
     if (!w || !this.workers) return;
     if (this.promptWorker === w) this.promptWorker = null;
+    if (w.singing) this.npcVoice.stopSong();
     this.workers.remove(w);
     this.onNotify(t('worker.dismissed', { name: w.name }), 'info');
     this.revision++;
@@ -961,12 +964,27 @@ export class GameplayManager {
   /** A job picked in the radial menu: the worker takes it and the menu closes. */
   public setWorkerRole(w: WorkerNPC, role: WorkerRole): void {
     if (!this.workers) return;
+    if (w.singing) this.npcVoice.stopSong();
     const changed = w.role !== role;
     w.setRole(role);
     if (changed) this.npcVoice.say(w, Math.random() < 0.5 ? 'accept' : 'okay', w.model.group.position, this.playerPosition, true);
     else audioEngine.at(w.getPosition()).playBuildSelect();
     this.onNotify(t('worker.roleSet', { name: w.name, role: this.workers.roleLabel(role), energy: Math.round(w.energy) }), 'info');
     if (this.panel === 'workerMenu') this.openPanel(null);
+  }
+
+  public setWorkerSong(song: NpcSongId | null): void {
+    const worker = this.menuWorker;
+    if (!worker || this.workers?.byId(worker.id) !== worker || worker.asleep) return;
+    this.openPanel(null);
+    if (worker.singing) this.npcVoice.stopSong();
+    if (!song) return;
+    worker.singing = song;
+    void this.npcVoice.sing(worker, worker.model.group.position, song, () => {
+      worker.singing = null;
+    }).then((started) => {
+      if (!started) this.onNotify(t('workers.songUnavailable'), 'info');
+    });
   }
 
   /** Player position (the radial menu closes when the player walks away from the worker). */

@@ -22,6 +22,12 @@ const QUALITY_OPTIONS: { value: GraphicsQuality; label: TKey }[] = [
   { value: 'standard', label: 'pause.qualityStandard' },
   { value: 'performance', label: 'pause.qualityPerformance' },
 ];
+const VOICE_LANGUAGES = [
+  { id: 'auto', label: null },
+  { id: 'uk', label: 'Українська' },
+  { id: 'en', label: 'English' },
+  { id: 'ru', label: 'Русский' },
+] as const;
 
 const Range: React.FC<{ value: number; min?: number; max?: number; step?: number; disabled?: boolean; onChange(v: number): void }> = ({
   value, min = 0, max = 1, step = 0.01, disabled, onChange,
@@ -140,6 +146,19 @@ export const PauseMenu: React.FC<{ onResume(): void; onSave(): void; onRespawn()
               <span className="w-10 text-right text-xs tabular-nums">{s[c.on] ? pct(s[c.key]) : '—'}</span>
             </Row>
           ))}
+          <label className="flex items-center justify-between gap-3 pt-1 text-sm font-semibold">
+            <span>{t('pause.voiceLanguage')}</span>
+            <select
+              value={s.npcVoiceLanguage}
+              onChange={(e) => {
+                const language = VOICE_LANGUAGES.find(({ id }) => id === e.target.value);
+                if (language) updateUserSettings({ npcVoiceLanguage: language.id });
+              }}
+              className="min-h-9 min-w-0 rounded-xl border border-[#e9dcc3] bg-white px-2"
+            >
+              {VOICE_LANGUAGES.map(({ id, label }) => <option key={id} value={id}>{label ?? t('pause.voiceLanguageAuto')}</option>)}
+            </select>
+          </label>
         </div>
 
         <label className="flex items-center justify-between gap-3 mb-4 text-sm font-semibold">

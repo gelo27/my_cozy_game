@@ -56,7 +56,8 @@ export class CompanionNPC extends NPCAgent {
       // The usual following offset can put the goal back outside when the player just entered.
       const playerFeet = CompanionNPC._goal.set(player.x, goalY, player.z);
       const feet = this.getFeet(CompanionNPC._followFeet);
-      const throughDoor = this.crossingDoor || (flat < 5 && !!this.nav.doorBetween(feet, playerFeet, this.lineClear(feet, playerFeet)));
+      const throughDoor = this.crossingDoor || (flat < 5 && !!this.nav.doorBetween(feet, playerFeet,
+        this.lineClear(feet, playerFeet) ? 'opening' : 'nearby'));
       if (dist > STOP_DIST || headingAshore || throughDoor) {
         if (throughDoor || swimmingGoal || headingAshore || otherFloor || flat < 0.5) {
           // Use the player’s shore side or floor by aiming at their exact column.

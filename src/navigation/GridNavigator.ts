@@ -83,7 +83,7 @@ export interface NavStairs {
 }
 
 /** A path waypoint; `door` is set on the points just before and after a doorway. */
-export type PathPoint = THREE.Vector3 & { door?: NavDoor };
+export type PathPoint = THREE.Vector3 & { door?: NavDoor; doorExit?: boolean; precise?: boolean };
 
 export interface RouteInspection {
   path: PathPoint[];
@@ -120,6 +120,8 @@ const MAX_SLOPE_STEP = 0.62;
  */
 const DOOR_BAND = 0.4;
 const DOOR_APPROACH = 0.7;
+// Local detours along a wall. Keep the exact cylinder probes bounded.
+const DOOR_DETOUR = 6;
 /** Within this (m) of a goal on another floor, a partial search stops short instead of walking under it. */
 const SEARCH_NEAR = 6;
 const ROAD_MIN_DISTANCE = 18;
@@ -263,7 +265,8 @@ export class GridNavigator {
    * Path from `start` to `goal` as world points (the first point is the next waypoint, the last is
    * the goal or the closest reachable point). Empty when no progress is possible.
    */
-  public findPath(start: THREE.Vector3, goal: THREE.Vector3, maxNodes = 2500, sampleBudget = 160): PathPoint[] {
+  public findPath(start: THREE.Vector3, goal: THREE.Vector3, maxNodes = 2500, sampleBudget = 160,
+    doorSearchRadius = DOOR_DETOUR, preciseGoal = false): PathPoint[] {
     if (this.cfg.roads) this.refreshRoadClearance();
     else this.checkRevision();
     this.lastPartial = false;
@@ -271,41 +274,59 @@ export class GridNavigator {
     this.sampleLimit = this.samples + sampleBudget;
     this.sampleWater = !!this.cfg.waterPathHeight;
     try {
-      return this.plan(start, goal, maxNodes);
+      return this.plan(start, goal, maxNodes, true, doorSearchRadius, preciseGoal);
     } finally {
       this.sampleLimit = Infinity;
       this.sampleWater = false;
     }
   }
 
-  private plan(start: THREE.Vector3, goal: THREE.Vector3, maxNodes: number, useRoads = true): PathPoint[] {
-    const s = this.routeEndpoint(start);
+  private plan(start: THREE.Vector3, goal: THREE.Vector3, maxNodes: number, useRoads = true,
+    doorSearchRadius = DOOR_DETOUR, preciseGoal = false): PathPoint[] {
+    // An agent can stand safely beside the wall while the centre of its grid cell intersects it.
+    const startNeedsExact = !this.snap(start.x, start.z, start.y);
+    const s = this.routeEndpoint(start, startNeedsExact);
     if (!s) {
       // Pressed against a wall: the agent's own cell fails the clearance test, step off it first
       const free = this.nearestWalkable(start, 2);
       if (!free) return [];
       const off = new THREE.Vector3(free.x, free.y, free.z) as PathPoint;
-      return [off, ...this.plan(off, goal, maxNodes, useRoads)];
+      return [off, ...this.plan(off, goal, maxNodes, useRoads, doorSearchRadius, preciseGoal)];
     }
-    let g = this.routeEndpoint(goal);
+    let g = this.routeEndpoint(goal, preciseGoal);
     if (!g) g = this.nearestWalkable(goal);
     if (!g) return [];
     const goalPt = new THREE.Vector3(g.x, g.y, g.z) as PathPoint;
+    if (preciseGoal) goalPt.precise = true;
 
     // Try the aligned doorway route even if a straight line would hit the jamb.
     const direct = this.withDoorPoints(start.x, start.z, s.y, [goalPt]);
+    if (startNeedsExact) direct[0].precise = true;
+    // A route starting inside the frame may leave on the same side of its plane.
+    // That leg still needs exact clearance instead of the grid's shifted door cells.
+    if (direct.length === 1) {
+      const door = this.doorwayAt(start, 0.25);
+      if (door && Math.hypot(goalPt.x - door.x, goalPt.z - door.z) <= 2.5) {
+        goalPt.door = door;
+        goalPt.doorExit = true;
+      }
+    }
     if (this.legsClear(start.x, start.z, s.y, direct)) {
       if (this.inspection && useRoads) this.inspection.source = 'direct';
       return direct;
     }
+    delete goalPt.door;
+    delete goalPt.doorExit;
 
     // A path parallel to a wall can start in a blocked grid cell on either side.
     // Try the nearby opening explicitly before searching from those cell centres.
     if (direct.length === 1) {
-      const door = this.doorBetween(start, goalPt);
+      const door = this.doorBetween(start, goalPt, 'detour', doorSearchRadius);
       if (door) {
         const side = Math.sign((start.x - door.x) * door.nx + (start.z - door.z) * door.nz);
-        const via = [this.doorPoint(door, side), this.doorPoint(door, -side), goalPt];
+        const via = this.doorCrossing(start.x, start.z, door, side);
+        if (startNeedsExact) via[0].precise = true;
+        via.push(goalPt);
         if (this.legsClear(start.x, start.z, s.y, via)) {
           if (this.inspection && useRoads) this.inspection.source = 'direct';
           return via;
@@ -341,6 +362,14 @@ export class GridNavigator {
       ay = pts[j].y;
       i = j + 1;
     }
+    // A* stops at a cell centre. Reach the requested point within that cell
+    // when the real final step is clear, e.g. at a tight bedside approach.
+    if (this.toCell(ax) === this.toCell(goalPt.x) && this.toCell(az) === this.toCell(goalPt.z) &&
+        Math.hypot(goalPt.x - ax, goalPt.z - az) > 0.001 && Math.abs(ay - goalPt.y) < 0.35 &&
+        Math.abs(this.segmentHeight(ax, az, ay, goalPt.x, goalPt.z, false, undefined, undefined, undefined, true) - goalPt.y) < 0.35) {
+      out.push(goalPt);
+    }
+    if (startNeedsExact && out.length) out[0].precise = true;
     return out;
   }
 
@@ -494,8 +523,8 @@ export class GridNavigator {
         // Replace an intermediate grid node on the plane with the aligned pair.
         // A route starting on the threshold only needs the exit.
         if (t === 0 && out.length) out.pop();
-        if (t > 0 || p !== path[0]) out.push(this.doorPoint(door, side));
-        out.push(this.doorPoint(door, -side));
+        if (p === path[0]) out.push(...this.doorCrossing(ax, az, door, side));
+        else out.push(this.doorPoint(door, side), this.doorPoint(door, -side, true));
       }
       out.push(p);
       ax = p.x;
@@ -505,40 +534,87 @@ export class GridNavigator {
     return out;
   }
 
+  // A fresh plan inside the aligned passage must not send the agent back to the entrance.
+  private doorCrossing(x: number, z: number, d: NavDoor, side: number): PathPoint[] {
+    const dx = x - d.x, dz = z - d.z;
+    const exit = this.doorPoint(d, -side, true);
+    if (Math.abs(dx * d.nx + dz * d.nz) < DOOR_APPROACH &&
+        Math.abs(dx * d.nz - dz * d.nx) + this.cfg.radius <= d.half) return [exit];
+    return [this.doorPoint(d, side), exit];
+  }
+
   /** Waypoint on the door centre line, clear of the frame. */
-  private doorPoint(d: NavDoor, side: number): PathPoint {
+  private doorPoint(d: NavDoor, side: number, exit = false): PathPoint {
     const off = DOOR_APPROACH * side;
     const p: PathPoint = new THREE.Vector3(d.x + d.nx * off, d.y, d.z + d.nz * off);
     p.door = d;
+    p.doorExit = exit;
     return p;
   }
 
-  private nearDoor(d: NavDoor, x: number, z: number, y: number): boolean {
+  private nearDoor(d: NavDoor, x: number, z: number, y: number, span = DOOR_DETOUR): boolean {
     const dx = x - d.x, dz = z - d.z;
     return Math.abs(y - d.y) < 0.8 &&
       Math.abs(dx * d.nx + dz * d.nz) <= DOOR_APPROACH + this.cfg.cell &&
-      Math.abs(dx * d.nz - dz * d.nx) <= d.half + 2;
+      Math.abs(dx * d.nz - dz * d.nx) <= span;
   }
 
-  private routeEndpoint(p: THREE.Vector3) {
+  private routeEndpoint(p: THREE.Vector3, precise = false) {
+    if (precise) {
+      const actual = this.query(p.x, p.z, p.y, this.doorClearance);
+      return actual.walkable ? { x: p.x, y: actual.y, z: p.z } : null;
+    }
     const cell = this.snap(p.x, p.z, p.y);
     if (cell || !this.doors.some(d => this.nearDoor(d, p.x, p.z, p.y))) return cell;
     const actual = this.query(p.x, p.z, p.y, this.doorClearance);
     return actual.walkable ? { x: p.x, y: actual.y, z: p.z } : null;
   }
 
+  /** Is a standing or lying character here close enough to obstruct an opening? */
+  public doorwayAt(p: { x: number; y: number; z: number }, padding: number): NavDoor | undefined {
+    this.checkRevision();
+    return this.doors.find(d => {
+      const dx = p.x - d.x, dz = p.z - d.z;
+      return Math.abs(p.y - d.y) < 0.8 &&
+        Math.abs(dx * d.nx + dz * d.nz) <= padding &&
+        Math.abs(dx * d.nz - dz * d.nx) <= d.half + padding;
+    });
+  }
+
+  /** A clear floor position off the threshold, preferably on the current side. */
+  public doorwayEscape(p: THREE.Vector3, door: NavDoor, padding: number): THREE.Vector3 | null {
+    const depth = (p.x - door.x) * door.nx + (p.z - door.z) * door.nz;
+    const side = Math.sign(depth) || 1;
+    for (const direction of [side, -side]) {
+      for (const lateral of [0, -0.6, 0.6]) {
+        const depth = direction * (padding + 0.5);
+        const x = door.x + door.nx * depth + door.nz * lateral;
+        const z = door.z + door.nz * depth - door.nx * lateral;
+        const y = this.routeHeight(p.x, p.z, p.y, x, z, door, true);
+        if (!Number.isFinite(y) || Math.abs(y - p.y) > 0.6) continue;
+        const target = new THREE.Vector3(x, y, z);
+        if (!this.doorwayAt(target, padding)) return target;
+      }
+    }
+    return null;
+  }
+
   /** Nearest local doorway separating two floor positions, including approaches along the wall. */
-  public doorBetween(a: THREE.Vector3, b: THREE.Vector3, throughOpeningOnly = false): NavDoor | undefined {
+  public doorBetween(a: THREE.Vector3, b: THREE.Vector3, mode: 'opening' | 'nearby' | 'detour' = 'nearby',
+    detourRadius = DOOR_DETOUR): NavDoor | undefined {
     this.checkRevision();
     let best: NavDoor | undefined;
     let distance = Infinity;
     for (const d of this.doors) {
       if (Math.abs(b.y - d.y) >= 0.8 || Math.abs(a.y - d.y) >= 0.8) continue;
-      if (!this.nearDoor(d, a.x, a.z, a.y) && !this.nearDoor(d, b.x, b.z, b.y)) continue;
+      const local = mode === 'detour' && Math.hypot(a.x - d.x, a.z - d.z) <= detourRadius &&
+        Math.hypot(b.x - d.x, b.z - d.z) <= detourRadius;
+      const span = mode === 'detour' ? DOOR_DETOUR : d.half + 2;
+      if (!local && !this.nearDoor(d, a.x, a.z, a.y, span) && !this.nearDoor(d, b.x, b.z, b.y, span)) continue;
       const sa = (a.x - d.x) * d.nx + (a.z - d.z) * d.nz;
       const sb = (b.x - d.x) * d.nx + (b.z - d.z) * d.nz;
       if (sa * sb >= 0) continue;
-      if (throughOpeningOnly) {
+      if (mode === 'opening') {
         const t = sa / (sa - sb);
         const x = a.x + (b.x - a.x) * t - d.x;
         const z = a.z + (b.z - a.z) * t - d.z;
@@ -558,7 +634,7 @@ export class GridNavigator {
     for (let i = 0; i < pts.length; i++) {
       const p = pts[i];
       const door = p.door ?? pts[i - 1]?.door;
-      if (!(Math.abs(this.segmentHeight(ax, az, ay, p.x, p.z, false, ground, door, door?.closedLeaf) - p.y) < 0.6)) return false;
+      if (!(Math.abs(this.segmentHeight(ax, az, ay, p.x, p.z, false, ground, door, door?.closedLeaf, p.precise) - p.y) < 0.6)) return false;
       ax = p.x;
       az = p.z;
       ay = p.y;
@@ -605,18 +681,18 @@ export class GridNavigator {
   }
 
   /** Floor under a worker's next short step, using the same clearance and water cells as planning. */
-  public routeHeight(ax: number, az: number, ay: number, bx: number, bz: number, door?: NavDoor): number {
+  public routeHeight(ax: number, az: number, ay: number, bx: number, bz: number, door?: NavDoor, precise = false): number {
     this.checkRevision();
     this.sampleWater = !!this.cfg.waterPathHeight;
     try {
-      return this.segmentHeight(ax, az, ay, bx, bz, false, undefined, door);
+      return this.segmentHeight(ax, az, ay, bx, bz, false, undefined, door, undefined, precise);
     } finally {
       this.sampleWater = false;
     }
   }
 
   private segmentHeight(ax: number, az: number, ay: number, bx: number, bz: number, cachedOnly: boolean,
-    ground?: (x: number, z: number) => number, door?: NavDoor, skipLeaf?: number): number {
+    ground?: (x: number, z: number) => number, door?: NavDoor, skipLeaf?: number, precise = false): number {
     const dx = bx - ax;
     const dz = bz - az;
     const len = Math.hypot(dx, dz);
@@ -624,12 +700,12 @@ export class GridNavigator {
     const n = Math.max(1, Math.ceil(len / step));
     let y = ay;
     let lastCx = this.toCell(ax), lastCz = this.toCell(az);
-    let wasExact = !!door && this.nearDoor(door, ax, az, y);
+    let wasExact = precise || (!!door && this.nearDoor(door, ax, az, y));
     for (let i = 1; i <= n; i++) {
       const t = i / n;
       const x = ax + dx * t, z = az + dz * t;
       const cx = this.toCell(x), cz = this.toCell(z);
-      const exact = !!door && this.nearDoor(door, x, z, y);
+      const exact = precise || (!!door && this.nearDoor(door, x, z, y));
       if (exact && this.samples >= this.roadProbeLimit) return NaN;
       if (!exact && !wasExact && i > 1 && cx === lastCx && cz === lastCz) continue;
       // Moving diagonally between cells: both side cells must be open too (no clipping corners)

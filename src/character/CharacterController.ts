@@ -244,6 +244,7 @@ export class CharacterController {
   ) {
     this.spawnPosition = spawnPos.clone();
     this.model = new CharacterModel();
+    this.model.faceAnimation.idleGlances = true;
     this.model.onFootstep = (intensity) => this.onFootstep?.(intensity, this.groundInfo.surfaceHitPoint, this.groundCollider);
     this.scene.add(this.model.group);
     if (particleManager) {

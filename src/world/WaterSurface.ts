@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { TEXTURE_SAMPLING_LOD_GLSL } from './TextureSamplingLod';
 import { riverWorld, type GridRect } from './rivers/RiverWorld';
 import { isMobileDevice, SEA_FLOOR_Y, WORLD_SIZE } from './WorldSettings';
 import { waterSettings } from './WaterSettings';
@@ -126,6 +127,12 @@ vec2 wsBed(vec2 xz, float inIsland) {
  * light / dark from the waves, wob = a small wobble for edges.
  */
 // Capture the pixel footprint before branching on river or estuary coverage.
+${TEXTURE_SAMPLING_LOD_GLSL}
+float wsSamplingWeight(float dist) {
+  return uWsLite > 0.5
+    ? 1.0 - smoothstep(${LITE_WAVE_START.toFixed(1)}, ${LITE_WAVE_END.toFixed(1)}, dist)
+    : textureDetailWeight(dist);
+}
 mat2 wsWaveGrad(vec2 p) {
   return mat2(dFdx(p), dFdy(p)) * ${MOBILE_WAVE_FILTER};
 }
@@ -134,9 +141,7 @@ vec2 wsWaves(vec2 p, mat2 grad, float dist, out float shade, out float wob) {
   vec2 uv1 = p * uWsWaveB.x + uWsTime * uWsWaveA.w * vec2(0.011, 0.007);
   vec3 n1 = textureGrad(uWsNormals, uv1, grad[0] * uWsWaveB.x, grad[1] * uWsWaveB.x).xyz * 2.0 - 1.0;
   vec3 n2 = n1;
-  float layerMix = uWsLite > 0.5
-    ? 1.0 - smoothstep(${LITE_WAVE_START.toFixed(1)}, ${LITE_WAVE_END.toFixed(1)}, dist)
-    : 1.0;
+  float layerMix = wsSamplingWeight(dist);
   if (layerMix > 0.0) {
     vec2 uv2 = p * uWsWaveB.y + uWsTime * uWsWaveA.w * vec2(-0.015, 0.010);
     vec3 second = textureGrad(uWsNormals, uv2, grad[0] * uWsWaveB.y, grad[1] * uWsWaveB.y).xyz * 2.0 - 1.0;
@@ -214,9 +219,7 @@ ${WATER_SHARED_GLSL}
 uniform sampler2D uEstuary;
 vec2 wsCurrentWaves(vec2 xz, mat2 grad, vec2 current, float dist, out float shade, out float wobble) {
 // Two offset phases let the current bend without stretching the waves over time.
-if (uWsLite > 0.5) {
-  current *= 1.0 - smoothstep(${LITE_WAVE_START.toFixed(1)}, ${LITE_WAVE_END.toFixed(1)}, dist);
-}
+current *= wsSamplingWeight(dist);
 float phase = fract(uWsTime * 0.2);
 vec2 slope = wsWaves(xz - current * (phase * 5.0), grad, dist, shade, wobble);
 if (dot(current, current) > 0.000001) {

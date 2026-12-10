@@ -43,7 +43,7 @@ class NpcMeshBatch {
       material.alphaToCoverage === source.alphaToCoverage && material.toneMapped === source.toneMapped;
   }
 
-  public append(matrix: THREE.Matrix4, color: THREE.Color, atlas: NpcAtlasRegion | undefined, faceFrame: number): void {
+  public append(matrix: THREE.Matrix4, color: THREE.Color, atlas: NpcAtlasRegion | undefined, faceFrame: THREE.Vector4 | undefined): void {
     const index = this.mesh.count;
     if (index === this.mesh.instanceMatrix.count) this.grow();
     this.mesh.setMatrixAt(index, matrix);
@@ -52,7 +52,9 @@ class NpcMeshBatch {
       const uv = atlas?.uv ?? IDENTITY_UV;
       this.mesh.geometry.getAttribute('npcAtlasRegion').setXYZW(index, uv.x, uv.y, uv.z, uv.w);
     }
-    if (this.faceTexture) this.mesh.geometry.getAttribute('characterFaceFrame').setX(index, faceFrame);
+    if (faceFrame) {
+      this.mesh.geometry.getAttribute('characterFaceFrame').setXYZW(index, faceFrame.x, faceFrame.y, faceFrame.z, faceFrame.w);
+    }
     this.mesh.count++;
   }
 
@@ -84,7 +86,7 @@ class NpcMeshBatch {
       new Float32Array(capacity * 4), 4,
     ).setUsage(THREE.DynamicDrawUsage));
     if (this.faceTexture) geometry.setAttribute('characterFaceFrame', new THREE.InstancedBufferAttribute(
-      new Float32Array(capacity), 1,
+      new Uint16Array(capacity * 4), 4,
     ).setUsage(THREE.DynamicDrawUsage));
     const mesh = new THREE.InstancedMesh(geometry, this.material, capacity);
     mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
@@ -220,7 +222,7 @@ export class NpcInstancedRenderer {
       batch = new NpcMeshBatch(this.scene, geometry, material, map, !!atlas, face?.texture, this.capacity);
       groups.push(batch);
     }
-    batch.append(mesh.matrixWorld, material.color, atlas, face ? animation.frameAt(this.frameTime, detailed) : 0);
+    batch.append(mesh.matrixWorld, material.color, atlas, face ? animation.frameAt(this.frameTime, detailed, mesh.matrixWorld) : undefined);
     this.hideSource(mesh);
   }
 
