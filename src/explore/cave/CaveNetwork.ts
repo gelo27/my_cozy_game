@@ -4,7 +4,7 @@ import RAPIER from '@dimforge/rapier3d-compat';
 import { PhysicsWorld } from '../../physics/PhysicsWorld';
 import type { ExtraLight } from '../../world/NightLighting';
 import {
-  planCaveNetwork, meshCaveChunks, chunkEntranceDistance, CaveGenRequest, CaveGenOutput, CaveEntranceIn, CaveChunk, CaveLayout, Box,
+  planCaveNetwork, planCaveDig, meshCaveChunks, chunkEntranceDistance, CaveGenRequest, CaveGenOutput, CaveEntranceIn, CaveChunk, CaveLayout, Box,
   CavePlan, CaveMeshJob, CaveMeshResult, CRYSTAL_COLORS, CaveExcavation, appendExcavations,
 } from './CaveGen';
 import { caveCacheKey, loadCaveCache, CaveCacheWriter } from './CaveCache';
@@ -18,6 +18,7 @@ const VIEW_RADIUS = 62;
 const LIGHT_BUCKET = 32;
 /** Colliders built per frame in the background once the mesh data has arrived. */
 const COLLIDERS_PER_FRAME = 6;
+const COLLIDER_BUDGET_MS = 2;
 /** Chunks within this distance of an entrance spawn are meshed first (the network is enterable then). */
 const PRIORITY_RADIUS = 40;
 /** Chunks per worker job after the priority ones. */
@@ -28,6 +29,8 @@ interface PoolWorker {
   busy: boolean;
   /** Build revision whose layout this worker holds (it is sent once per worker per build). */
   rev: number;
+  epoch: number;
+  cutCount: number;
   onReply: ((r: WorkerReply) => void) | null;
 }
 
@@ -60,6 +63,8 @@ interface ChunkView {
   radius: number;
   data: CaveChunk | null;
   body: RAPIER.RigidBody | null;
+  /** Old visible mesh and collider retained until replacement is physically ready. */
+  previous?: ChunkView;
 }
 
 export interface CaveEntranceWorld {
@@ -110,6 +115,7 @@ export class CaveNetwork {
   /** Bumped per build: replies of an older build are ignored. */
   private gen = 0;
   private revCounter = 0;
+  private meshEpoch = 0;
   private build: BuildState | null = null;
   private activeRequest: CaveGenRequest | null = null;
   private inFlight = false;
@@ -177,14 +183,33 @@ export class CaveNetwork {
       layout: layout ? structuredClone(layout) : null, dirty, preserveContents,
       reuseWetPools: preserveContents ? this.wetPools : undefined,
     };
+    this.enqueueRebuild(req);
+  }
+
+  private enqueueRebuild(req: CaveGenRequest): void {
     if (this.inFlight) {
-      // Only the newest layout matters; the dirty areas of every skipped one still need re-meshing
       const prev = this.queued;
-      if (prev) req.dirty = prev.dirty && dirty ? [...prev.dirty, ...dirty] : null;
+      if (prev) {
+        req.dirty = prev.dirty && req.dirty ? [...prev.dirty, ...req.dirty] : null;
+        if (!prev.digOnly || !req.dirty) req.digOnly = false;
+        if (!prev.preserveContents) req.preserveContents = false;
+      }
       this.queued = req;
       return;
     }
     this.start(req, false);
+  }
+
+  private enqueueDig(p: THREE.Vector3, r: number): void {
+    const base = this.latestLayout()!;
+    // Only copy the append-only item list, never the entire immutable authored layout.
+    const next: CaveLayout = { ...base, items: [...base.items, { id: base.nextItem, t: 'dig', x: p.x, y: p.y, z: p.z, r }], nextItem: base.nextItem + 1 };
+    const pad = r + 2;
+    this.enqueueRebuild({
+      seed: this.seed, entrances: this.entrancesIn, coast: this.coast, layout: next,
+      dirty: [{ minX: p.x - pad, maxX: p.x + pad, minY: p.y - pad, maxY: p.y + pad, minZ: p.z - pad, maxZ: p.z + pad }],
+      preserveContents: true, digOnly: true, reuseWetPools: this.wetPools,
+    });
   }
 
   /** Persisted player cuts, applied once the generated layout is available. */
@@ -218,12 +243,7 @@ export class CaveNetwork {
     const r = 1.35;
     // Distant chunks may still be meshing after the entrance is playable. Extend the newest
     // queued layout so a new strike cannot overwrite an earlier queued excavation.
-    const base = this.latestLayout()!;
-    const next = structuredClone(base);
-    const item = { id: next.nextItem++, t: 'dig' as const, x: p.x, y: p.y, z: p.z, r };
-    next.items.push(item);
-    const pad = r + 2;
-    this.rebuild(next, [{ minX: p.x - pad, maxX: p.x + pad, minY: p.y - pad, maxY: p.y + pad, minZ: p.z - pad, maxZ: p.z + pad }], this.seed, true);
+    this.enqueueDig(p, r);
     this.nuggets.discover(p, worldNormal);
     return true;
   }
@@ -233,11 +253,7 @@ export class CaveNetwork {
     if (!this.layout || !this.ready || !this.contains(worldPoint)) return false;
     const r = THREE.MathUtils.clamp(radius, 1.5, 4.5);
     const p = worldPoint.clone().sub(this.origin);
-    const base = this.latestLayout()!;
-    const next = structuredClone(base);
-    next.items.push({ id: next.nextItem++, t: 'dig', x: p.x, y: p.y, z: p.z, r });
-    const pad = r + 2;
-    this.rebuild(next, [{ minX: p.x - pad, maxX: p.x + pad, minY: p.y - pad, maxY: p.y + pad, minZ: p.z - pad, maxZ: p.z + pad }], this.seed, true);
+    this.enqueueDig(p, r);
     return true;
   }
 
@@ -260,7 +276,7 @@ export class CaveNetwork {
   /** Keeps the workers alive between builds (for the editor); off terminates them once idle. */
   public setKeepWorker(on: boolean): void {
     this.keepWorker = on;
-    if (!on && !this.inFlight) this.stopWorkers();
+    if (!on && !this.inFlight && !this.wasVisible) this.stopWorkers();
   }
 
   // ---------------------------------------------------------------- build pipeline
@@ -277,6 +293,12 @@ export class CaveNetwork {
     this.startT = performance.now();
     const gen = ++this.gen;
     this.build = null;
+    if (req.digOnly && this.workerAt(0)) {
+      this.beginBuild(gen, req, planCaveDig(req), null);
+      if (this.build!.queue.length) this.pump();
+      else this.endBuild(gen);
+      return;
+    }
     if (!useCache) {
       this.planInWorker(gen, req, null);
       return;
@@ -296,16 +318,16 @@ export class CaveNetwork {
     })();
   }
 
-  private poolSize(): number {
+  private poolSize(dig = false): number {
     const cores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
-    return Math.max(1, Math.min(4, cores - 1));
+    return Math.max(1, Math.min(dig ? 2 : 4, cores - 1));
   }
 
   /** A worker of the pool (created on first use); null when module workers are unavailable. */
   private workerAt(i: number): PoolWorker | null {
     if (this.workers[i]) return this.workers[i];
     try {
-      const w: PoolWorker = { worker: new Worker(new URL('./caveWorker.ts', import.meta.url), { type: 'module' }), busy: false, rev: NaN, onReply: null };
+      const w: PoolWorker = { worker: new Worker(new URL('./caveWorker.ts', import.meta.url), { type: 'module' }), busy: false, rev: NaN, epoch: NaN, cutCount: 0, onReply: null };
       w.worker.onmessage = (e: MessageEvent<WorkerReply>) => {
         const cb = w.onReply;
         w.onReply = null;
@@ -364,16 +386,23 @@ export class CaveNetwork {
 
   /** Applies a plan and splits its chunk list into slices: the entrance surroundings first. */
   private beginBuild(gen: number, req: CaveGenRequest, plan: CavePlan, cache: CaveCacheWriter | null): void {
+    if (!req.digOnly) this.meshEpoch++;
     const spawns = plan.entrances.map((e) => e.spawn);
     const near: number[] = [];
     const far: number[] = [];
     for (const k of plan.meshKeys) (chunkEntranceDistance(k, spawns) < PRIORITY_RADIUS ? near : far).push(k);
-    const n = this.poolSize();
+    const n = this.poolSize(!!req.digOnly);
     const queue: { keys: number[]; priority: boolean }[] = [];
-    // The near chunks spread evenly over every worker, then the rest in small slices (good balance)
-    const per = Math.max(1, Math.ceil(near.length / n));
-    for (let i = 0; i < near.length; i += per) queue.push({ keys: near.slice(i, i + per), priority: true });
-    for (let i = 0; i < far.length; i += SLICE) queue.push({ keys: far.slice(i, i + SLICE), priority: false });
+    if (req.digOnly && req.dirty?.length) {
+      const d = req.dirty[req.dirty.length - 1];
+      const at: [number, number, number] = [(d.minX + d.maxX) / 2, (d.minY + d.maxY) / 2, (d.minZ + d.maxZ) / 2];
+      const keys = [...plan.meshKeys].sort((a, b) => chunkEntranceDistance(a, [at]) - chunkEntranceDistance(b, [at]));
+      for (const key of keys) queue.push({ keys: [key], priority: true });
+    } else {
+      const per = Math.max(1, Math.ceil(near.length / n));
+      for (let i = 0; i < near.length; i += per) queue.push({ keys: near.slice(i, i + per), priority: true });
+      for (let i = 0; i < far.length; i += SLICE) queue.push({ keys: far.slice(i, i + SLICE), priority: false });
+    }
     this.build = {
       gen,
       rev: ++this.revCounter,
@@ -395,16 +424,21 @@ export class CaveNetwork {
   private pump(): void {
     const b = this.build;
     if (!b || this.disposed) return;
-    const n = this.poolSize();
+    const n = this.poolSize(!!b.req.digOnly);
     for (let i = 0; i < n && b.queue.length; i++) {
       const w = this.workerAt(i);
       if (!w || w.busy) continue;
       const slice = b.queue.shift()!;
-      const sendLayout = w.rev !== b.rev;
+      const newRevision = w.rev !== b.rev;
+      const sendLayout = newRevision && (!b.req.digOnly || w.epoch !== this.meshEpoch);
+      const digs = newRevision ? b.plan.layout.items.filter(it => it.t === 'dig') : [];
+      const cuts = newRevision && !sendLayout ? digs.slice(w.cutCount).map(it => ({ x: it.x, y: it.y, z: it.z, r: it.r ?? 0.8 })) : undefined;
+      if (newRevision) w.cutCount = digs.length;
+      w.epoch = this.meshEpoch;
       w.rev = b.rev;
       b.running++;
       const gen = b.gen;
-      const job: CaveMeshJob = { layout: sendLayout ? b.plan.layout : null, entrances: b.req.entrances, wetPools: sendLayout ? b.plan.wetPools : [], keys: slice.keys, rev: b.rev };
+      const job: CaveMeshJob = { layout: sendLayout ? b.plan.layout : null, entrances: b.req.entrances, wetPools: sendLayout ? b.plan.wetPools : [], keys: slice.keys, rev: b.rev, epoch: this.meshEpoch, cuts };
       this.post(w, { id: gen, type: 'mesh', job }, (r) => {
         if (this.disposed || gen !== this.gen || !this.build) return;
         const bb = this.build;
@@ -413,6 +447,8 @@ export class CaveNetwork {
           // Mesh this slice here instead (a worker should not fail; stay correct if it does)
           console.warn('[CaveNetwork] mesh worker failed:', r.error);
           w.rev = NaN;
+          w.epoch = NaN;
+          w.cutCount = 0;
           r = { id: gen, ok: true, mesh: meshCaveChunks({ layout: bb.plan.layout, entrances: bb.req.entrances, wetPools: bb.plan.wetPools, keys: slice.keys, rev: -bb.rev }) };
         }
         bb.cache?.slice(r.mesh!);
@@ -451,7 +487,7 @@ export class CaveNetwork {
     this.queued = null;
     if (next) this.start(next, false);
     this.applyPendingExcavations();
-    if (!this.inFlight && !this.keepWorker) this.stopWorkers();
+    if (!this.inFlight && !this.keepWorker && !this.wasVisible) this.stopWorkers();
   }
 
   private stopWorkers(): void {
@@ -465,11 +501,25 @@ export class CaveNetwork {
     if (gen !== this.gen || this.disposed) return;
     const o = this.origin;
     // The slice replaces whatever those chunks held (an edit may also have emptied some)
+    const replacementKeys = new Set(s.chunks.map(c => c.key));
     for (const key of s.keys) {
       const old = this.chunks.get(key);
-      if (old) this.removeChunk(old);
+      if (old && !replacementKeys.has(key)) this.removeChunk(old);
     }
     for (const c of s.chunks) {
+      let previous = this.chunks.get(c.key);
+      // If a newer cut arrives before a staged replacement was installed, discard only
+      // that staged mesh, not the last working collider.
+      if (previous?.previous) {
+        const staged = previous;
+        previous = staged.previous;
+        staged.previous = undefined;
+        this.removeChunk(staged);
+      }
+      if (previous && !previous.body) {
+        this.removeChunk(previous);
+        previous = undefined;
+      }
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.BufferAttribute(c.positions, 3));
       geo.setAttribute('normal', new THREE.BufferAttribute(c.normals, 3));
@@ -483,8 +533,8 @@ export class CaveNetwork {
       mesh.raycast = () => {}; // CPU arrays are released after upload; physics does the picking
       mesh.updateMatrix();
       mesh.visible = this.editorView;
-      this.group.add(mesh);
-      const view: ChunkView = { key: c.key, mesh, center: new THREE.Vector3(c.cx + o.x, c.cy + o.y, c.cz + o.z), radius: c.radius, data: c, body: null };
+      if (!previous) this.group.add(mesh);
+      const view: ChunkView = { key: c.key, mesh, center: new THREE.Vector3(c.cx + o.x, c.cy + o.y, c.cz + o.z), radius: c.radius, data: c, body: null, previous };
       this.chunks.set(c.key, view);
       this.colliderQueue.push(view);
     }
@@ -580,7 +630,12 @@ export class CaveNetwork {
     view.data = null;
     view.mesh.geometry.dispose();
     view.mesh.removeFromParent();
-    this.chunks.delete(view.key);
+    if (this.chunks.get(view.key) === view) this.chunks.delete(view.key);
+    if (view.previous) {
+      const previous = view.previous;
+      view.previous = undefined;
+      this.removeChunk(previous);
+    }
   }
 
   private clearDecor(): void {
@@ -766,6 +821,13 @@ export class CaveNetwork {
     for (let i = 0; i < idx.length; i++) idx[i] = c.indices[i];
     view.body = this.physics.createStaticTrimesh(this.origin, c.positions, idx).body;
     this.chunkBodies.add(view.body.handle);
+    if (view.previous) {
+      const previous = view.previous;
+      view.previous = undefined;
+      view.mesh.visible = previous.mesh.visible;
+      this.group.add(view.mesh);
+      this.removeChunk(previous);
+    }
     view.data = null;
     // The GPU keeps its own copy: once uploaded, the JS arrays are dropped
     const geo = view.mesh.geometry;
@@ -804,7 +866,11 @@ export class CaveNetwork {
     if (!this.ready) return;
     const surfacesReady = !this.busy && this.colliderQueue.length === 0;
     // Colliders in the background, a few per frame
-    for (let i = 0; i < COLLIDERS_PER_FRAME && this.colliderQueue.length; i++) this.buildCollider(this.colliderQueue.pop()!);
+    const colliderStart = performance.now();
+    for (let i = 0; i < COLLIDERS_PER_FRAME && this.colliderQueue.length; i++) {
+      if (i > 0 && performance.now() - colliderStart >= COLLIDER_BUDGET_MS) break;
+      this.buildCollider(this.colliderQueue.pop()!);
+    }
 
     this.time += dt;
     caveUniforms.uCaveTime.value = this.time;
@@ -818,8 +884,12 @@ export class CaveNetwork {
     if (!inCave) {
       if (this.wasVisible) {
         this.drips?.clear();
-        for (const c of this.chunks.values()) c.mesh.visible = false;
+        for (const c of this.chunks.values()) {
+          c.mesh.visible = false;
+          if (c.previous) c.previous.mesh.visible = false;
+        }
       }
+      if (this.wasVisible && !this.keepWorker && !this.inFlight) this.stopWorkers();
       this.wasVisible = false;
       return;
     }
@@ -830,6 +900,7 @@ export class CaveNetwork {
       for (const c of this.chunks.values()) {
         const d = c.center.distanceTo(player) - c.radius;
         c.mesh.visible = d < VIEW_RADIUS;
+        if (c.previous) c.previous.mesh.visible = c.mesh.visible;
       }
       if (surfacesReady) this.nuggets.refresh(this.nuggetLocal.copy(player).sub(this.origin), this.findNuggetSurface);
     }

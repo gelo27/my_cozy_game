@@ -141,6 +141,8 @@ export interface CaveGenRequest extends CaveGenInput {
   dirty?: Box[] | null;
   /** Gameplay digs preserve placed/depleted resources while rock and water are remeshed. */
   preserveContents?: boolean;
+  /** Append-only gameplay excavation; no authored layout changes. */
+  digOnly?: boolean;
   /** Existing shoreline masks reused by a rock-only gameplay edit. */
   reuseWetPools?: CavePool[];
   excavations?: CaveExcavation[];
@@ -737,6 +739,8 @@ function field(x: number, y: number, z: number, air: AirPrim[], rock: RockPrim[]
     const p = air[i];
     // Outside its box a piece is at least ~2 m away: it cannot change the union or the blend
     if (x < p.minX || x > p.maxX || y < p.minY || y > p.maxY || z < p.minZ || z > p.maxZ) continue;
+    // Primitive evaluation must be independent of previous lattice samples for incremental caching.
+    gFloorW = 0;
     const v = p.d(x, y, z);
     const pa = p.amp * (1 - 0.7 * gFloorW);
     if (d >= 1e8) {
@@ -1878,6 +1882,27 @@ function chunkBox(cx: number, cy: number, cz: number, box: Box): Box {
   return box;
 }
 
+/** Exact candidate set for the existing padded chunkBox overlap test, without scanning the island. */
+export function dirtyCaveKeys(dirty: Box[]): number[] {
+  const keys = new Set<number>();
+  const stride = C * CELL;
+  const before = 2 * CELL + 3;
+  const after = (S - 3) * CELL + 3;
+  const lo = (v: number, origin: number) => Math.ceil((v - origin - after) / stride - 1e-9);
+  const hi = (v: number, origin: number) => Math.floor((v - origin + before) / stride + 1e-9);
+  const box: Box = { minX: 0, maxX: 0, minY: 0, maxY: 0, minZ: 0, maxZ: 0 };
+  for (const d of dirty) {
+    for (let z = Math.max(0, lo(d.minZ, G0Z)); z <= Math.min(NCZ - 1, hi(d.maxZ, G0Z)); z++) {
+      for (let y = Math.max(0, lo(d.minY, G0Y)); y <= Math.min(NCY - 1, hi(d.maxY, G0Y)); y++) {
+        for (let x = Math.max(0, lo(d.minX, G0X)); x <= Math.min(NCX - 1, hi(d.maxX, G0X)); x++) {
+          if (overlaps(d, chunkBox(x, y, z, box))) keys.add(chunkKey(x, y, z));
+        }
+      }
+    }
+  }
+  return [...keys];
+}
+
 /** Distance from the nearest entrance spawn to a chunk's centre (for ordering the work). */
 export function chunkEntranceDistance(key: number, spawns: Vec3[]): number {
   const cx = key % 64, cy = Math.floor(key / 64) % 64, cz = Math.floor(key / 4096);
@@ -1935,6 +1960,21 @@ class Mesher {
   private readonly box: Box = { minX: 0, maxX: 0, minY: 0, maxY: 0, minZ: 0, maxZ: 0 };
   private readonly v8 = new Float32Array(8);
   private readonly conesByChunk = new Map<number, Cone[]>();
+  // Bounded per-worker LRU: 24 * 8000 * 4 bytes = 750 KiB of lattice values.
+  private readonly sampleCache = new Map<number, { values: Float32Array; pending: Box[]; bounds: Box }>();
+
+  public appendDigs(cuts: CaveExcavation[]): void {
+    for (const it of cuts) {
+      const cut = new DigSphere(it.x, it.y, it.z, it.r);
+      this.b.index.add(cut, false);
+      this.b.index.addDig(cut);
+      for (const [key, entry] of this.sampleCache) {
+        if (!overlaps(cut, entry.bounds)) continue;
+        if (entry.pending.length >= 16) this.sampleCache.delete(key);
+        else entry.pending.push(cut);
+      }
+    }
+  }
 
   constructor(private readonly b: Built, cones: Cone[], private readonly wetPools: CavePool[]) {
     for (const c of cones) {
@@ -1961,19 +2001,30 @@ class Mesher {
     const fi = (i: number, j: number, k: number) => (k * S + j) * S + i;
 
     let neg = false, pos = false;
+    const cached = this.sampleCache.get(key);
+    if (cached) f.set(cached.values);
     for (let k = 0, n = 0; k < S; k++) {
       const z = G0Z + (z0 + k) * CELL;
       for (let j = 0; j < S; j++) {
         const y = G0Y + (y0 + j) * CELL;
         for (let i = 0; i < S; i++, n++) {
           const wx = G0X + (x0 + i) * CELL;
-          const v = field(wx, y, z, qa, qr, this.b.index.digsAt(wx, z));
-          f[n] = v;
-          if (v < 0) neg = true;
+          // A cut can only affect field() inside its primitive bounds. Preserve the full
+          // smooth-union/noise evaluation for changed samples rather than approximating it.
+          if (!cached || cached.pending.some(b => wx >= b.minX && wx <= b.maxX && y >= b.minY && y <= b.maxY && z >= b.minZ && z <= b.maxZ)) {
+            f[n] = field(wx, y, z, qa, qr, this.b.index.digsAt(wx, z));
+          }
+          if (f[n] < 0) neg = true;
           else pos = true;
         }
       }
     }
+    const entry = cached ?? { values: new Float32Array(f.length), pending: [], bounds: { ...this.box } };
+    entry.values.set(f);
+    entry.pending.length = 0;
+    this.sampleCache.delete(key);
+    this.sampleCache.set(key, entry);
+    if (this.sampleCache.size > 24) this.sampleCache.delete(this.sampleCache.keys().next().value!);
     if (!neg || !pos) return null;
 
     // A lattice value: from this chunk's samples, or (just beyond them) the exact field at the same
@@ -2317,6 +2368,10 @@ export interface CaveMeshJob {
   keys: number[];
   /** Same value for every slice of one build: the worker reuses its field between them. */
   rev: number;
+  /** Stable across append-only cuts; changes on any authored/full rebuild. */
+  epoch?: number;
+  /** New cuts since this worker's previous job in the same epoch. */
+  cuts?: CaveExcavation[];
 }
 
 export interface CaveMeshResult {
@@ -2326,7 +2381,25 @@ export interface CaveMeshResult {
   ms: number;
 }
 
+/** Gameplay only: no global SDF build, water flood fill, or layout clone. */
+export function planCaveDig(req: CaveGenRequest): CavePlan {
+  const t0 = performance.now();
+  if (!req.layout || !req.dirty || !req.preserveContents) throw new Error('invalid cave dig request');
+  const layout = req.layout;
+  const meshKeys = dirtyCaveKeys(req.dirty);
+  return {
+    layout, meshKeys, clearKeys: [], wetPools: req.reuseWetPools ?? [],
+    pools: [], water: new Float32Array(0), waterBiome: new Uint8Array(0),
+    entrances: [], chests: [], ores: [], mushrooms: [], crystals: [], embers: [],
+    drips: new Float32Array(0), lights: [],
+    stats: { ms: Math.round(performance.now() - t0), meshMs: 0, sampled: meshKeys.length,
+      chunks: 0, triangles: 0, hubs: layout.hubs.filter(h => !h.entrance).length,
+      tunnels: layout.tunnels.length, pools: 0 },
+  };
+}
+
 export function planCaveNetwork(req: CaveGenRequest): CavePlan {
+  if (req.digOnly) return planCaveDig(req);
   const t0 = performance.now();
   const fresh = !isCaveLayout(req.layout);
   const layout: CaveLayout = fresh ? planCaveLayout(req) : (req.layout as CaveLayout);
@@ -2373,15 +2446,20 @@ export function planCaveNetwork(req: CaveGenRequest): CavePlan {
   };
 }
 
-let meshCache: { rev: number; mesher: Mesher; biomes: { x: number; z: number }[] } | null = null;
+let meshCache: { rev: number; epoch?: number; mesher: Mesher; biomes: { x: number; z: number }[] } | null = null;
 
 /** Stage 2: the rock meshes of some chunks of a planned layout. */
 export function meshCaveChunks(job: CaveMeshJob): CaveMeshResult {
   const t0 = performance.now();
   if (!meshCache || meshCache.rev !== job.rev) {
-    if (!job.layout) throw new Error('cave mesh job without its layout');
-    const built = buildField(job.layout, { seed: job.layout.seed, entrances: job.entrances, coast: new Float32Array(0) });
-    meshCache = { rev: job.rev, mesher: new Mesher(built, layoutCones(job.layout), job.wetPools), biomes: job.layout.biomes };
+    if (!job.layout && meshCache && job.epoch !== undefined && meshCache.epoch === job.epoch && job.cuts) {
+      meshCache.mesher.appendDigs(job.cuts);
+      meshCache.rev = job.rev;
+    } else {
+      if (!job.layout) throw new Error('cave mesh job without its layout');
+      const built = buildField(job.layout, { seed: job.layout.seed, entrances: job.entrances, coast: new Float32Array(0) });
+      meshCache = { rev: job.rev, epoch: job.epoch, mesher: new Mesher(built, layoutCones(job.layout), job.wetPools), biomes: job.layout.biomes };
+    }
   }
   gBiomes = meshCache.biomes;
   const chunks: CaveChunk[] = [];
