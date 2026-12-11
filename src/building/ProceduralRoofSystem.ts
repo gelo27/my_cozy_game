@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { emitRoof, roofColliderTriangles, solveRoofShape } from './RoofGeometry';
+import { dormerColliderTriangles, emitRoof, roofColliderTriangles, solveRoofShape } from './RoofGeometry';
 import type { RoofDormer } from './RoofDormers';
 import { compileRoofSnow, type RoofSnowAttributes } from './RoofSnow';
 import {
@@ -196,7 +196,7 @@ export const PROCEDURAL_ROOF_MATERIALS = {
   }),
   terracotta: getRoofShingleMaterial('mission'),
   slate: getRoofShingleMaterial('blue_slate'),
-  gableWall: new THREE.MeshLambertMaterial({
+  gableWall: createRoofSurfaceMaterial({
     map: createRoofLapSidingTexture(),
     color: new THREE.Color(0xffffff),
   }),
@@ -255,6 +255,26 @@ export class ProceduralRoofGenerator {
     const indices = new Uint32Array(positions.length / 3);
     for (let i = 0; i < indices.length; i++) indices[i] = i;
     return { positions, indices };
+  }
+
+  /** Split collision meshes so dormers have their own collider on the same rigid body. */
+  public static generateColliderParts(config: Partial<ProceduralRoofConfig>): {
+    main: { positions: Float32Array; indices: Uint32Array };
+    dormers: { positions: Float32Array; indices: Uint32Array } | null;
+  } {
+    const cfg: ProceduralRoofConfig = { ...DEFAULT_ROOF_CONFIG, ...config };
+    const shape = solveRoofShape(cfg);
+    const toBuffers = (tris: number[]) => {
+      const positions = new Float32Array(tris);
+      const indices = new Uint32Array(positions.length / 3);
+      for (let i = 0; i < indices.length; i++) indices[i] = i;
+      return { positions, indices };
+    };
+    const dormerTris = dormerColliderTriangles(shape);
+    return {
+      main: toBuffers(roofColliderTriangles(shape, false)),
+      dormers: dormerTris.length > 0 ? toBuffers(dormerTris) : null,
+    };
   }
 
   public static createBufferGeometry(config: Partial<ProceduralRoofConfig>): THREE.BufferGeometry {

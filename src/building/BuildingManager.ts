@@ -983,10 +983,14 @@ export class BuildingManager {
   public rebuildRoofPhysicsCollider(piece: BuiltPiece): void {
     if (!piece || !isProceduralRoofPiece(piece.type)) return;
     const cfg = piece.roofConfig || getDefaultRoofConfig(piece.type);
-    const colBuffers = ProceduralRoofGenerator.generateColliderBuffers(cfg);
+    const parts = ProceduralRoofGenerator.generateColliderParts(cfg);
 
     try {
-      if (piece.staticCollider && piece.staticCollider.isValid()) {
+      if (piece.staticBody && piece.staticBody.isValid()) {
+        while (piece.staticBody.numColliders() > 0) {
+          this.physics.removeStaticCollider(piece.staticBody.collider(0), true);
+        }
+      } else if (piece.staticCollider && piece.staticCollider.isValid()) {
         this.physics.removeStaticCollider(piece.staticCollider, true);
       }
 
@@ -994,13 +998,20 @@ export class BuildingManager {
         COLLISION_GROUPS.ENVIRONMENT,
         0xffff
       );
-      const colliderDesc = this.physics.rapier.ColliderDesc.trimesh(colBuffers.positions, colBuffers.indices)
-        .setFriction(0.6)
-        .setRestitution(0.0)
-        .setCollisionGroups(colGroup);
+      const makeCollider = (buffers: { positions: Float32Array; indices: Uint32Array }, isDormer = false) => {
+        const colliderDesc = this.physics.rapier.ColliderDesc.trimesh(buffers.positions, buffers.indices)
+          .setFriction(0.6)
+          .setRestitution(0.0)
+          .setCollisionGroups(colGroup);
+        const col = this.physics.createStaticCollider(colliderDesc, piece.staticBody);
+        (col as any).userData = isDormer
+          ? { pieceId: piece.id, pieceType: piece.type, isDormer: true }
+          : { pieceId: piece.id, pieceType: piece.type };
+        return col;
+      };
 
-      piece.staticCollider = this.physics.createStaticCollider(colliderDesc, piece.staticBody);
-      (piece.staticCollider as any).userData = { pieceId: piece.id, pieceType: piece.type };
+      piece.staticCollider = makeCollider(parts.main, false);
+      if (parts.dormers) makeCollider(parts.dormers, true);
     } catch (e) {
       console.warn('[BuildingManager] Error updating roof physics collider:', e);
     }
@@ -1704,11 +1715,13 @@ export class BuildingManager {
 
     // 1. Remove from physics
     try {
-      if (piece.staticCollider && piece.staticCollider.isValid()) {
-        this.physics.removeStaticCollider(piece.staticCollider, true);
-      }
       if (piece.staticBody && piece.staticBody.isValid()) {
+        while (piece.staticBody.numColliders() > 0) {
+          this.physics.removeStaticCollider(piece.staticBody.collider(0), true);
+        }
         this.physics.removeRigidBody(piece.staticBody);
+      } else if (piece.staticCollider && piece.staticCollider.isValid()) {
+        this.physics.removeStaticCollider(piece.staticCollider, true);
       }
     } catch (err) {
       console.warn('[BuildingManager] Physics collider removal error:', err);

@@ -51,7 +51,7 @@ export function dressRoof(roof: BuiltPiece, paint: WallPaintingSystem): boolean 
     tile = paint.getTileSize(finish);
   }
 
-  attic = garlandFacadeMaterial(attic);
+  attic = garlandFacadeMaterial(attic, false, true);
   const shingle = garlandFacadeMaterial(getRoofShingleMaterial(roof.roofStyle ?? DEFAULT_ROOF_STYLE));
   const trim = garlandFacadeMaterial(PROCEDURAL_ROOF_MATERIALS.woodTrim);
   const current = mesh.material as THREE.Material[];

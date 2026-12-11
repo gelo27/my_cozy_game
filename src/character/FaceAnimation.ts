@@ -17,7 +17,7 @@ const FACE_HEIGHT = 170;
 const STRIDE = 128;
 const COLUMNS = 4;
 const PADDING_X = 5;
-const PADDING_Y = 2;
+const PADDING_Y = 4;
 const WIDTH = 118;
 const HEIGHT = 84;
 const SKIN_TILE = MOODS.length;
@@ -42,19 +42,33 @@ function atlasBand(y: number, top: number, height: number, count: number, left =
 }
 type AtlasBand = ReturnType<typeof atlasBand>;
 const BASE_BAND = atlasBand(0, 0, HEIGHT, MOODS.length + 1);
-const EYE_BAND = atlasBand(BASE_BAND.end, 20, 42, EYE_TILE_COUNT);
-const BROW_BAND = atlasBand(EYE_BAND.end, 5, 22, BROW_TILE_COUNT);
+const EYE_BAND = atlasBand(BASE_BAND.end, 20, 43, EYE_TILE_COUNT);
+const BROW_BAND = atlasBand(EYE_BAND.end, 2, 27, BROW_TILE_COUNT);
 const MOUTH_BAND = atlasBand(BROW_BAND.end, 52, 26, CLOSED_MOUTH + 1, 32, 54, 8);
 const ATLAS_WIDTH = COLUMNS * STRIDE;
 const ATLAS_HEIGHT = THREE.MathUtils.ceilPowerOfTwo(MOUTH_BAND.end);
 const FACE_RECT = new THREE.Vector4(FACE_X, FACE_Y, FACE_WIDTH, FACE_HEIGHT).divideScalar(SOURCE_SIZE);
 const DETAIL_DISTANCE_SQ = 12 * 12;
-const DARK = '#281b19';
+const DARK = '#141110';
+const BROW_COLOR = '#4c3322';
+const SCLERA_COLOR = '#f5f4f0';
 const PUPIL_COLOR = new THREE.Color(DARK);
-const PUPIL_RADIUS = 7.3;
-const SURPRISED_PUPIL_RADIUS = 5.6;
-const PUPIL_HEIGHT_RATIO = 0.64;
-const PUPIL_INSET = 4.2;
+const EYE_OFFSET_X = 23;
+const EYE_CENTER_Y = 40.5;
+const EYE_HALF_W = 13;
+const EYE_HALF_H = 13.5;
+const SURPRISED_HALF_H = 15.5;
+const FOCUSED_HALF_H = 11.5;
+const PROUD_HALF_H = 11;
+const EYE_CORNER_RADIUS = 1.8;
+const TOP_LASH_RATIO = 0.18;
+const PUPIL_HALF_W = 8.5;
+const SURPRISED_PUPIL_HALF_W = 6.2;
+const PUPIL_INSET = 5.5;
+const SURPRISED_PUPIL_INSET = 3.8;
+const PUPIL_CORNER_RADIUS = 1.0;
+const BROW_THICKNESS = 7.2;
+const BROW_CORNER_RADIUS = 1.5;
 const atlasByMap = new WeakMap<THREE.Texture, THREE.CanvasTexture>();
 
 function ellipse(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, fill: string): void {
@@ -64,28 +78,92 @@ function ellipse(ctx: CanvasRenderingContext2D, x: number, y: number, w: number,
   ctx.fill();
 }
 
-function curve(ctx: CanvasRenderingContext2D, x: number, y: number, midX: number, midY: number, endX: number, endY: number, width: number): void {
+function roundedRectPath(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {
+  const rad = Math.min(r, w * 0.5, h * 0.5);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.lineTo(x + w - rad, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+  ctx.lineTo(x + w, y + h - rad);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+  ctx.lineTo(x + rad, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+  ctx.lineTo(x, y + rad);
+  ctx.quadraticCurveTo(x, y, x + rad, y);
+  ctx.closePath();
+}
+
+function curve(ctx: CanvasRenderingContext2D, x: number, y: number, midX: number, midY: number, endX: number, endY: number, width: number, stroke = DARK): void {
   ctx.beginPath();
   ctx.moveTo(x, y);
   ctx.quadraticCurveTo(midX, midY, endX, endY);
   ctx.lineWidth = width;
+  ctx.strokeStyle = stroke;
+  ctx.stroke();
+}
+
+/** Thick curved bar with subtly rounded blocky ends (matching chunky stylized brows). */
+function thickBrow(
+  ctx: CanvasRenderingContext2D,
+  x0: number, y0: number,
+  cx: number, cy: number,
+  x1: number, y1: number,
+  thickness: number,
+): void {
+  const steps = 10;
+  const r = Math.min(BROW_CORNER_RADIUS, thickness * 0.45);
+  const half = thickness * 0.5 - r;
+  const top: [number, number][] = [];
+  const bottom: [number, number][] = [];
+
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const mt = 1 - t;
+    const px = mt * mt * x0 + 2 * mt * t * cx + t * t * x1;
+    const py = mt * mt * y0 + 2 * mt * t * cy + t * t * y1;
+    const tx = 2 * mt * (cx - x0) + 2 * t * (x1 - cx);
+    const ty = 2 * mt * (cy - y0) + 2 * t * (y1 - cy);
+    const len = Math.hypot(tx, ty) || 1;
+    let nx = -ty / len;
+    let ny = tx / len;
+    if (ny > 0) { nx = -nx; ny = -ny; }
+    top.push([px + nx * half, py + ny * half]);
+    bottom.push([px - nx * half, py - ny * half]);
+  }
+
+  ctx.beginPath();
+  ctx.moveTo(top[0][0], top[0][1]);
+  for (let i = 1; i < top.length; i++) ctx.lineTo(top[i][0], top[i][1]);
+  for (let i = bottom.length - 1; i >= 0; i--) ctx.lineTo(bottom[i][0], bottom[i][1]);
+  ctx.closePath();
+
+  ctx.fillStyle = BROW_COLOR;
+  ctx.fill();
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = r * 2;
+  ctx.strokeStyle = BROW_COLOR;
   ctx.stroke();
 }
 
 function drawBrows(ctx: CanvasRenderingContext2D, mood: FaceMood): void {
-  const brow = mood === 'surprised' ? 9 : mood === 'asleep' ? 22 : 15;
+  const brow = mood === 'surprised' ? 9.5 : mood === 'asleep' ? 20.5 : 14.5;
+  const thickness = mood === 'asleep' ? 6.4 : BROW_THICKNESS;
   for (const side of [-1, 1]) {
-    const x = 59 + side * 22;
-    curve(ctx, x + side * 16, brow + (mood === 'hurt' ? 8 : 2), x,
-      brow - (mood === 'proud' && side < 0 ? 8 : 2), x - side * 13,
-      brow + (mood === 'focused' ? 9 : mood === 'hurt' ? -1 : 3), 4);
+    const x = 59 + side * EYE_OFFSET_X;
+    thickBrow(
+      ctx,
+      x + side * 14.5, brow + (mood === 'hurt' ? 7.5 : 2.2),
+      x, brow - (mood === 'proud' && side < 0 ? 7.5 : 3.2),
+      x - side * 13.0, brow + (mood === 'focused' ? 7.0 : mood === 'hurt' ? -1.0 : 0.8),
+      thickness,
+    );
   }
 }
 
 function drawSingingBrows(ctx: CanvasRenderingContext2D): void {
   for (const side of [-1, 1]) {
-    const x = 59 + side * 22;
-    curve(ctx, x + side * 14, 21, x, 12, x - side * 12, 18, 3.6);
+    const x = 59 + side * EYE_OFFSET_X;
+    thickBrow(ctx, x + side * 13.5, 19.5, x, 11.5, x - side * 12.0, 16.5, 6.6);
   }
 }
 
@@ -98,21 +176,38 @@ function drawEyes(ctx: CanvasRenderingContext2D, mood: FaceMood, eyes: number, p
   const proud = mood === 'proud';
 
   for (const side of [-1, 1]) {
-    const x = 59 + side * 22;
+    const x = 59 + side * EYE_OFFSET_X;
     if (asleep || eyes === 2) {
-      curve(ctx, x - 14, 40, x, smile ? 26 : 51, x + 14, 40, 4.1);
+      curve(ctx, x - 12.5, 41, x, smile ? 29 : 48, x + 12.5, 41, 4.2, DARK);
     } else {
-      const height = (surprised ? 18 : focused || proud ? 12 : 15.5) * (eyes === 1 ? 0.55 : 1);
-      const pupil = surprised ? SURPRISED_PUPIL_RADIUS : PUPIL_RADIUS;
+      const halfH = (surprised ? SURPRISED_HALF_H : focused ? FOCUSED_HALF_H : proud ? PROUD_HALF_H : EYE_HALF_H)
+        * (eyes === 1 ? 0.55 : 1);
+      const halfW = EYE_HALF_W;
       ctx.save();
-      ctx.translate(x, 40);
-      ctx.rotate(side * (focused ? -0.27 : hurt ? 0.24 : 0));
-      ellipse(ctx, 0, 0, 16.3, height, DARK);
-      ellipse(ctx, 0, 0, 14.1, Math.max(1, height - 2.1), '#fff1df');
+      ctx.translate(x, EYE_CENTER_Y);
+      ctx.rotate(side * (focused ? -0.22 : hurt ? 0.20 : 0));
+
+      ctx.save();
+      roundedRectPath(ctx, -halfW, -halfH, halfW * 2, halfH * 2, EYE_CORNER_RADIUS);
+      ctx.clip();
+
+      ctx.fillStyle = SCLERA_COLOR;
+      ctx.fillRect(-halfW - 1, -halfH - 1, halfW * 2 + 2, halfH * 2 + 2);
+
       if (pupils) {
-        const pupilX = -side * PUPIL_INSET;
-        ellipse(ctx, pupilX, 0, pupil, Math.min(height * PUPIL_HEIGHT_RATIO, height - 2.8), DARK);
+        const pupilHalfW = surprised ? SURPRISED_PUPIL_HALF_W : PUPIL_HALF_W;
+        const inset = surprised ? SURPRISED_PUPIL_INSET : PUPIL_INSET;
+        const pupilX = -side * inset;
+        roundedRectPath(ctx, pupilX - pupilHalfW, -halfH, pupilHalfW * 2, halfH * 2, PUPIL_CORNER_RADIUS);
+        ctx.fillStyle = DARK;
+        ctx.fill();
       }
+
+      const lashH = Math.max(3.0, halfH * 2 * TOP_LASH_RATIO);
+      ctx.fillStyle = DARK;
+      ctx.fillRect(-halfW - 1, -halfH - 0.5, halfW * 2 + 2, lashH + 0.5);
+
+      ctx.restore();
       ctx.restore();
     }
     if (smile || hurt) {
@@ -132,12 +227,12 @@ function drawMouth(ctx: CanvasRenderingContext2D, mood: FaceMood, mouth: number)
     const w = baseWidth * (mouth === 2 ? 1.25 : mouth === 1 ? 1.15 : 1);
     const h = mouth === 2 ? 11.2 : mouth === 1 ? 6.3 : surprised ? 8.2 : 4.9;
     ellipse(ctx, 59, 65, w, h, DARK);
-    if (smile && mouth === 2) ellipse(ctx, 59, 61.7, w - 3.2, 3, '#fff1df');
+    if (smile && mouth === 2) ellipse(ctx, 59, 61.7, w - 3.2, 3, SCLERA_COLOR);
     if (!surprised && mouth === 2) ellipse(ctx, 59, 70, w * 0.55, 2.8, '#ca7567');
   } else {
     const y = mood === 'asleep' ? 65 : 64;
     const w = smile ? 14 : mood === 'focused' || mood === 'asleep' ? 7 : 10;
-    curve(ctx, 59 - w, y, 59, y + (smile ? 12 : mood === 'focused' ? -3 : 4), 59 + w, y - (proud ? 3 : 0), 3.5);
+    curve(ctx, 59 - w, y, 59, y + (smile ? 12 : mood === 'focused' ? -3 : 4), 59 + w, y - (proud ? 3 : 0), 3.6);
   }
 }
 
@@ -219,6 +314,7 @@ function faceAtlas(map: THREE.Texture): THREE.CanvasTexture | null {
   texture.name = 'Character expressions';
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.flipY = false;
+  texture.anisotropy = 4;
   atlasByMap.set(map, texture);
   return texture;
 }
@@ -251,8 +347,11 @@ flat varying vec4 vCharacterFaceFrame;
 const vec2 faceAtlasSize = vec2(${ATLAS_WIDTH}.0, ${ATLAS_HEIGHT}.0);
 
 vec4 sampleCharacterFace(vec2 facePixel, vec2 dx, vec2 dy, float index, vec4 band, float columns) {
-  vec2 tile = vec2(mod(index, columns) * faceAtlasSize.x / columns + ${PADDING_X}.5,
-    band.z + floor(index / columns) * band.w + ${PADDING_Y}.5);
+  float safeIndex = floor(index + 0.5);
+  float row = floor((safeIndex + 0.5) / columns);
+  float col = floor(safeIndex - row * columns + 0.5);
+  vec2 tile = vec2(col * faceAtlasSize.x / columns + ${PADDING_X}.5,
+    band.z + row * band.w + ${PADDING_Y}.5);
   return textureGrad(characterFaceAtlas, (tile + facePixel - band.xy) / faceAtlasSize, dx, dy);
 }
 
@@ -261,51 +360,68 @@ vec3 blendCharacterFace(vec3 color, vec4 layer) {
 }
 
 vec4 drawCharacterPupil(vec4 layer, vec2 pixel, float eye, float gaze) {
-  if (eye >= ${CLOSED_EYES}.0 || layer.r < 0.24) return layer;
+  if (eye >= ${CLOSED_EYES}.0 || layer.r < 0.08) return layer;
   float side = pixel.x < 59.0 ? -1.0 : 1.0;
-  vec2 local = pixel - vec2(59.0 + side * 22.0, 40.0);
-  float mood = floor(eye * 0.5);
+  vec2 local = pixel - vec2(59.0 + side * ${EYE_OFFSET_X.toFixed(1)}, ${EYE_CENTER_Y.toFixed(1)});
+  float mood = floor((eye + 0.5) * 0.5);
   bool surprised = mood == ${MOODS.indexOf('surprised')}.0;
   bool focused = mood == ${MOODS.indexOf('focused')}.0;
   bool proud = mood == ${MOODS.indexOf('proud')}.0;
   bool hurt = mood == ${MOODS.indexOf('hurt')}.0;
   if (focused || hurt) {
-    float tilt = side * (focused ? -0.27 : 0.24);
+    float tilt = side * (focused ? -0.22 : 0.20);
     float c = cos(tilt), s = sin(tilt);
     local = mat2(c, -s, s, c) * local;
   }
-  float height = (surprised ? 18.0 : focused || proud ? 12.0 : 15.5) * (mod(eye, 2.0) == 1.0 ? 0.55 : 1.0);
-  vec2 look = vec2(mod(gaze, ${GAZE_STEPS}.0), floor(gaze / ${GAZE_STEPS}.0)) - 2.0;
-  local -= look * vec2(1.5, min(1.35, height * 0.10)) - vec2(side * ${PUPIL_INSET}, 0.0);
-  vec2 radius = vec2(surprised ? ${SURPRISED_PUPIL_RADIUS} : ${PUPIL_RADIUS}, min(height * ${PUPIL_HEIGHT_RATIO}, height - 2.8));
-  float pupil = 1.0 - smoothstep(0.91, 1.04, length(local / radius));
-  layer.rgb = mix(layer.rgb, characterPupilColor, pupil * smoothstep(0.24, 0.65, layer.r));
+  float isHalfOpen = floor(eye - mood * 2.0 + 0.5);
+  float halfH = (surprised ? ${SURPRISED_HALF_H.toFixed(1)} : focused ? ${FOCUSED_HALF_H.toFixed(1)} : proud ? ${PROUD_HALF_H.toFixed(1)} : ${EYE_HALF_H.toFixed(1)}) * (isHalfOpen > 0.5 ? 0.55 : 1.0);
+  float gazeRow = floor((gaze + 0.5) / ${GAZE_STEPS}.0);
+  float gazeCol = floor(gaze - gazeRow * ${GAZE_STEPS}.0 + 0.5);
+  vec2 look = vec2(gazeCol, gazeRow) - 2.0;
+  float pupilHalfW = surprised ? ${SURPRISED_PUPIL_HALF_W.toFixed(1)} : ${PUPIL_HALF_W.toFixed(1)};
+  float inset = surprised ? ${SURPRISED_PUPIL_INSET.toFixed(1)} : ${PUPIL_INSET.toFixed(1)};
+  local.x -= look.x * 2.2 - side * inset;
+  vec2 halfSize = vec2(pupilHalfW, halfH);
+  float r = ${PUPIL_CORNER_RADIUS.toFixed(1)};
+  vec2 d = abs(local) - (halfSize - r);
+  float dist = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r;
+  float pupil = 1.0 - smoothstep(-0.45, 0.45, dist);
+  layer.rgb = mix(layer.rgb, characterPupilColor, pupil * smoothstep(0.08, 0.20, layer.r));
   return layer;
 }
 ` + shader.fragmentShader.replace('#include <map_fragment>', `#include <map_fragment>
 vec2 faceUv = (vCharacterFaceUv - characterFaceRect.xy) / characterFaceRect.zw;
 vec2 facePixel = faceUv * vec2(${WIDTH - 1}.0, ${HEIGHT - 1}.0);
-vec2 faceDx = dFdx(facePixel) / faceAtlasSize;
-vec2 faceDy = dFdy(facePixel) / faceAtlasSize;
+vec2 faceDxPx = dFdx(facePixel);
+vec2 faceDyPx = dFdy(facePixel);
+// Clamp mip selection on low-DPR mobile viewports so thin eye outlines and pupils stay sharp.
+float maxFaceGrad = max(1e-4, max(length(faceDxPx), length(faceDyPx)));
+float baseGradScale = min(1.0, 1.75 / maxFaceGrad);
+float detailGradScale = min(1.0, 1.0 / maxFaceGrad);
+vec2 baseDx = (faceDxPx * baseGradScale) / faceAtlasSize;
+vec2 baseDy = (faceDyPx * baseGradScale) / faceAtlasSize;
+vec2 detailDx = (faceDxPx * detailGradScale) / faceAtlasSize;
+vec2 detailDy = (faceDyPx * detailGradScale) / faceAtlasSize;
 if (all(greaterThanEqual(faceUv, vec2(0.0))) && all(lessThanEqual(faceUv, vec2(1.0)))) {
   diffuseColor.rgb = blendCharacterFace(diffuseColor.rgb,
-    sampleCharacterFace(facePixel, faceDx, faceDy, vCharacterFaceFrame.w, ${band(BASE_BAND)}, ${COLUMNS}.0));
-  if (vCharacterFaceFrame.w == ${SKIN_TILE}.0) {
-    float brow = mod(vCharacterFaceFrame.y, ${BROW_TILE_COUNT}.0);
-    float songMotion = floor(vCharacterFaceFrame.y / ${BROW_TILE_COUNT}.0);
-    float browLift = mod(songMotion, ${SONG_MOTION_LEVELS}.0) / ${SONG_MOTION_STEPS}.0;
-    float eyeClose = floor(songMotion / ${SONG_MOTION_LEVELS}.0) / ${SONG_MOTION_STEPS}.0;
+    sampleCharacterFace(facePixel, baseDx, baseDy, vCharacterFaceFrame.w, ${band(BASE_BAND)}, ${COLUMNS}.0));
+  if (vCharacterFaceFrame.w > ${(SKIN_TILE - 0.5).toFixed(1)}) {
+    float songMotion = floor((vCharacterFaceFrame.y + 0.5) / ${BROW_TILE_COUNT}.0);
+    float brow = floor(vCharacterFaceFrame.y - songMotion * ${BROW_TILE_COUNT}.0 + 0.5);
+    float eyeCloseStep = floor((songMotion + 0.5) / ${SONG_MOTION_LEVELS}.0);
+    float browLift = floor(songMotion - eyeCloseStep * ${SONG_MOTION_LEVELS}.0 + 0.5) / ${SONG_MOTION_STEPS}.0;
+    float eyeClose = eyeCloseStep / ${SONG_MOTION_STEPS}.0;
     vec2 browPixel = facePixel + vec2(0.0, browLift * 4.0);
     if (browPixel.y >= ${BROW_BAND.top}.0 && browPixel.y <= ${BROW_BAND.top + BROW_BAND.height - 1}.0)
       diffuseColor.rgb = blendCharacterFace(diffuseColor.rgb,
-        sampleCharacterFace(browPixel, faceDx, faceDy, brow, ${band(BROW_BAND)}, ${COLUMNS}.0));
+        sampleCharacterFace(browPixel, detailDx, detailDy, brow, ${band(BROW_BAND)}, ${COLUMNS}.0));
     if (facePixel.y >= ${EYE_BAND.top}.0 && facePixel.y <= ${EYE_BAND.top + EYE_BAND.height - 1}.0) {
-      float eye = mod(vCharacterFaceFrame.x, ${EYE_TILE_COUNT}.0);
-      float gaze = floor(vCharacterFaceFrame.x / ${EYE_TILE_COUNT}.0);
-      vec4 eyeLayer = sampleCharacterFace(facePixel, faceDx, faceDy, eye, ${band(EYE_BAND)}, ${COLUMNS}.0);
+      float gaze = floor((vCharacterFaceFrame.x + 0.5) / ${EYE_TILE_COUNT}.0);
+      float eye = floor(vCharacterFaceFrame.x - gaze * ${EYE_TILE_COUNT}.0 + 0.5);
+      vec4 eyeLayer = sampleCharacterFace(facePixel, detailDx, detailDy, eye, ${band(EYE_BAND)}, ${COLUMNS}.0);
       vec3 openEye = blendCharacterFace(diffuseColor.rgb, drawCharacterPupil(eyeLayer, facePixel, eye, gaze));
       if (eyeClose > 0.0) {
-        vec4 closedLayer = sampleCharacterFace(facePixel, faceDx, faceDy, ${SMILING_EYES}.0, ${band(EYE_BAND)}, ${COLUMNS}.0);
+        vec4 closedLayer = sampleCharacterFace(facePixel, detailDx, detailDy, ${SMILING_EYES}.0, ${band(EYE_BAND)}, ${COLUMNS}.0);
         vec3 closedEye = blendCharacterFace(diffuseColor.rgb, closedLayer);
         openEye = mix(openEye, closedEye, eyeClose);
       }
@@ -314,7 +430,7 @@ if (all(greaterThanEqual(faceUv, vec2(0.0))) && all(lessThanEqual(faceUv, vec2(1
     if (facePixel.y >= ${MOUTH_BAND.top}.0 && facePixel.y <= ${MOUTH_BAND.top + MOUTH_BAND.height - 1}.0 &&
         facePixel.x >= ${MOUTH_BAND.left}.0 && facePixel.x <= ${MOUTH_BAND.left + MOUTH_BAND.width - 1}.0)
       diffuseColor.rgb = blendCharacterFace(diffuseColor.rgb,
-        sampleCharacterFace(facePixel, faceDx, faceDy, vCharacterFaceFrame.z, ${band(MOUTH_BAND)}, ${MOUTH_BAND.columns}.0));
+        sampleCharacterFace(facePixel, detailDx, detailDy, vCharacterFaceFrame.z, ${band(MOUTH_BAND)}, ${MOUTH_BAND.columns}.0));
   }
 }`);
   };

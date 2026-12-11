@@ -455,8 +455,10 @@ export class GameEngine {
       stencil: false,
     });
     this.renderer.setSize(width, height);
-    this.maxPixelRatio = isMobile ? Math.min(window.devicePixelRatio, 1.0) : Math.min(window.devicePixelRatio, 1.5);
-    this.minPixelRatio = isMobile ? 0.6 : 0.75;
+    this.maxPixelRatio = isMobile
+      ? Math.min(window.devicePixelRatio, userSettings.graphicsQuality === 'performance' ? 1.0 : 1.5)
+      : Math.min(window.devicePixelRatio, 1.5);
+    this.minPixelRatio = isMobile ? 0.7 : 0.75;
     this.renderer.setPixelRatio(this.maxPixelRatio);
     this.renderer.shadowMap.enabled = false;
     this.applyRenderSettings();
@@ -475,6 +477,11 @@ export class GameEngine {
     this.stopWatchingGraphicsQuality = onUserSettingsChange(() => {
       if (graphicsQuality === userSettings.graphicsQuality) return;
       graphicsQuality = userSettings.graphicsQuality;
+      if (this.isMobile) {
+        this.maxPixelRatio = Math.min(window.devicePixelRatio, graphicsQuality === 'performance' ? 1.0 : 1.5);
+        this.pixelRatioCeiling = this.maxPixelRatio;
+        this.renderer.setPixelRatio(Math.min(this.renderer.getPixelRatio(), this.maxPixelRatio));
+      }
       const world = this.world;
       if (graphicsQuality === 'performance') world?.farmingManager.fields.resetCropBending();
       if (world && this.paused && graphicsQuality === 'standard') {

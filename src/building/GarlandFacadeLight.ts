@@ -75,6 +75,7 @@ export function injectGarlandFacadeLight(shader: THREE.WebGLProgramParametersWit
 
 const materials = new WeakMap<THREE.Material, THREE.Material>();
 const cornerMaterials = new WeakMap<THREE.Material, THREE.Material>();
+const exteriorMaterials = new WeakMap<THREE.Material, THREE.Material>();
 const baseMaterials = new WeakMap<THREE.Material, THREE.Material>();
 
 export function garlandFacadeBase(material: THREE.Material): THREE.Material | undefined {
@@ -82,16 +83,20 @@ export function garlandFacadeBase(material: THREE.Material): THREE.Material | un
 }
 
 /** Material twins preserve paint, texture-array batching and the house's dither transitions. */
-export function garlandFacadeMaterial(base: THREE.Material, cornerTrim = false): THREE.Material {
+export function garlandFacadeMaterial(base: THREE.Material, cornerTrim = false, skipInteriorShade = false): THREE.Material {
   if (!(base as THREE.MeshLambertMaterial).isMeshLambertMaterial) return base;
   const original = baseMaterials.get(base);
-  if (original && !cornerTrim) return base;
+  if (original && !cornerTrim && (!skipInteriorShade || base.defines?.SKIP_INTERIOR_SHADE === 1)) return base;
   if (original) base = original;
-  const cache = cornerTrim ? cornerMaterials : materials;
+  const alreadyExterior = base.defines?.SKIP_INTERIOR_SHADE === 1;
+  const useExteriorCache = skipInteriorShade && !alreadyExterior;
+  const cache = cornerTrim ? cornerMaterials : useExteriorCache ? exteriorMaterials : materials;
   let material = cache.get(base);
   if (!material) {
     material = base.clone();
-    if (base.defines) material.defines = { ...base.defines };
+    if (base.defines || useExteriorCache) {
+      material.defines = { ...(base.defines ?? {}), ...(useExteriorCache ? { SKIP_INTERIOR_SHADE: 1 } : {}) };
+    }
     material.onBeforeCompile = (shader, renderer) => {
       unpatchedShaderHooks(base).compile.call(base, shader, renderer);
       injectGarlandFacadeLight(shader);
@@ -100,7 +105,7 @@ export function garlandFacadeMaterial(base: THREE.Material, cornerTrim = false):
     material.customProgramCacheKey = () => {
       const { key: baseKey, compile } = unpatchedShaderHooks(base);
       const key = baseKey === THREE.Material.prototype.customProgramCacheKey ? compile.toString() : baseKey.call(base);
-      return `${key}|garland-facade${cornerTrim ? '|wall-corner-trim' : ''}`;
+      return `${key}|garland-facade${cornerTrim ? '|wall-corner-trim' : ''}${useExteriorCache ? '|skip-interior' : ''}`;
     };
     inheritVertexLightingQuality(base, material);
     cache.set(base, material);

@@ -668,10 +668,18 @@ export function planUtterance(
       }
       return undefined;
     };
-    ph.nucleus = ph.focus || findLastSeg(s => Boolean(s.isStressed && !s.w?.isFunc)) || findLastSeg(s => Boolean(s.isVowel));
     const first = ph.segs.find(s => s.type === 'ph');
     const phLang = first?.w?.lang ?? resolvedLang;
     ph.lang = phLang;
+    let nuc = ph.focus || findLastSeg(s => Boolean(s.isStressed && !s.w?.isFunc)) || findLastSeg(s => Boolean(s.isVowel));
+    if (!ph.focus && phLang === 'en' && nuc?.w && (nuc.w.text === 'there' || nuc.w.text === 'here')) {
+      const earlier = findLastSeg(s => Boolean(s.isStressed && !s.w?.isFunc && s.w !== nuc!.w));
+      if (earlier) {
+        nuc.isStressed = false;
+        nuc = earlier;
+      }
+    }
+    ph.nucleus = nuc;
     const phWhDict = phLang === 'en' ? EN_WH_WORDS : phLang === 'ru' ? RU_WH_WORDS : WH_WORDS;
     ph.wh = !!(first?.w && phWhDict.has(first.w.text));
     const span = Math.max(0.05, ph.t1 - ph.t0);
@@ -723,6 +731,10 @@ export function planUtterance(
 
   // --- 5. Контур F0 (у півтонах відносно базової висоти) ---
   const F0 = new Track(0);
+  const directF0 = !song && ex > 0 ? new Float32Array(N) : null;
+  const directMask = !song && ex > 0 ? new Uint8Array(N) : null;
+  const LIGHT_PRE_PARTICLES = new Set(['ось', 'вже', 'тут', 'там', 'ще', 'вот', 'уже', 'здесь', 'there', 'here']);
+
   if (!song && ex > 0) {
     for (const ph of phrases) {
       const kind = ph.kind;
@@ -745,22 +757,23 @@ export function planUtterance(
       const isRuIk3 = phIsRu && yesNo;
       const isEnRise = phIsEn && yesNo;
       const accent = (phIsEn
-        ? ({ period: 2.7, question: yesNo ? -0.6 : 3.0, surprised_question: 4.2, excl: 3.9, excl_strong: 4.6, comma: 2.1, ellipsis: 1.4 }[kind] ?? 2.6)
+        ? ({ period: 2.6, question: yesNo ? -0.6 : 3.0, surprised_question: 4.2, excl: 3.3, excl_strong: 3.9, comma: 2.0, ellipsis: 1.4 }[kind] ?? 2.5)
         : phIsRu
-          ? ({ period: 2.5, question: yesNo ? 4.5 : 3.4, surprised_question: 5.4, excl: 3.9, excl_strong: 4.6, comma: 2.3, ellipsis: 1.5 }[kind] ?? 2.5)
-          : ({ period: 2.7, question: yesNo ? 3.2 : 2.6, surprised_question: 4.8, excl: 3.8, excl_strong: 4.5, comma: 2.2, ellipsis: 1.5 }[kind] ?? 2.5)) * (lp === 'mid' ? 0.90 : lp === 'last' ? 1.08 : 1);
+          ? ({ period: 2.5, question: yesNo ? 4.3 : 3.3, surprised_question: 5.2, excl: 3.3, excl_strong: 3.9, comma: 2.2, ellipsis: 1.4 }[kind] ?? 2.5)
+          : ({ period: 2.6, question: yesNo ? 3.1 : 2.6, surprised_question: 4.6, excl: 3.2, excl_strong: 3.8, comma: 2.1, ellipsis: 1.4 }[kind] ?? 2.5)) * (lp === 'mid' ? 0.90 : lp === 'last' ? 1.08 : 1);
 
+      const isUkNonFinalYesNo = !phIsRu && !phIsEn && yesNo && !nucleus.isFinalVowel;
       const baseEndMap: Record<string, number> = {
-        period: (phIsRu || phIsEn) ? -3.1 : -2.8,
+        period: (phIsRu || phIsEn) ? -3.0 : -2.7,
         question: isEnRise
-          ? 4.2
+          ? 4.0
           : isRuIk3
-            ? (nucleus.isFinalVowel ? 3.5 : -1.1)
-            : (yesNo ? (ph.focus && !ph.focus.isFinalVowel ? 1.8 : 3.4) : ((phIsRu || phIsEn) ? -2.3 : -1.9)),
-        surprised_question: isRuIk3 && !nucleus.isFinalVowel ? 1.8 : 5.2,
-        excl: -0.55,
-        excl_strong: -0.25,
-        comma: lp === 'mid' ? 1.05 : ((phIsRu || phIsEn) ? 1.45 : 1.25),
+            ? (nucleus.isFinalVowel ? 3.4 : -1.1)
+            : (yesNo ? (isUkNonFinalYesNo ? 1.65 : (ph.focus && !ph.focus.isFinalVowel ? 1.8 : 3.3)) : ((phIsRu || phIsEn) ? -2.3 : -1.9)),
+        surprised_question: isRuIk3 && !nucleus.isFinalVowel ? 1.8 : 5.0,
+        excl: -0.95,
+        excl_strong: -0.65,
+        comma: lp === 'mid' ? 1.05 : ((phIsRu || phIsEn) ? 1.40 : 1.20),
         ellipsis: -1.25
       };
       let rawEnd = baseEndMap[kind] ?? -2.0;
@@ -771,18 +784,156 @@ export function planUtterance(
         else if (cStyle === 'surprised') rawEnd = 2.2;
         else if (cStyle === 'sad') rawEnd = -0.35;
         else if (cStyle === 'angry') rawEnd = -0.25;
-        else if (cStyle === 'bouncy' || cStyle === 'excited') rawEnd += 0.75;
+        else if (cStyle === 'bouncy' || cStyle === 'excited') rawEnd += 0.55;
       } else if (kind === 'excl' || kind === 'excl_strong') {
         if (cStyle === 'angry') rawEnd = -2.4;
         else if (cStyle === 'sad') rawEnd = -2.2;
-        else if (cStyle === 'surprised') rawEnd = 2.1;
-        else if (cStyle === 'bouncy' || cStyle === 'excited') rawEnd = 1.4;
+        else if (cStyle === 'surprised') rawEnd = kind === 'excl_strong' ? 2.4 : 2.1;
+        else if (cStyle === 'bouncy' || cStyle === 'excited') rawEnd = kind === 'excl_strong' ? -0.35 : -0.55;
       } else if (kind === 'question' && !yesNo) {
         if (cStyle === 'confused') rawEnd = 1.9;
         else if (cStyle === 'surprised') rawEnd = 2.6;
         else if (cStyle === 'angry') rawEnd = -2.6;
       }
       const end = pitchShift + (rawEnd + delivery.end + (lp === 'last' ? -0.7 : 0)) * range;
+      const hasReaction = ph.segs.some(s => Boolean(s.w?.reaction));
+
+      if (!hasReaction && directF0 && directMask) {
+        const span = Math.max(0.05, ph.t1 - ph.t0);
+        const firstPh = ph.segs.find(s => s.type === 'ph');
+        const startsUnstressed = Boolean(firstPh && (!firstPh.isStressed || firstPh.w?.isFunc));
+        const startLift = (startsUnstressed ? 0.16 : 0.72) * (slopeMul <= 0.3 ? 0.55 : 1);
+        const pNuc = Math.max(0.18, nucleus.p ?? 0.5);
+        const decl = (p: number) => pitchShift + (startLift - 1.55 * slopeMul * Math.min(p, pNuc)) * range;
+
+        const isFallingEnd = end <= decl(pNuc);
+        let nucCrest = isRuIk3 && !nucleus.isFinalVowel
+          ? 0.56
+          : cStyle === 'angry'
+            ? delivery.crest
+            : cStyle === 'excited'
+              ? 0.38
+              : cStyle === 'bouncy'
+                ? 0.44
+                : cStyle === 'surprised'
+                  ? 0.32
+                  : (cStyle === 'sarcastic' || cStyle === 'confused')
+                    ? 0.68
+                    : delivery.crest;
+        if (nucleus.isFinalVowel && isFallingEnd && !yesNo && cStyle !== 'surprised' && cStyle !== 'confused') {
+          nucCrest = Math.min(nucCrest, 0.45);
+        }
+        const tNucPeak = nucleus.t0 + nucCrest * nucleus.dur;
+        const declAtPeak = decl((tNucPeak - ph.t0) / span);
+
+        interface AccentGesture {
+          tPeak: number;
+          riseW: number;
+          fallW: number;
+          amp: number;
+          scoopT?: number;
+          scoopAmp?: number;
+        }
+        const gestures: AccentGesture[] = [];
+        let preCount = 0;
+
+        for (let si = 0; si < ph.segs.length; si++) {
+          const s = ph.segs[si];
+          if (!s.isVowel) continue;
+          const primary = s === nucleus;
+          if (!primary && !s.isStressed) continue;
+
+          const tPeak = primary ? tNucPeak : (s.t0 + 0.46 * s.dur);
+          let amp = 0;
+          if (primary) {
+            if (isEnRise) amp = -0.85 * range;
+            else if (cStyle === 'angry') amp = (accent + 0.85) * range;
+            else if (cStyle === 'surprised') amp = accent * 1.18 * range;
+            else if (cStyle === 'sarcastic') amp = accent * 1.05 * range;
+            else if (cStyle === 'confused') amp = Math.max(accent * 0.82, 2.0) * range;
+            else if (cStyle === 'sad') amp = accent * 0.58 * range;
+            else amp = accent * range;
+          } else {
+            const lightParticle = Boolean(s.w && (s.w.nSyll ?? 0) <= 1 && LIGHT_PRE_PARTICLES.has(s.w.text));
+            const downstep = Math.pow(0.84, preCount++);
+            let preAmp = (ph.focus ? 0.48 : 0.68) * stressLift * range * downstep * (lightParticle ? 0.60 : 1.0);
+            if (cStyle === 'sad') preAmp *= 0.65;
+            else if (cStyle === 'angry') preAmp *= 1.15;
+            amp = Math.min(preAmp, Math.max(0.85, Math.abs(accent) * 0.68 * range));
+          }
+
+          let prevPh: Segment | undefined;
+          for (let k = si - 1; k >= 0; k--) {
+            if (ph.segs[k].type === 'ph') { prevPh = ph.segs[k]; break; }
+          }
+          const prevVoiced = Boolean(prevPh && prevPh.w === s.w && (prevPh.isVowel || prevPh.c === 'N' || prevPh.c === 'L' || prevPh.c === 'T'));
+          const riseW = Math.max(0.052, (tPeak - s.t0) + (prevVoiced ? 0.032 : 0.014));
+          const fallW = primary
+            ? (isRuIk3 && !s.isFinalVowel
+                ? 0.068
+                : s.isFinalVowel
+                  ? Math.max(0.055, (s.t1 - tPeak) + (isFallingEnd ? 0 : 0.025))
+                  : Math.max(0.095, (s.t1 - tPeak) + 0.070))
+            : Math.max(0.075, (s.t1 - tPeak) + 0.055);
+
+          const wantsScoop = primary && amp > 1.2 && (
+            cStyle === 'bouncy' || cStyle === 'excited' || cStyle === 'sarcastic' || cStyle === 'confused' || (yesNo && !isEnRise)
+          );
+          const scoopAmp = wantsScoop
+            ? ((cStyle === 'sarcastic' || cStyle === 'confused') ? 0.85 * range : 0.45 * range)
+            : 0;
+          gestures.push({
+            tPeak, riseW, fallW, amp,
+            scoopT: wantsScoop ? s.t0 - 0.008 : undefined,
+            scoopAmp,
+          });
+        }
+
+        const i0 = Math.max(0, Math.floor(ph.t0 * cr));
+        const i1 = Math.min(N - 1, Math.ceil(ph.t1 * cr));
+        const postSpan = Math.max(0.05, ph.t1 - tNucPeak);
+        for (let idx = i0; idx <= i1; idx++) {
+          const t = idx / cr;
+          const p = Math.min(1, Math.max(0, (t - ph.t0) / span));
+          let baseVal = decl(p);
+          if (t > tNucPeak) {
+            const u = Math.min(1, (t - tNucPeak) / postSpan);
+            const e = u * u * (3 - 2 * u);
+            baseVal = declAtPeak + (end - declAtPeak) * e;
+          }
+          let bump = 0;
+          for (const g of gestures) {
+            if (t >= g.tPeak - g.riseW && t <= g.tPeak) {
+              const u = (t - (g.tPeak - g.riseW)) / g.riseW;
+              bump += g.amp * 0.5 * (1 - Math.cos(Math.PI * u));
+            } else if (t > g.tPeak && t <= g.tPeak + g.fallW) {
+              const u = (t - g.tPeak) / g.fallW;
+              bump += g.amp * 0.5 * (1 + Math.cos(Math.PI * u));
+            }
+            if (g.scoopT !== undefined && g.scoopAmp) {
+              const dt = Math.abs(t - g.scoopT);
+              if (dt < 0.045) bump -= g.scoopAmp * 0.5 * (1 + Math.cos(Math.PI * dt / 0.045));
+            }
+          }
+          directF0[idx] = Math.max(-limit, Math.min(limit, baseVal + bump));
+          directMask[idx] = 1;
+        }
+        const phIdx = phrases.indexOf(ph);
+        const leadFloor = phIdx === 0 ? 0 : Math.max(0, i0 - Math.ceil(0.05 * cr));
+        for (let idx = i0 - 1; idx >= leadFloor && !directMask[idx]; idx--) {
+          directF0[idx] = directF0[i0];
+          directMask[idx] = 1;
+        }
+        const nextPh = phrases[phIdx + 1];
+        const tailCeil = !nextPh
+          ? N - 1
+          : Math.min(N - 1, Math.floor((nextPh.t0 - 0.02) * cr), Math.ceil((ph.t1 + 0.08) * cr));
+        for (let idx = i1 + 1; idx <= tailCeil && !directMask[idx]; idx++) {
+          directF0[idx] = directF0[i1];
+          directMask[idx] = 1;
+        }
+        continue;
+      }
 
       const add = (time: number, value: number) => F0.add(time, Math.max(-limit, Math.min(limit, value)));
       const addRx = (time: number, value: number) => F0.add(time, Math.max(-reactionLimit, Math.min(reactionLimit, value)));
@@ -985,6 +1136,9 @@ export function planUtterance(
     areas: Array.from({ length: 24 }, () => new Track(2.5))
   };
   (['av', 'ah', 'af', 'nzG', 'velum', 'trill'] as const).forEach(k => T[k].add(0, 0));
+  if (LEAD > 0.014) {
+    (['av', 'ah', 'af'] as const).forEach(k => T[k].add(LEAD - 0.012, 0));
+  }
 
   for (let i = 0; i < N0; i++) {
     const s = segs[i];
@@ -1454,11 +1608,11 @@ export function planUtterance(
       }
       case 'N':
       case 'L': {
-        if (song && beforePause && dur > 0.04) {
+        if ((song || !robot) && beforePause && dur > 0.035) {
           T.av.add(aA, lvl);
-          T.av.add(aA + (bA - aA) * 0.55, lvl * 0.75);
-          T.av.add(bA, lvl * 0.04);
-          T.af.add(aA, noiseLevel); T.af.add(bA, 0);
+          T.av.add(aA + (bA - aA) * 0.55, lvl * (song ? 0.75 : 0.78));
+          T.av.add(bA, lvl * (song ? 0.04 : 0.16));
+          T.af.add(aA, noiseLevel); T.af.add(bA, song ? 0 : noiseLevel * 0.3);
           T.ah.add(aA, s.ah || 0); T.ah.add(bA, 0);
         } else {
           both(T.av, aA, bA, lvl);
@@ -1476,14 +1630,14 @@ export function planUtterance(
           T.f1.add(c - 0.008, f[0] * tm); T.f1.add(c, f[0] * tm * 0.70); T.f1.add(c + 0.008, f[0] * tm);
           T.f2.add(c, f[1] * tm * 1.06);
         }
-        T.av.add(bA, song && beforePause ? lvl * 0.06 : lvl);
+        T.av.add(bA, beforePause ? lvl * (song ? 0.06 : 0.22) : lvl);
         both(T.af, aA, bA, 0);
         both(T.ah, aA, bA, s.ah || 0);
         break;
       }
       case 'F': {
-        if ((song || rx) && beforePause) {
-          T.av.add(aA, lvl); T.av.add(Math.max(aA, bA - dur * 0.35), lvl * 0.65); T.av.add(bA, lvl * 0.03);
+        if ((song || rx || !robot) && beforePause) {
+          T.av.add(aA, lvl); T.av.add(Math.max(aA, bA - dur * 0.35), lvl * 0.65); T.av.add(bA, lvl * (song || rx ? 0.03 : 0.20));
         } else {
           both(T.av, aA, bA, lvl);
         }
@@ -1558,24 +1712,68 @@ export function planUtterance(
 
   // --- 8. Вибірка кривих ---
   const f0st = song ? null : F0.sample(N, cr);
+  if (f0st && directF0 && directMask) {
+    for (let i = 0; i < N; i++) {
+      if (directMask[i]) f0st[i] = directF0[i];
+    }
+  }
   const z = new Float32Array(N);
   const baseSeed = hashTextSeed(song ? song.text : text);
-  const driftScale = !song && !robot ? ((cStyle === 'sad' || cStyle === 'confused') ? 1.35 : cStyle === 'angry' ? 0.85 : 1) : 1;
-  const drift = song || robot ? z : smoothNoise(N, cr, 2.5, 0.18 * (0.45 + 0.55 * Math.min(ex, 1.5)) * driftScale, baseSeed ^ 0x1357);
+  const driftScale = !song && !robot ? ((cStyle === 'sad' || cStyle === 'confused') ? 1.25 : cStyle === 'angry' ? 0.85 : 0.9) : 1;
+  const drift = song || robot ? z : smoothNoise(N, cr, 2.5, 0.16 * (0.45 + 0.55 * Math.min(ex, 1.5)) * driftScale, baseSeed ^ 0x1357);
   const jitScale = !song && !robot ? (delivery.jitterMul ?? 1) : 1;
-  const jit = song || robot ? z : smoothNoise(N, cr, 70, 0.07 * jitScale, baseSeed ^ 0x2468);
+  const jit = song || robot ? z : smoothNoise(N, cr, 70, 0.06 * jitScale, baseSeed ^ 0x2468);
 
   const onset = new Float32Array(N), tailW = new Float32Array(N), longEnd = new Float32Array(N);
+  const microF0 = new Float32Array(N);
+  const IF0: Record<string, number> = {
+    'і': 0.55, 'iy': 0.55, 'у': 0.45, 'uw': 0.45, 'и': 0.30, 'ih': 0.30, 'ы': 0.30, 'ɪ': 0.30,
+    'а': -0.25, 'aa': -0.25, 'ae': -0.22, 'ah': -0.18, 'о': -0.05, 'е': 0
+  };
+  const VOICELESS_SET = new Set(['п', 'т', 'к', 'ф', 'с', 'ш', 'х', 'ц', 'ч', 'p', 't', 'k', 'f', 'th', 's', 'sh', 'ch', 'hh']);
+  const VOICED_SET = new Set(['б', 'д', 'ґ', 'з', 'ж', 'дж', 'дз', 'b', 'd', 'g', 'v', 'dh', 'z', 'zh', 'jh']);
+
   segs.forEach((sg, idx) => {
-    if (sg.type !== 'ph' || !sg.isVowel) return;
-    const a0 = Math.max(0, Math.floor(sg.t0 * cr)), a1 = Math.min(N - 1, Math.ceil((sg.t0 + 0.035) * cr));
-    for (let i = a0; i <= a1; i++) onset[i] = Math.max(onset[i], 1 - (i - a0) / (a1 - a0 + 1));
-    const closes = sg.isFinalVowel || segs[idx + 1]?.type === 'pause';
-    const b0 = Math.max(0, Math.floor((sg.t1 - Math.min(0.12, sg.dur * 0.6)) * cr)), b1 = Math.min(N - 1, Math.ceil(sg.t1 * cr));
-    for (let i = b0; i <= b1; i++) {
-      const r = (i - b0) / (b1 - b0 + 1);
-      if (closes) { onset[i] = Math.max(onset[i], r); tailW[i] = Math.max(tailW[i], r); }
-      if (sg.wordFinal && sg.w && (sg.w.nSyll ?? 0) >= 3) longEnd[i] = Math.max(longEnd[i], r);
+    if (sg.type !== 'ph') return;
+    if (sg.isVowel) {
+      const a0 = Math.max(0, Math.floor(sg.t0 * cr)), a1 = Math.min(N - 1, Math.ceil((sg.t0 + 0.035) * cr));
+      for (let i = a0; i <= a1; i++) onset[i] = Math.max(onset[i], 1 - (i - a0) / (a1 - a0 + 1));
+      const closes = sg.isFinalVowel || segs[idx + 1]?.type === 'pause';
+      const b0 = Math.max(0, Math.floor((sg.t1 - Math.min(0.12, sg.dur * 0.6)) * cr)), b1 = Math.min(N - 1, Math.ceil(sg.t1 * cr));
+      for (let i = b0; i <= b1; i++) {
+        const r = (i - b0) / (b1 - b0 + 1);
+        if (closes) { onset[i] = Math.max(onset[i], r); tailW[i] = Math.max(tailW[i], r); }
+        if (sg.wordFinal && sg.w && (sg.w.nSyll ?? 0) >= 3) longEnd[i] = Math.max(longEnd[i], r);
+      }
+      if (!song && !robot && ex > 0) {
+        const if0 = (IF0[sg.key || ''] ?? 0) * Math.min(1, ex);
+        if (if0 !== 0) {
+          const v0 = Math.max(0, Math.floor(sg.t0 * cr)), v1 = Math.min(N - 1, Math.ceil(sg.t1 * cr));
+          for (let i = v0; i <= v1; i++) {
+            const frac = (i / cr - sg.t0) / Math.max(0.01, sg.dur);
+            microF0[i] += if0 * Math.sin(Math.PI * Math.min(1, Math.max(0, frac)));
+          }
+        }
+      }
+    }
+    if (!song && !robot && ex > 0 && (sg.isVowel || sg.c === 'N' || sg.c === 'L')) {
+      const prev = segs[idx - 1];
+      if (prev?.type === 'ph' && !prev.isVowel && prev.key) {
+        const delta = VOICELESS_SET.has(prev.key) ? 0.90 : VOICED_SET.has(prev.key) ? -0.45 : 0;
+        if (delta !== 0) {
+          const rampStart = sg.t0 - 0.008;
+          const rampSpan = 0.012;
+          const m0 = Math.max(0, Math.floor(rampStart * cr));
+          const m1 = Math.min(N - 1, Math.ceil((sg.t0 + 0.11) * cr));
+          const scale = Math.min(1.1, ex);
+          for (let i = m0; i <= m1; i++) {
+            const t = i / cr;
+            const u = Math.min(1, Math.max(0, (t - rampStart) / rampSpan));
+            const rise = 0.5 * (1 - Math.cos(Math.PI * u));
+            microF0[i] += delta * scale * rise * Math.exp(-Math.max(0, t - sg.t0) / 0.030);
+          }
+        }
+      }
     }
   });
 
@@ -1652,6 +1850,7 @@ export function planUtterance(
     }
   } else {
     let cursor = 0;
+    const fastJDepth = chipmunk ? 0.075 : 0.095;
     for (let i = 0; i < N; i++) {
       const time = i / cr;
       while (cursor < N0 - 1 && time >= segs[cursor].t1) cursor++;
@@ -1669,7 +1868,7 @@ export function planUtterance(
           const env = Math.max(0, Math.min(1, (age - 0.05) / 0.07, (s.t1 - time) / 0.05));
           rxMod = Math.sin(2 * Math.PI * 5.6 * age) * (chipmunk ? 0.14 : 0.28) * env * Math.min(1.2, ex);
         }
-      } else if (!robot && s.isVowel && ((s.durMul >= 1.65 && s.dur > 0.22) || (delivery.tremor && (s.isStressed || s.isFinalVowel) && s.dur > 0.14)) && ex > 0) {
+      } else if (!robot && s.isVowel && ((s.durMul >= 1.65 && s.dur > 0.22) || (delivery.tremor && (s.isStressed || s.isFinalVowel) && s.dur > 0.22)) && ex > 0) {
         const age = time - s.t0;
         const env = Math.max(0, Math.min(1, (age - 0.05) / 0.07, (s.t1 - time) / 0.05));
         const depth = s.durMul >= 1.65
@@ -1678,7 +1877,7 @@ export function planUtterance(
         const rateHz = cStyle === 'sad' ? 6.1 : 5.4;
         rxMod = Math.sin(2 * Math.PI * rateHz * age) * depth * env * Math.min(1.2, ex);
       }
-      f0[i] = opts.basePitch * Math.pow(2, (f0st![i] * intonation + drift[i] + jit[i] + rxMod + fastJ[i] * 0.11 * (0.12 + onset[i])) / 12);
+      f0[i] = opts.basePitch * Math.pow(2, (f0st![i] * intonation + microF0[i] + drift[i] + jit[i] + rxMod + fastJ[i] * fastJDepth * (0.12 + onset[i])) / 12);
     }
     clamp(f0, 50, 600, opts.basePitch);
   }

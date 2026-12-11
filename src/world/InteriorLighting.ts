@@ -1012,7 +1012,9 @@ export class InteriorLighting {
       if (!bb) continue;
       topY = Math.max(topY, bb.max.y);
       const roof = PIECE_TRAITS[p.type]?.kind === 'roof';
-      const add = (c: RAPIER.Collider) => c.isValid() && casters.push({ c, roof, x0: bb.min.x - 0.05, z0: bb.min.z - 0.05, x1: bb.max.x + 0.05, z1: bb.max.z + 0.05 });
+      const add = (c: RAPIER.Collider) =>
+        c.isValid() && !(c as any).userData?.isDormer &&
+        casters.push({ c, roof, x0: bb.min.x - 0.05, z0: bb.min.z - 0.05, x1: bb.max.x + 0.05, z1: bb.max.z + 0.05 });
       const body = p.staticBody;
       if (body && body.isValid?.() !== false) {
         const nc = body.numColliders();

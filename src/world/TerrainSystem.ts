@@ -359,6 +359,7 @@ export class TerrainSystem {
 
   /** Texture shared with terrain / grass shaders; no per-frame copies. */
   public get groundMaskTexture(): THREE.Texture { return this.splatB; }
+  public get tileTexture(): THREE.DataTexture { return this.tileTex; }
   public get puddleFill(): number { return this.uniforms.uPuddleFill.value; }
 
   // ---------------------------------------------------------------- editing

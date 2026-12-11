@@ -18,7 +18,10 @@ export const EN_FUNC_WORDS = new Set([
   'by', 'as', 'is', 'am', 'are', 'was', 'were', 'be', 'been', 'have', 'has', 'had',
   'do', 'does', 'did', 'will', 'would', 'can', 'could', 'should', 'shall', 'may', 'might', 'must',
   'i', 'you', 'he', 'she', 'it', 'we', 'they', 'me', 'him', 'her', 'us', 'them',
-  'my', 'your', 'his', 'its', 'our', 'their', 'this', 'that', 'than', 'then', 'so', 'if', 'into', 'upon'
+  'my', 'your', 'his', 'its', 'our', 'their', 'this', 'that', 'than', 'then', 'so', 'if', 'into', 'upon',
+  "i'm", "i'll", "i've", "i'd", "you're", "you'll", "you've", "you'd",
+  "he's", "she's", "it's", "he'd", "she'd", "we're", "we'll", "we've", "we'd",
+  "they're", "they'll", "they've", "they'd"
 ]);
 
 export const EN_WH_WORDS = new Set([

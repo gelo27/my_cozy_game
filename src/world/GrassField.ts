@@ -1,9 +1,10 @@
 import * as THREE from 'three';
 import { injectNightLights } from './NightLighting';
 import { withVertexLightingQuality } from './VertexLightingQuality';
-import { WORLD_HALF, WORLD_SIZE, worldSettings } from './WorldSettings';
+import { WORLD_HALF, WORLD_SIZE, isMobileDevice, worldSettings } from './WorldSettings';
 import { riverWorld } from './rivers/RiverWorld';
 import { PUDDLE_SHORE_CLEARANCE, TERRAIN_CHUNK, TERRAIN_CHUNKS, type TerrainSystem } from './TerrainSystem';
+import { PAVING_FLAG } from '../terrain/PavingRules';
 import { GRASSY_TILES, TerrainTileType } from '../terrain/types/TerrainTypes';
 
 // Blade tints of the other grassy tiles (sRGB in, linear out: what the grass shader works in)
@@ -63,6 +64,7 @@ function grow(r: Rect, x0: number, z0: number, x1: number, z1: number): void {
  */
 export class GrassField {
   public readonly mesh: THREE.Mesh;
+  private readonly farMesh: THREE.Mesh;
   public enabled = true;
 
   private readonly heightData = new Uint16Array(V * V);
@@ -104,6 +106,7 @@ export class GrassField {
     uGrTrailK: { value: veg.grassTrail },
     uGrSnow: { value: 0 },
     uGrGroundMask: { value: null as THREE.Texture | null },
+    uGrTiles: { value: null as THREE.Texture | null },
     uGrPuddleFill: { value: 0 },
   };
   /** 0..1 fallen snow (WeatherSystem.snowCover): blades sink into it, frost over and barely sway. */
@@ -140,6 +143,7 @@ export class GrassField {
     this.uniforms.uGrFlower.value = this.flowerTex;
     this.uniforms.uGrColor.value = terrain.grassLayer;
     this.uniforms.uGrGroundMask.value = terrain.groundMaskTexture;
+    this.uniforms.uGrTiles.value = terrain.tileTexture;
     this.uniforms.uGrTrail.value = this.trail.texture;
     terrain.setSnowTrail(this.trail.texture, this.trail.center);
 
@@ -154,10 +158,20 @@ export class GrassField {
     grow(this.heightRect, 0, 0, V - 1, V - 1);
     grow(this.densityRect, 0, 0, V - 1, V - 1);
 
-    this.mesh = new THREE.Mesh(this.buildGeometry(), this.buildMaterial());
+    const geo = this.buildGeometry();
+    this.mesh = new THREE.Mesh(geo, this.buildMaterial(0));
     this.mesh.name = 'Grass';
+    this.mesh.renderOrder = 0;
     this.mesh.frustumCulled = false;
     this.mesh.matrixAutoUpdate = false;
+
+    this.farMesh = new THREE.Mesh(geo, this.buildMaterial(1));
+    this.farMesh.name = 'GrassFar';
+    this.farMesh.renderOrder = 1;
+    this.farMesh.frustumCulled = false;
+    this.farMesh.matrixAutoUpdate = false;
+    this.mesh.add(this.farMesh);
+
     this.syncVisibility();
     scene.add(this.mesh);
   }
@@ -202,7 +216,9 @@ export class GrassField {
     }
     if (this.rebuildIn >= 0 && (this.rebuildIn -= dt) < 0) {
       const old = this.mesh.geometry;
-      this.mesh.geometry = this.buildGeometry();
+      const next = this.buildGeometry();
+      this.mesh.geometry = next;
+      this.farMesh.geometry = next;
       old.dispose();
       u.uGrSize.value = veg.grassPatch;
     }
@@ -355,22 +371,38 @@ export class GrassField {
     const BLADES = Math.max(10, Math.round(veg.grassBlades));
     const count = BLADES * BLADES;
     const cell = veg.grassPatch / BLADES;
-    const pos = new Float32Array(count * 9);
-    const rnd = new Float32Array(count * 9);
-    let b = 0;
+    const halfPatch = veg.grassPatch * 0.5;
+    const blades: { x: number; z: number; r0: number; r1: number; r2: number; distSq: number }[] = [];
     for (let iz = 0; iz < BLADES; iz++) {
-      for (let ix = 0; ix < BLADES; ix++, b++) {
+      for (let ix = 0; ix < BLADES; ix++) {
         const x = (ix + Math.random()) * cell;
         const z = (iz + Math.random()) * cell;
-        const r0 = Math.random(), r1 = Math.random(), r2 = Math.random();
-        for (let k = 0; k < 3; k++) {
-          const o = b * 9 + k * 3;
-          pos[o] = x;
-          pos[o + 2] = z;
-          rnd[o] = r0;
-          rnd[o + 1] = r1;
-          rnd[o + 2] = r2;
-        }
+        const dx = x - halfPatch;
+        const dz = z - halfPatch;
+        blades.push({
+          x,
+          z,
+          r0: Math.random(),
+          r1: Math.random(),
+          r2: Math.random(),
+          distSq: dx * dx + dz * dz,
+        });
+      }
+    }
+    // Order blades roughly center-out to improve intra-ring Early-Z and cache locality
+    blades.sort((a, b) => a.distSq - b.distSq);
+
+    const pos = new Float32Array(count * 9);
+    const rnd = new Float32Array(count * 9);
+    for (let b = 0; b < count; b++) {
+      const { x, z, r0, r1, r2 } = blades[b];
+      for (let k = 0; k < 3; k++) {
+        const o = b * 9 + k * 3;
+        pos[o] = x;
+        pos[o + 2] = z;
+        rnd[o] = r0;
+        rnd[o + 1] = r1;
+        rnd[o + 2] = r2;
       }
     }
     const geo = new THREE.BufferGeometry();
@@ -380,17 +412,23 @@ export class GrassField {
     return geo;
   }
 
-  private buildMaterial(): THREE.Material {
+  private buildMaterial(ringPass: number): THREE.Material {
     const mat = new THREE.MeshLambertMaterial({ color: 0xffffff, side: THREE.DoubleSide });
-    mat.customProgramCacheKey = () => 'grass-field';
+    const lite = isMobileDevice();
+    if (lite) mat.defines = { TERRAIN_LITE: '' };
+    mat.customProgramCacheKey = () => (lite ? 'grass-field-lite' : 'grass-field');
     const half = (WORLD_HALF + 0.5).toFixed(1);
     const size = V.toFixed(1);
+    const uGrRingPass = { value: ringPass };
     mat.onBeforeCompile = (shader) => {
-      Object.assign(shader.uniforms, this.uniforms);
+      Object.assign(shader.uniforms, this.uniforms, { uGrRingPass });
       shader.vertexShader = shader.vertexShader
         .replace(
           '#include <common>',
           `#include <common>
+#if defined(QUALITY_VERTEX_LIGHTING) && !defined(TERRAIN_LITE)
+  #define TERRAIN_LITE
+#endif
 attribute vec3 aGrRnd;
 uniform vec2 uGrCenter;
 uniform float uGrTime;
@@ -400,6 +438,7 @@ uniform sampler2D uGrHeight;
 uniform sampler2D uGrData;
 uniform sampler2D uGrFlower;
 uniform sampler2D uGrGroundMask;
+uniform sampler2D uGrTiles;
 uniform float uGrPuddleFill;
 uniform sampler2D uGrRiver;
 uniform sampler2D uGrColor;
@@ -407,6 +446,7 @@ uniform float uGrSize;
 uniform float uGrHeightK;
 uniform float uGrWidth;
 uniform float uGrWindK;
+uniform float uGrRingPass;
 uniform sampler2D uGrTrail;
 uniform vec2 uGrTrailC;
 uniform float uGrTrailK;
@@ -427,13 +467,77 @@ float grNoise(vec2 p) { return texNoise4(p).b; }`
 float GR_SIZE = uGrSize;
 vec2 grLocal = mod(position.xz - uGrCenter + GR_SIZE * 0.5, GR_SIZE) - GR_SIZE * 0.5;
 vec2 grRoot = uGrCenter + grLocal;
+float grR = length(grLocal);
+float grSplit = GR_SIZE * 0.22;
+if (uGrRingPass < 0.5 ? (grR >= grSplit) : (grR < grSplit)) {
+  gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+  return;
+}
+// Thin out distant blades in the outer ring (up to ~72% culled) before any texture fetch
+float grEdge = 1.0 - smoothstep(GR_SIZE * 0.22, GR_SIZE * 0.49, grR);
+float grThin = smoothstep(GR_SIZE * 0.20, GR_SIZE * 0.45, grR);
+float grKeepProb = mix(1.0, 0.28, grThin);
+float grKeepRoll = fract(aGrRnd.y * 53.7 + aGrRnd.z * 19.3);
+float grKeepScale = clamp((grKeepProb - grKeepRoll) / 0.12, 0.0, 1.0);
+if (grEdge <= 0.0 || grKeepScale <= 0.0) {
+  gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+  return;
+}
 vec2 grUv = (grRoot + ${half}) / ${size};
 vec4 grD = texture2D(uGrData, grUv);
 // All three vertices share the root. A zero-height blade cannot contribute any pixels.
-float grEdge = 1.0 - smoothstep(GR_SIZE * 0.22, GR_SIZE * 0.49, length(grLocal));
-if (grEdge <= 0.0 || grD.r <= 0.02) {
+if (grD.r <= 0.02) {
   gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
   return;
+}
+// Match TerrainSystem's exact cell rules so grass never pokes out of sidewalks/paving curbs or asphalt edges
+vec2 grTp = grRoot + ${WORLD_HALF.toFixed(1)} - 0.5;
+vec2 grTf = fract(grTp);
+ivec2 grT0 = ivec2(floor(grTp));
+ivec2 grTMax = ivec2(${N - 1});
+int grCa = int(texelFetch(uGrTiles, clamp(grT0, ivec2(0), grTMax), 0).r * 255.0 + 0.5);
+int grCb = int(texelFetch(uGrTiles, clamp(grT0 + ivec2(1, 0), ivec2(0), grTMax), 0).r * 255.0 + 0.5);
+int grCc = int(texelFetch(uGrTiles, clamp(grT0 + ivec2(0, 1), ivec2(0), grTMax), 0).r * 255.0 + 0.5);
+int grCd = int(texelFetch(uGrTiles, clamp(grT0 + ivec2(1, 1), ivec2(0), grTMax), 0).r * 255.0 + 0.5);
+float grCurbMargin = max(0.08, uGrWidth * 1.8);
+float grCurbMarginSq = grCurbMargin * grCurbMargin;
+vec2 grD0 = max(grTf - 0.5, 0.0);
+vec2 grD1 = max(0.5 - grTf, 0.0);
+bool grPaveClear =
+  ((grCa & ${PAVING_FLAG}) != 0 && dot(grD0, grD0) < grCurbMarginSq) ||
+  ((grCb & ${PAVING_FLAG}) != 0 && dot(vec2(grD1.x, grD0.y), vec2(grD1.x, grD0.y)) < grCurbMarginSq) ||
+  ((grCc & ${PAVING_FLAG}) != 0 && dot(vec2(grD0.x, grD1.y), vec2(grD0.x, grD1.y)) < grCurbMarginSq) ||
+  ((grCd & ${PAVING_FLAG}) != 0 && dot(grD1, grD1) < grCurbMarginSq);
+if (grPaveClear) {
+  gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+  return;
+}
+int grCellCode = grTf.y < 0.5 ? (grTf.x < 0.5 ? grCa : grCb) : (grTf.x < 0.5 ? grCc : grCd);
+int grCellId = grCellCode & ${PAVING_FLAG - 1};
+int grIdA = (grCa & ${PAVING_FLAG}) != 0 ? grCellId : (grCa & ${PAVING_FLAG - 1});
+int grIdB = (grCb & ${PAVING_FLAG}) != 0 ? grCellId : (grCb & ${PAVING_FLAG - 1});
+int grIdC = (grCc & ${PAVING_FLAG}) != 0 ? grCellId : (grCc & ${PAVING_FLAG - 1});
+int grIdD = (grCd & ${PAVING_FLAG}) != 0 ? grCellId : (grCd & ${PAVING_FLAG - 1});
+float grAsphW =
+  (grIdA == ${TerrainTileType.ASPHALT_ROAD} ? (1.0 - grTf.x) * (1.0 - grTf.y) : 0.0) +
+  (grIdB == ${TerrainTileType.ASPHALT_ROAD} ? grTf.x * (1.0 - grTf.y) : 0.0) +
+  (grIdC == ${TerrainTileType.ASPHALT_ROAD} ? (1.0 - grTf.x) * grTf.y : 0.0) +
+  (grIdD == ${TerrainTileType.ASPHALT_ROAD} ? grTf.x * grTf.y : 0.0);
+float grAsph = 0.0;
+if (grAsphW > 0.01) {
+#ifdef TERRAIN_LITE
+  float grBorderN = (sin(grRoot.x * 0.37 + sin(grRoot.y * 0.23) * 2.0) * sin(grRoot.y * 0.41 + grRoot.x * 0.11)) * 0.3;
+#else
+  float grBorderN = textureLod(uGrColor, grRoot * 0.061, 0.0).a - 0.5;
+#endif
+  bool grOnPaintedGrass = grCellId == ${TerrainTileType.DRY_GRASS} || grCellId == ${TerrainTileType.BIRCH_GRASS} || grCellId == ${TerrainTileType.FLOWER_GRASS};
+  grAsph = grOnPaintedGrass
+    ? smoothstep(0.32, 0.46, grAsphW - grBorderN * 0.45)
+    : smoothstep(0.20, 0.31, grAsphW + grBorderN * 0.45);
+  if (grAsph >= 0.999) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
 }
 float grY = texture2D(uGrHeight, grUv).r;
 vGrShade = grD.g;
@@ -450,7 +554,7 @@ float grPool = uGrPuddleFill > 0.02 && grY > grWaterY + ${PUDDLE_SHORE_CLEARANCE
 // Height: per blade, clumps of taller and shorter grass, thinning out at density borders
 float grClump = grNoise(grRoot * 0.21) * 0.7 + grNoise(grRoot * 0.73 + 5.3) * 0.3;
 float grH = uGrHeightK * mix(0.5, 1.0, aGrRnd.x) * (0.45 + grClump * 1.0)
-  * smoothstep(0.02, 0.95, grDens) * grEdge * (1.0 - grPool);
+  * smoothstep(0.02, 0.95, grDens) * grEdge * grKeepScale * (1.0 - grPool) * (1.0 - grAsph);
 // Snow: blades sink into it (the short ones vanish), the clumps first poke out where it is thin
 float grSnowK = uGrSnow * smoothstep(-0.2, 0.25, uGrSnow * 1.6 - 0.55 + (grClump - 0.5) * 1.2);
 grH *= clamp(1.0 - grSnowK * 1.25, 0.0, 1.0);
@@ -462,17 +566,22 @@ if (grFlowerRoll < 0.035 && grSnowK < 0.25) {
   vGrFlower = grFlowerRoll < 0.035 * texture2D(uGrFlower, grUv).r ? 1.0 : 0.0;
 }
 grH *= 1.0 + vGrFlower * 0.3;
+if (grH <= 0.03) {
+  gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+  return;
+}
 int grVi = gl_VertexID % 3;
 vGrTip = grVi == 2 ? 1.0 : 0.0;
 vGrBend = 0.0;
 vec3 transformed = vec3(grRoot.x, grY - 0.03, grRoot.y);
-if (grH > 0.03) {
+{
   // Turn to face the camera, with a little random yaw
   vec2 grDir = normalize(grRoot - cameraPosition.xz + 1e-4);
   float grA = (aGrRnd.y - 0.5) * 0.9;
   vec2 grSide = vec2(-grDir.y, grDir.x);
   grSide = vec2(grSide.x * cos(grA) - grSide.y * sin(grA), grSide.x * sin(grA) + grSide.y * cos(grA));
-  float grW = uGrWidth * mix(0.7, 1.3, aGrRnd.z) * min(1.0, grH * 4.0) * (1.0 + vGrFlower * 0.5);
+  // Widen surviving distant blades slightly so thinning keeps visual density
+  float grW = uGrWidth * mix(0.7, 1.3, aGrRnd.z) * min(1.0, grH * 4.0) * (1.0 + vGrFlower * 0.5) * mix(1.0, 1.65, grThin);
   if (grVi == 0) transformed.xz -= grSide * grW;
   else if (grVi == 1) transformed.xz += grSide * grW;
   else {

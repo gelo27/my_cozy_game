@@ -30,7 +30,8 @@ export const STRESS_DICT: Record<string, number> = {
   'дверях': 0, 'бачу': 0, 'біля': 0, 'бурундук': 2, 'бурундуки': 3, 'люблю': 1, 'легкий': 1, 'джміль': 0,
   'дзвін': 0, 'життя': 1, 'знання': 1, 'квітки': 0, 'базі': 0, 'сімя': 1, 'один': 1, 'веб': 0,
   'аудіо': 0, 'день': 0, 'роботу': 1, 'готовий': 1, 'фразу': 0,
-  'слухай': 0, 'можу': 0, 'повірити': 1, 'вийшло': 0, 'саме': 0
+  'слухай': 0, 'можу': 0, 'повірити': 1, 'вийшло': 0, 'саме': 0,
+  'доброго': 0, 'ранку': 0, 'вітаю': 1, 'вечір': 0, 'готово': 1, 'гаразд': 1, 'тобою': 1, 'зачекаю': 2, 'тут': 0
 };
 registerAccentedWords(STRESS_DICT, getUkNumeralWordsForStress());
 
@@ -114,16 +115,16 @@ export const INTENTS: Record<IntentKey, IntentProfile> = {
     oqShift: 0, taShift: 0, contourStyle: 'neutral'
   },
   joyful: {
-    pace: 1.09, comma: 0.80, pauseMul: 0.84, gain: 1.08, pitch: 2.0, range: 1.38,
-    slopeMul: 0.45, stressLift: 1.55, crest: 0.44, end: 0.75, periodEndOverride: -0.7,
-    decay: 0.04, vowelDur: 1.04, unstressedDur: 0.96, burstMul: 1.10, tiltMul: 1.22,
-    oqShift: -0.05, taShift: -0.004, reaction: 'lively', contourStyle: 'bouncy'
+    pace: 1.07, comma: 0.82, pauseMul: 0.86, gain: 1.06, pitch: 1.0, range: 1.24,
+    slopeMul: 0.65, stressLift: 1.32, crest: 0.45, end: -0.65, periodEndOverride: -1.45,
+    decay: 0.06, vowelDur: 1.04, unstressedDur: 0.96, burstMul: 1.08, tiltMul: 1.14,
+    oqShift: -0.04, taShift: -0.003, reaction: 'lively', contourStyle: 'bouncy'
   },
   excited: {
-    pace: 1.18, comma: 0.68, pauseMul: 0.72, gain: 1.14, pitch: 2.6, range: 1.62,
-    slopeMul: 0.25, stressLift: 1.85, crest: 0.34, end: 1.20, periodEndOverride: -0.3,
-    decay: 0.02, vowelDur: 1.05, unstressedDur: 0.88, burstMul: 1.26, tiltMul: 1.34,
-    tremor: 0.15, oqShift: -0.08, taShift: -0.006, reaction: 'lively', contourStyle: 'excited'
+    pace: 1.15, comma: 0.72, pauseMul: 0.76, gain: 1.12, pitch: 1.35, range: 1.38,
+    slopeMul: 0.52, stressLift: 1.48, crest: 0.38, end: -0.55, periodEndOverride: -1.25,
+    decay: 0.04, vowelDur: 1.05, unstressedDur: 0.89, burstMul: 1.20, tiltMul: 1.22,
+    oqShift: -0.06, taShift: -0.004, reaction: 'lively', contourStyle: 'excited'
   },
   surprised: {
     pace: 0.96, comma: 1.16, pauseMul: 1.06, gain: 1.10, pitch: 1.8, range: 1.56,
@@ -141,15 +142,15 @@ export const INTENTS: Record<IntentKey, IntentProfile> = {
     pace: 0.82, comma: 1.45, pauseMul: 1.38, gain: 0.86, pitch: -2.2, range: 0.74,
     slopeMul: 1.50, stressLift: 0.68, crest: 0.60, end: -0.90, periodEndOverride: -3.2,
     decay: 0.24, vowelDur: 1.24, unstressedDur: 1.08, burstMul: 0.72, tiltMul: 0.72,
-    breathAdd: 0.065, tremor: 0.26, jitterMul: 1.35, softOnset: true,
+    breathAdd: 0.065, tremor: 0.12, jitterMul: 1.35, softOnset: true,
     oqShift: 0.11, taShift: 0.014, reaction: 'trailing', contourStyle: 'sad'
   },
   tender: {
-    pace: 0.88, comma: 1.24, pauseMul: 1.16, gain: 0.92, pitch: 0.5, range: 0.94,
-    slopeMul: 0.72, stressLift: 1.12, crest: 0.58, end: -0.25, periodEndOverride: -1.5,
-    decay: 0.12, vowelDur: 1.16, unstressedDur: 1.04, burstMul: 0.68, tiltMul: 0.78,
-    breathAdd: 0.055, tremor: 0.14, softOnset: true,
-    oqShift: 0.09, taShift: 0.011, reaction: 'soft', contourStyle: 'tender'
+    pace: 0.90, comma: 1.22, pauseMul: 1.14, gain: 0.94, pitch: 0.5, range: 0.94,
+    slopeMul: 0.78, stressLift: 1.10, crest: 0.52, end: -0.55, periodEndOverride: -1.65,
+    decay: 0.13, vowelDur: 1.14, unstressedDur: 1.02, burstMul: 0.70, tiltMul: 0.80,
+    breathAdd: 0.045, softOnset: true,
+    oqShift: 0.08, taShift: 0.010, reaction: 'soft', contourStyle: 'tender'
   },
   confused: {
     pace: 0.86, comma: 1.65, pauseMul: 1.42, gain: 0.94, pitch: 0.3, range: 1.20,

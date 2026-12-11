@@ -688,8 +688,8 @@ export function emitRoof(shape: RoofShape, uvScale: number, gableWindows?: numbe
   return { buckets: b.buckets, snow: b.snow, fittedAtticUvs: new Float32Array(b.fittedAtticUvs) };
 }
 
-/** Collision soup: the top surface the player walks on, plus frontons / attic walls */
-export function roofColliderTriangles(shape: RoofShape): number[] {
+/** Collision soup: the top surface the player walks on, plus frontons / attic walls (and optionally dormers) */
+export function roofColliderTriangles(shape: RoofShape, includeDormers = true): number[] {
   const out: number[] = [];
   const fan = (pts: THREE.Vector3[]) => {
     for (let i = 1; i < pts.length - 1; i++) {
@@ -698,9 +698,23 @@ export function roofColliderTriangles(shape: RoofShape): number[] {
   };
   for (const poly of shape.top) fan(poly);
   for (const wall of shape.attic) fan(wall.pts);
-  if (shape.dormers) {
+  if (includeDormers && shape.dormers) {
     for (const poly of shape.dormers.top) fan(poly);
     for (const part of shape.dormers.parts) if (part.mat === 2 || part.mat === 3) fan(part.pts);
   }
+  return out;
+}
+
+/** Collision soup for dormers alone, so interior light baking can ignore dormer roofs above the main slope. */
+export function dormerColliderTriangles(shape: RoofShape): number[] {
+  const out: number[] = [];
+  if (!shape.dormers) return out;
+  const fan = (pts: THREE.Vector3[]) => {
+    for (let i = 1; i < pts.length - 1; i++) {
+      for (const q of [pts[0], pts[i], pts[i + 1]]) out.push(q.x, q.y, q.z);
+    }
+  };
+  for (const poly of shape.dormers.top) fan(poly);
+  for (const part of shape.dormers.parts) if (part.mat === 2 || part.mat === 3) fan(part.pts);
   return out;
 }
