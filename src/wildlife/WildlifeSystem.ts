@@ -10,6 +10,7 @@ import { animalTime } from './AnimalMaterial';
 import { Species, SpeciesTuning, WildContext } from './Species';
 import { Butterflies, FishSchools, Gulls, Hares } from './Animals';
 import { TREE_SPOTS } from '../gathering/GatheringConfig';
+import { Mallards } from './Mallards';
 
 const CELL = 8;
 const GRID = Math.ceil((WORLD_HALF * 2) / CELL);
@@ -44,9 +45,8 @@ export class WildlifeSystem {
   private time = 0;
   private spentMs = 0;
 
-  // Habitat: trees and flower patches per 8 m cell, rebuilt when the props change
+  // Tree density per 8 m cell, rebuilt when the props change
   private readonly treeGrid = new Uint8Array(GRID * GRID);
-  private readonly flowerGrid = new Uint8Array(GRID * GRID);
   private habitatRevision = -1;
   private habitatTimer = 0;
   private readonly ctx: WildContext;
@@ -67,13 +67,14 @@ export class WildlifeSystem {
     const tune = (t: Omit<SpeciesTuning, 'perAgent'> & { perAgent?: number }): SpeciesTuning => ({
       perAgent: 1,
       ...t,
-      capacity: m ? Math.max(2, Math.round(t.capacity * 0.5)) : t.capacity,
+      capacity: m ? Math.min(t.capacity, Math.max(2, Math.round(t.capacity * 0.5))) : t.capacity,
       viewDist: m ? t.viewDist * 0.75 : t.viewDist,
       spawnMax: m ? Math.min(t.spawnMax, t.viewDist * 0.75) : t.spawnMax,
     });
     this.species.push(
+      new Mallards(this.group, tune({ capacity: 1, perAgent: 2, spawnMin: 4, spawnMax: 40, despawn: 58, viewDist: 56, nearDist: 30, radius: 4, triesPerFrame: 2 })),
       new Gulls(this.group, tune({ capacity: 14, spawnMin: 25, spawnMax: 110, despawn: 150, viewDist: 140, nearDist: 70, radius: 0.8, triesPerFrame: 3 })),
-      new Butterflies(this.group, tune({ capacity: 36, spawnMin: 6, spawnMax: 32, despawn: 42, viewDist: 32, nearDist: 22, radius: 0.15, triesPerFrame: 4 })),
+      new Butterflies(this.group, tune({ capacity: 4, perAgent: 3, spawnMin: 0, spawnMax: 28, despawn: 35, viewDist: 32, nearDist: 22, radius: 3, triesPerFrame: 1 }), props),
       (this.hares = new Hares(this.group, tune({ capacity: 10, spawnMin: 22, spawnMax: 70, despawn: 90, viewDist: 75, nearDist: 35, radius: 0.5, triesPerFrame: 3 }))),
       (this.fish = new FishSchools(this.group, tune({ capacity: 12, spawnMin: 12, spawnMax: 55, despawn: 70, viewDist: 50, nearDist: 25, radius: 2.5, triesPerFrame: 3 })))
     );
@@ -87,7 +88,6 @@ export class WildlifeSystem {
       player: new THREE.Vector3(),
       time: 0,
       trees: (x, z) => this.around(this.treeGrid, x, z),
-      flowers: (x, z) => this.around(this.flowerGrid, x, z),
       isSnow: (x, z) => terrain.getTile(Math.floor(x), Math.floor(z)) === TerrainTileType.SNOW,
       water: (x, z) => riverWorld.waterLevelAt(x, z),
       river: (x, z) => riverWorld.riverSurfaceAt(x, z),
@@ -111,7 +111,6 @@ export class WildlifeSystem {
 
   private rebuildHabitat(): void {
     this.treeGrid.fill(0);
-    this.flowerGrid.fill(0);
     const add = (grid: Uint8Array, x: number, z: number) => {
       const ix = Math.floor((x + WORLD_HALF) / CELL), iz = Math.floor((z + WORLD_HALF) / CELL);
       if (ix < 0 || iz < 0 || ix >= GRID || iz >= GRID) return;
@@ -119,7 +118,6 @@ export class WildlifeSystem {
     };
     for (const p of this.props.list()) {
       if (TREE_TYPES.has(p.type)) add(this.treeGrid, p.position.x, p.position.z);
-      else if (p.type === 'flowers') add(this.flowerGrid, p.position.x, p.position.z);
     }
     // The choppable forest by the farm is not made of props
     for (const t of TREE_SPOTS) add(this.treeGrid, t.position.x, t.position.z);
@@ -129,7 +127,8 @@ export class WildlifeSystem {
   /**
    * `focus` is the player or the vehicle they ride. `hidden` (caves, editor) despawns everything.
    */
-  public update(dt: number, focus: THREE.Vector3, camera: THREE.Camera, hidden: boolean): void {
+  public update(dt: number, focus: THREE.Vector3, camera: THREE.Camera, hidden: boolean,
+    workers?: WildContext['workers'], companion?: THREE.Vector3, editing = false): void {
     const t0 = performance.now();
     this.frame++;
     this.time += dt;
@@ -150,6 +149,9 @@ export class WildlifeSystem {
 
     const ctx = this.ctx;
     ctx.player.copy(focus);
+    ctx.workers = workers;
+    ctx.companion = companion;
+    ctx.editing = editing;
     ctx.time = this.time;
     ctx.sea = worldSettings.waterLevel;
     ctx.night = this.weather.nightFactor;

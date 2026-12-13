@@ -61,8 +61,9 @@
 .cook-board:not([data-method="mix"]) .cook-empty { color: #fff6d7; }
 .cook-steam { position: absolute; inset: 0; display: flex; justify-content: center; gap: 16px; pointer-events: none; }
 .cook-steam i {
-  margin-top: 16%; width: 8px; height: 26px; background: #fff4d696; border-radius: 50%;
-  filter: blur(3px); animation: cook-steam 1.2s infinite ease-out;
+  margin-top: 16%; width: 8px; height: 26px;
+  background: radial-gradient(ellipse closest-side, #fff4d696, #fff4d600);
+  animation: cook-steam 1.2s infinite ease-out;
 }
 .cook-steam i:nth-child(2) { animation-delay: .33s; }
 .cook-steam i:nth-child(3) { animation-delay: .74s; }

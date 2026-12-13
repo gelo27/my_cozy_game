@@ -9,7 +9,7 @@ import type { AppleOrchard } from '../gathering/AppleOrchard';
 export type TaskKind = 'water' | 'harvest' | 'plant' | 'chop' | 'mine';
 export const TASK_KINDS: TaskKind[] = ['harvest', 'water', 'plant', 'chop', 'mine'];
 
-/** What a worker agrees to do: everything, one kind of job, or nothing (a day off). */
+/** A worker's preferred kind of job, any job, or a day off. */
 export type WorkerRole = 'all' | TaskKind | 'off';
 export const WORKER_ROLES: WorkerRole[] = ['all', 'water', 'harvest', 'plant', 'chop', 'mine', 'off'];
 
@@ -121,12 +121,13 @@ export class TaskBoard {
     return c;
   }
 
-  /** Best open job for a worker at `from` with `role`, claimed for it; null when none. */
+  /** Claims the best eligible job, favoring the worker's profession over other kinds of work. */
   public claim(workerId: number, role: WorkerRole, from: THREE.Vector3): FarmTask | null {
     if (role === 'off') return null;
     let best: FarmTask | null = null;
     let bestScore = Infinity;
-    for (const t of this.availableTasks(role)) {
+    for (const t of this.availableTasks()) {
+      if (best?.kind === role && t.kind !== role) continue;
       if (this.claims.has(t.key)) continue;
       const skip = this.skips.get(`${workerId}|${t.key}`);
       if (skip !== undefined && skip > this.time) continue;
@@ -134,7 +135,7 @@ export class TaskBoard {
       if (d > MAX_TASK_DIST) continue;
       // Metres-equivalent: a nearby sowing can beat a far harvest
       const score = d + PRIORITY[t.kind];
-      if (score < bestScore) {
+      if (score < bestScore || (t.kind === role && best?.kind !== role)) {
         bestScore = score;
         best = t;
       }
@@ -261,6 +262,12 @@ export class TaskBoard {
   }
 
   /** The crop the store has the most seed for (enough for one field), or null. */
+  public get hasPlantingSeeds(): boolean {
+    return this.seedToSow() !== null;
+  }
+
+  public get seedsPerField(): number { return FIELD_SEED_COST; }
+
   private seedToSow(): CropType | null {
     let best: CropType | null = null;
     let most = FIELD_SEED_COST - 1;
@@ -289,12 +296,11 @@ export class TaskBoard {
     this.dirtyFields.clear();
   }
 
-  private *availableTasks(role: WorkerRole = 'all'): Iterable<FarmTask> {
+  private *availableTasks(): Iterable<FarmTask> {
     this.refreshFields();
     const raining = this.raining();
     let canPlant: boolean | undefined;
     for (const task of this.fieldTasks.values()) {
-      if (role !== 'all' && task.kind !== role) continue;
       if (task.kind === 'plant' && !(canPlant ??= this.store.hasChest && this.seedToSow() !== null)) continue;
       if (task.kind === 'water' && raining) {
         const field = this.farming.fields.get(task.fieldId!);
@@ -303,7 +309,7 @@ export class TaskBoard {
       yield task;
     }
     for (const task of this.nonFieldTasks.values()) {
-      if ((role === 'all' || task.kind === role) && this.isValid(task)) yield task;
+      if (this.isValid(task)) yield task;
     }
   }
 

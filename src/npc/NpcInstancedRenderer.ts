@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { CharacterModel } from '../character/CharacterModel';
+import { applyClothingShader, CLOTHING_OVERLAY } from '../character/CharacterClothing';
 import { applyFaceShader, isFaceNear, type FaceAnimation } from '../character/FaceAnimation';
 import type { NpcAtlasRegion, NpcRenderPart } from '../character/NpcAppearance';
 import type { WorkerNPC } from './WorkerNPC';
@@ -31,6 +32,10 @@ class NpcMeshBatch {
       };
     }
     if (faceTexture) applyFaceShader(this.material, faceTexture);
+    if (source.defines?.[CLOTHING_OVERLAY]) {
+      this.material.defines = { ...this.material.defines, [CLOTHING_OVERLAY]: 1 };
+      applyClothingShader(this.material);
+    }
     this.mesh = this.createMesh(capacity);
   }
 
@@ -38,6 +43,7 @@ class NpcMeshBatch {
     faceTexture: THREE.Texture | undefined): boolean {
     const material = this.material;
     return this.map === map && this.usesAtlas === usesAtlas && this.faceTexture === faceTexture &&
+      material.defines?.[CLOTHING_OVERLAY] === source.defines?.[CLOTHING_OVERLAY] &&
       material.side === source.side && material.vertexColors === source.vertexColors &&
       material.alphaTest === source.alphaTest && material.fog === source.fog &&
       material.alphaToCoverage === source.alphaToCoverage && material.toneMapped === source.toneMapped;
@@ -190,7 +196,7 @@ export class NpcInstancedRenderer {
     for (const part of model.npcRenderParts) this.appendPart(part, camera, model.faceAnimation, detailed);
   }
 
-  private appendPart({ mesh, atlas, face }: NpcRenderPart, camera: THREE.Camera, animation: FaceAnimation, detailed: boolean): void {
+  private appendPart({ mesh, atlas, face, batchableHook }: NpcRenderPart, camera: THREE.Camera, animation: FaceAnimation, detailed: boolean): void {
     if (!mesh.layers.test(camera.layers) || !this.isVisibleInScene(mesh)) return;
     const material = mesh.material;
     if (!(material instanceof THREE.MeshLambertMaterial) || !material.visible || material.transparent ||
@@ -200,7 +206,7 @@ export class NpcInstancedRenderer {
       material.lightMap || material.aoMap || material.specularMap || material.emissiveMap || material.alphaMap ||
       material.bumpMap || material.normalMap || material.displacementMap || material.envMap ||
       material.emissive.r || material.emissive.g || material.emissive.b ||
-      material.onBeforeCompile !== (face?.batchableHook ?? THREE.Material.prototype.onBeforeCompile) ||
+      material.onBeforeCompile !== (batchableHook ?? face?.batchableHook ?? THREE.Material.prototype.onBeforeCompile) ||
       mesh.castShadow || mesh.receiveShadow || mesh.renderOrder !== 0 ||
       (mesh as THREE.SkinnedMesh).isSkinnedMesh || (mesh as THREE.InstancedMesh).isInstancedMesh ||
       mesh.morphTargetInfluences || mesh.matrixWorld.determinant() <= 0) return;
@@ -214,15 +220,16 @@ export class NpcInstancedRenderer {
       }
     }
 
-    const map = atlas?.texture ?? material.map;
+    const activeAtlas = material.defines?.[CLOTHING_OVERLAY] ? undefined : atlas;
+    const map = activeAtlas?.texture ?? material.map;
     let groups = this.batches.get(geometry);
     if (!groups) this.batches.set(geometry, groups = []);
-    let batch = groups.find((group) => group.matches(material, map, !!atlas, face?.texture));
+    let batch = groups.find((group) => group.matches(material, map, !!activeAtlas, face?.texture));
     if (!batch) {
-      batch = new NpcMeshBatch(this.scene, geometry, material, map, !!atlas, face?.texture, this.capacity);
+      batch = new NpcMeshBatch(this.scene, geometry, material, map, !!activeAtlas, face?.texture, this.capacity);
       groups.push(batch);
     }
-    batch.append(mesh.matrixWorld, material.color, atlas, face ? animation.frameAt(this.frameTime, detailed, mesh.matrixWorld) : undefined);
+    batch.append(mesh.matrixWorld, material.color, activeAtlas, face ? animation.frameAt(this.frameTime, detailed, mesh.matrixWorld) : undefined);
     this.hideSource(mesh);
   }
 

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { PART } from './AnimalMaterial';
-import { shapeFishGeometry } from '../entities/FishFlockSystem';
+import { fishModel } from '../entities/FishModels';
 
 /**
  * Low-poly animal meshes, each merged into ONE geometry (one draw call per species) with per-vertex
@@ -49,6 +49,43 @@ class Builder {
     g.computeBoundingSphere();
     return g;
   }
+}
+
+/** Identical topology lets the pair share one instance batch and two plumage palettes. */
+export function mallardGeometry(): THREE.BufferGeometry {
+  function bird(male: boolean) {
+    const head = male ? 0x116347 : 0xb88752;
+    const bib = male ? 0x773825 : 0xa57547;
+    const b = new Builder()
+      .blob(male ? 0xbdbbb1 : 0x936238, .135,.116,.238, 0,.038,0, 0,0,1)
+      .blob(bib, .113,.112,.115, 0,.067,.135, 0,0,1)
+      .blob(male ? 0x24272a : 0x543922, .095,.043,.11, 0,.083,-.19)
+      .box(male ? 0x272829 : 0x68452d, .114,.024,.1, 0,.103,-.259, 0,0,.32)
+      .blob(head, .064,.088,.066, 0,.167,.159)
+      .blob(male ? 0xfff8df : 0xc99a60, .068,.018,.069, 0,.163,.159)
+      .blob(head, .081,.085,.091, 0,.239,.18, PART.HEAD,0,1)
+      .blob(male ? 0xeeb52d : 0xd47b35, .046,.018,.077, 0,.218,.289, PART.HEAD,0,1)
+      .box(0x382e22, .035,.009,.015, 0,.216,.36, PART.HEAD);
+    for (const s of [-1, 1]) {
+      const wing = s < 0 ? PART.WING_L : PART.WING_R;
+      b.blob(male ? 0x928d84 : 0x865b38, .185,.023,.11, s*.235,.108,.018,wing)
+        .blob(0x463d37,.177,.017,.084,s*.47,.108,-.024,wing)
+        .box(0x384d95,.19,.015,.048,s*.296,.108,-.067,wing)
+        .box(0xf2ebd4,.19,.014,.013,s*.296,.108,-.095,wing);
+      b.blob(male ? 0x858580 : 0x6d492e, .047,.063,.17, s*.097,.093,-.043, 0,0,1)
+        .box(0xeee6cf,.009,.034,.097,s*.139,.09,-.083,0,0,.12,-s*.12)
+        .box(0x364887,.011,.022,.098,s*.141,.09,-.083,0,0,.12,-s*.12)
+        .blob(male ? head : 0x513521,.012,.016,.058,s*.068,.25,.17,PART.HEAD)
+        .blob(0x161511,.012,.013,.013,s*.078,.251,.201,PART.HEAD);
+      for (let i=0; i<4; i++)
+        b.blob(male ? 0x999993 : 0xd4a36b, .014,.009,.026, s*.127,.13,.044-i*.046);
+    }
+    return b.build();
+  }
+  const hen = bird(false), drake = bird(true);
+  hen.setAttribute('aDrake', drake.getAttribute('color'));
+  drake.dispose();
+  return hen;
 }
 
 /** Seagull, ~0.45 m long, ~1.1 m wingspan, wings level (aPart 1/2 flap about the body). */
@@ -112,13 +149,9 @@ export function hareGeometry(): THREE.BufferGeometry {
   return b.build();
 }
 
-/** Fish, reusing the tapered-box body of the reef fish (FishFlockSystem); ~0.35 m. */
+/** One instanced shoal mesh for background fish. */
 export function fishGeometry(): THREE.BufferGeometry {
-  const geo = new THREE.BoxGeometry(0.07, 0.14, 0.35, 1, 2, 4);
-  shapeFishGeometry(geo, 0.35);
-  const b = new Builder().add(geo, 0xffffff);
-  b.box(0x1a1a1a, 0.075, 0.02, 0.02, 0, 0.02, 0.11); // eyes
-  return b.build();
+  return fishModel('fish_mackerel', 0.35, 0xa9c4dc);
 }
 
 /** Turtle, ~0.8 m: domed shell, scute ring, head and four flippers. */

@@ -3,6 +3,7 @@ import { Agent, Species, SpeciesTuning, WildContext, angleTo, turnToward } from 
 import { createAnimalMaterial } from './AnimalMaterial';
 import { butterflyGeometry, fishGeometry, gullGeometry, hareGeometry, turtleGeometry } from './AnimalGeometry';
 import { FARM_POND_FISHING_RADIUS } from '../world/WorldSettings';
+import type { PropInstance, PropSystem } from '../world/PropSystem';
 
 const TAU = Math.PI * 2;
 const dist2 = (ax: number, az: number, bx: number, bz: number) => (ax - bx) ** 2 + (az - bz) ** 2;
@@ -153,14 +154,19 @@ export class Gulls extends Species {
 // ======================================================================== butterflies
 
 const BUTTERFLY_COLORS = [0xffb347, 0xfff27a, 0x9ad0ff, 0xffffff, 0xff8fc0, 0xc8a2ff, 0xff6a3d];
+const BUTTERFLY_FLIGHT_RADIUS = 2.25;
+const BUTTERFLY_GROUP_GAP = 3;
 
-/**
- * Butterflies over meadows and flower patches in daylight: flutter between random points around
- * their flower, rest with slowly opening wings, scatter when the player walks through.
- */
+/** One pooled agent per occupied flower clump, with two or three independent butterflies. */
 export class Butterflies extends Species {
-  constructor(parent: THREE.Object3D, tune: SpeciesTuning) {
+  private readonly groups = new Map<Agent, { members: Agent[]; flower: PropInstance | null; count: number }>();
+  private nextSearch = 0;
+
+  constructor(parent: THREE.Object3D, tune: SpeciesTuning, private readonly props: Pick<PropSystem, 'forEachNear' | 'get'>) {
     super('butterflies', tune, butterflyGeometry(), createAnimalMaterial('flap', 0.06, { doubleSide: true, flat: false }), parent);
+    for (const a of this.agents) {
+      this.groups.set(a, { members: Array.from({ length: tune.perAgent }, () => ({ ...a })), flower: null, count: 0 });
+    }
   }
 
   protected target(ctx: WildContext): number {
@@ -168,27 +174,80 @@ export class Butterflies extends Species {
     return Math.round(this.tune.capacity * Math.max(0, 1 - ctx.night * 2.2) * (1 - weather));
   }
 
-  protected spawn(a: Agent, x: number, z: number, ctx: WildContext): boolean {
-    const y = dryGround(ctx, x, z, 0.6);
-    if (y === null || ctx.isSnow(x, z) || ctx.trees(x, z) > 8) return false;
-    // Strongly prefer flowers; open meadows take some too
-    if (ctx.flowers(x, z) === 0 && this.rnd() < 0.7) return false;
-    a.hx = a.x = x;
-    a.hz = a.z = z;
-    a.hy = y;
-    a.y = y + 0.5 + this.rnd();
-    a.scale = 0.9 + this.rnd() * 0.5;
-    a.rate = 20 + this.rnd() * 8;
-    a.amp = 1.15;
-    a.speed = 1 + this.rnd() * 0.6;
-    a.timer = 0;
-    this.setColor(a, BUTTERFLY_COLORS[(this.rnd() * BUTTERFLY_COLORS.length) | 0], 0.08);
+  public override update(dt: number, ctx: WildContext, frustum: THREE.Frustum | null, frame: number, stride: number, allowSpawn: boolean): void {
+    for (const a of this.agents) {
+      if (!a.active) continue;
+      const flower = this.groups.get(a)!.flower!;
+      const { x, y, z } = flower.position;
+      if (this.props.get(flower.id) !== flower || flower.type !== 'flowers' || x !== a.x || y !== a.y || z !== a.z) {
+        a.active = false;
+      }
+    }
+    super.update(dt, ctx, frustum, frame, stride, allowSpawn && ctx.time >= this.nextSearch);
+  }
+
+  protected spawn(a: Agent, sampleX: number, sampleZ: number, ctx: WildContext): boolean {
+    this.nextSearch = ctx.time + 0.3;
+    const p = ctx.player;
+    const range = this.tune.spawnMax;
+    const best = { flower: undefined as PropInstance | undefined, score: Infinity, count: 0 };
+    this.props.forEachNear(p.x, p.z, range, (flower) => {
+      // Stable across visits and prop edits elsewhere in the world.
+      const roll = Math.imul(flower.id, 0x9e3779b1) >>> 0;
+      if (roll >= 0.18 * 0x100000000) return;
+      const { x, y, z } = flower.position;
+      const score = dist2(x, z, sampleX, sampleZ);
+      if (score >= best.score || dist2(x, z, p.x, p.z) > range * range) return;
+      if (this.agents.some((other) => other.active && dist2(x, z, other.x, other.z) < BUTTERFLY_GROUP_GAP ** 2)) return;
+      if (ctx.isSnow(x, z) || y < ctx.water(x, z) + 0.1) return;
+      best.flower = flower;
+      best.score = score;
+      best.count = 2 + (roll & 1);
+    }, 'flowers');
+    const flower = best.flower;
+    if (!flower) return false;
+
+    const { x, y, z } = flower.position;
+    a.x = x;
+    a.y = y;
+    a.z = z;
+    a.dist2 = dist2(x, z, p.x, p.z);
+    const group = this.groups.get(a)!;
+    group.flower = flower;
+    group.count = best.count;
+    for (let i = 0; i < group.count; i++) {
+      const b = Object.assign(group.members[i], a);
+      const angle = a.phase + i * TAU / group.count;
+      b.hx = x;
+      b.hy = y + 0.55 * flower.scale;
+      b.hz = z;
+      b.x = x + Math.cos(angle) * 0.4;
+      b.y = b.hy + 0.15 + this.rnd() * 0.35;
+      b.z = z + Math.sin(angle) * 0.4;
+      b.yaw = angle;
+      b.phase = this.rnd() * 100;
+      b.scale = 0.9 + this.rnd() * 0.5;
+      b.rate = 20 + this.rnd() * 8;
+      b.amp = 1.15;
+      b.speed = 0.8 + this.rnd() * 0.6;
+      this.setColor(b, BUTTERFLY_COLORS[(this.rnd() * BUTTERFLY_COLORS.length) | 0], 0.08);
+    }
     return true;
   }
 
   protected think(a: Agent, dt: number, ctx: WildContext, near: boolean): void {
+    const group = this.groups.get(a)!;
+    for (let i = 0; i < group.count; i++) this.flutter(group.members[i], dt, ctx, near);
+  }
+
+  protected draw(a: Agent): void {
+    const group = this.groups.get(a)!;
+    for (let i = 0; i < group.count; i++) super.draw(group.members[i]);
+  }
+
+  private flutter(a: Agent, dt: number, ctx: WildContext, near: boolean): void {
     a.timer -= dt;
-    const scared = a.dist2 < 2.5 * 2.5;
+    const scared = near && dist2(a.x, a.z, ctx.player.x, ctx.player.z) < 2 * 2;
     if (a.state === 1) {
       // Resting on a flower, wings opening and closing slowly
       a.amp = 0.55;
@@ -203,14 +262,17 @@ export class Butterflies extends Species {
     }
     if (a.timer <= 0) {
       // New waypoint around home (further and higher when spooked)
-      const r = scared ? 4 : 2.5;
-      a.tx = a.hx + (this.rnd() - 0.5) * 2 * r;
-      a.tz = a.hz + (this.rnd() - 0.5) * 2 * r;
+      const r = scared ? 1.3 + this.rnd() * 0.7 : 0.3 + this.rnd();
+      const angle = this.rnd() * TAU;
+      a.tx = a.hx + Math.cos(angle) * r;
+      a.tz = a.hz + Math.sin(angle) * r;
       const g = near ? ctx.terrain.getHeight(a.tx, a.tz) : a.hy;
-      a.ty = g + (scared ? 2 + this.rnd() * 1.5 : 0.35 + this.rnd() * 1.3);
+      a.ty = Math.max(g + 0.2, a.hy + (scared ? 0.7 : 0.05) + this.rnd() * 0.55);
       a.timer = 1.2 + this.rnd() * 2.2;
       if (!scared && near && this.rnd() < 0.18) {
-        a.ty = g + 0.25;
+        a.tx = a.hx;
+        a.ty = a.hy;
+        a.tz = a.hz;
         a.a0 = 1; // land on arrival
       } else {
         a.a0 = 0;
@@ -222,6 +284,12 @@ export class Butterflies extends Species {
     const sp = a.speed * (scared ? 2.2 : 1);
     a.x += Math.sin(a.yaw) * Math.min(d, sp * dt);
     a.z += Math.cos(a.yaw) * Math.min(d, sp * dt);
+    const homeDistance = dist2(a.x, a.z, a.hx, a.hz);
+    if (homeDistance > BUTTERFLY_FLIGHT_RADIUS ** 2) {
+      const factor = BUTTERFLY_FLIGHT_RADIUS / Math.sqrt(homeDistance);
+      a.x = a.hx + (a.x - a.hx) * factor;
+      a.z = a.hz + (a.z - a.hz) * factor;
+    }
     // Erratic bobbing on top of the climb toward the waypoint
     a.y += dy * Math.min(1, dt * 2) + Math.sin(ctx.time * 9 + a.phase) * 0.5 * dt;
     a.pitch = 0.25 + Math.sin(ctx.time * 6 + a.phase) * 0.15;
@@ -379,7 +447,7 @@ export class FishSchools extends Species {
     a.rate = 9;
     a.amp = 0.12;
     const fresh = !Number.isNaN(ctx.river(x, z));
-    this.setColor(a, fresh ? 0x9aa86a : this.rnd() < 0.3 ? 0xff9a3c : 0xa9c4dc, 0.05);
+    this.setColor(a, fresh ? 0xf1ffd8 : 0xffffff, 0.05);
     return true;
   }
 

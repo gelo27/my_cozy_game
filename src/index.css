@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@source not inline("blur");
 
 /* Compact HUD on phones and tablets (html.touch-ui is set in main.tsx) */
 @custom-variant touch (&:where(.touch-ui, .touch-ui *));

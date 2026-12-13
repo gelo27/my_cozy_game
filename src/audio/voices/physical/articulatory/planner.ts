@@ -10,6 +10,7 @@ import {
   SONG_DELIVERY,
   Segment,
   WH_WORDS,
+  type WordMeta,
   rnd,
   textToSegments
 } from '../phonetics/ukrainian';
@@ -26,6 +27,8 @@ import {
   EN_WH_WORDS,
   enTextToSegments
 } from '../phonetics/english';
+import type { DialogueDelivery } from '../../DialogueProsody';
+import type { SpeechProsody } from './SpeechProsody';
 
 export type SpeechLanguage = 'auto' | 'uk' | 'ru' | 'en';
 
@@ -359,6 +362,10 @@ function areaTargets(segs: Segment[], i: number, fast: number): number[] {
   return baseAreas;
 }
 
+function songTranspose(song: ParsedSong, basePitch: number): number {
+  return song.transpose === 'auto' ? (basePitch < 170 ? -12 : 0) : song.transpose;
+}
+
 function songSegments(
   song: ParsedSong,
   basePitch: number,
@@ -373,7 +380,7 @@ function songSegments(
         : textToSegments(song.text, { isSong: true })
   ).filter(s => s.type === 'ph');
   const minDurTable = lang === 'en' ? EN_MIN_DURATION : lang === 'ru' ? RU_MIN_DURATION : MIN_DURATION;
-  const octave = song.transpose === 'auto' ? (basePitch < 170 ? -12 : 0) : song.transpose;
+  const octave = songTranspose(song, basePitch);
   const segments: Segment[] = [];
   let index = 0, noteIndex = 0;
 
@@ -394,7 +401,10 @@ function songSegments(
       s.dur = Math.max(minimum, (s.dur0 ?? 0.07) * (delivery?.consonant ?? 0.78)) * Math.min(1.38, s.durMul);
       consonantTime += s.dur;
     }
-    const scale = consonantTime ? Math.min(1, 0.54 * note.duration / consonantTime) : 1;
+    // Leave a singable vowel even in short syllables with consonant clusters.
+    const vowelFloor = song.legato ? Math.min(0.20, note.duration * 0.6) : 0;
+    const budget = Math.min(note.duration * 0.54, note.duration - vowelFloor);
+    const scale = consonantTime ? Math.min(1, budget / consonantTime) : 1;
     for (const s of sounds) if (!s.isVowel) s.dur *= scale;
     vowel.dur = note.duration - consonantTime * scale;
     segments.push(...sounds);
@@ -484,8 +494,8 @@ function songSegments(
 export function planUtterance(
   text: string,
   opts: SynthOptions,
-  { intent = 'auto', song = null, lang = 'auto', intonation = 1 }: {
-    intent?: IntentKey; song?: ParsedSong | null; lang?: SpeechLanguage; intonation?: number;
+  { intent = 'auto', song = null, lang = 'auto', intonation = 1, prosody, dialogue }: {
+    intent?: IntentKey; song?: ParsedSong | null; lang?: SpeechLanguage; intonation?: number; prosody?: SpeechProsody; dialogue?: DialogueDelivery;
   } = {}
 ): UtterancePlan {
   const delivery = Object.hasOwn(INTENTS, intent) ? INTENTS[intent] : INTENTS.auto;
@@ -510,6 +520,7 @@ export function planUtterance(
         : (autoSegs ? autoSegs.primaryLang : detectTextLanguage(song ? song.text : text));
   const isRu = resolvedLang === 'ru';
   const isEn = resolvedLang === 'en';
+  const ukDialogue = dialogue && !song && resolvedLang === 'uk';
 
   const segs = song
     ? songSegments(song, opts.basePitch, songDelivery, resolvedLang)
@@ -536,6 +547,29 @@ export function planUtterance(
       segs, lang: resolvedLang, empty: true, cr, N: 2, speechEnd: 0, total: 0.1, gain: 1,
       isSong: false, high: reg.high, curves: emptyCurves, telemetry: emptyTelemetry
     };
+  }
+
+  const prosodyByWord = new Map<WordMeta, SpeechProsody[number]>();
+  if (dialogue && !song) prosody = dialogue.planWords(segs);
+  if (prosody && !song) {
+    for (const { w } of segs) {
+      if (w && !prosodyByWord.has(w)) prosodyByWord.set(w, prosody[prosodyByWord.size]);
+    }
+  }
+
+  const pauseOverrides = new Map<Segment, number>();
+  if (dialogue && !song) {
+    segs.forEach((s, i) => {
+      const word = segs[i - 1]?.w;
+      if (!word || s.type === 'ph') return;
+      const duration = prosodyByWord.get(word)?.pauseAfter;
+      if (duration === undefined) return;
+      if (s.type === 'gap' && !ukDialogue) {
+        s.type = 'pause';
+        s.kind = 'comma';
+      }
+      pauseOverrides.set(s, duration);
+    });
   }
 
   // --- 1. Фразова структура: тип завершальної паузи, фінальна голосна, "хвіст" ---
@@ -566,7 +600,8 @@ export function planUtterance(
     if (s.type === 'pause') {
       if (focus) { focus.isFocus = true; focused.set(s, focus); }
       focus = null;
-    } else if ((s.isVowel || s.isReactionCore) && s.w?.focus && (!focus || (focus.w === s.w && s.isStressed))) {
+    } else if (s.w && (s.isVowel || s.isReactionCore) &&
+      (s.w.focus || prosodyByWord.get(s.w)?.focus) && (!focus || (focus.w === s.w && s.isStressed))) {
       focus = s;
     }
   }
@@ -587,8 +622,13 @@ export function planUtterance(
     if (s.type === 'pause') {
       const pMul = s.kind === 'comma' ? delivery.comma : (delivery.pauseMul ?? 1);
       s.dur = (s.implicit ? 0.10 : (PAUSE[s.kind || 'period'] ?? 0.34)) * Math.pow(rate, 0.75) * pMul;
+      if (dialogue && i < segs.length - 1) {
+        s.dur = Math.min(0.6, (pauseOverrides.get(s) ?? s.dur) * dialogue.pauseScale);
+      }
     } else if (s.type === 'gap') {
-      s.dur = (s.func ? 0.009 : chipmunk ? 0.026 : 0.019) * rate;
+      const previousWord = segs[i - 1]?.w;
+      const gapScale = previousWord ? prosodyByWord.get(previousWord)?.gapAfter ?? 1 : 1;
+      s.dur = pauseOverrides.get(s) ?? (s.func ? 0.009 : chipmunk ? 0.026 : 0.019) * rate * gapScale;
     } else {
       let d = (s.dur0 ?? 0.08) * s.durMul;
       const segLang = s.w?.lang ?? resolvedLang;
@@ -620,10 +660,10 @@ export function planUtterance(
         } else {
           d *= s.isStressed || s.isFocus ? 1.15 : (s.w?.isFunc ? 0.72 : 0.90) * (1 - 0.16 * fast);
         }
-        if (s.isFinalVowel) d *= s.phraseKind === 'comma' ? 1.16 : 1.28;
+        if (s.isFinalVowel) d *= ukDialogue ? (s.isStressed ? 1.12 : 1.06) : s.phraseKind === 'comma' ? 1.16 : 1.28;
         else if (s.wordFinal && !s.w?.isFunc) d *= 1.05;
         if (chipmunk) d *= 1.06;
-        if (s.isFocus) d *= chipmunk ? 1.25 : 1.20;
+        if (s.isFocus) d *= ukDialogue ? 1.09 : chipmunk ? 1.25 : 1.20;
         if (!robot) {
           d *= (s.isStressed || s.isFocus || s.isFinalVowel)
             ? (delivery.vowelDur ?? 1)
@@ -631,6 +671,12 @@ export function planUtterance(
         }
       } else if (s.isTail) {
         d *= 1.09;
+      }
+      const vowel = s.isVowel && s.w ? prosodyByWord.get(s.w)?.vowels : undefined;
+      if (vowel) {
+        const ending = s.isFinalVowel ? vowel.phraseFinal : undefined;
+        const stress = s.isStressed || s.isFocus ? vowel.stressed : vowel.unstressed;
+        d *= ending ?? stress ?? vowel.scale ?? 1;
       }
       if (!robot) d *= 1 + (rnd(i) - 0.5) * 0.10;
       const minimum = (s.iotGlide ? IOT_GLIDE_MIN : (segMinDurTable[s.key || 'а'] ?? 0.04)) * Math.min(1.65, s.durMul);
@@ -682,6 +728,10 @@ export function planUtterance(
     ph.nucleus = nuc;
     const phWhDict = phLang === 'en' ? EN_WH_WORDS : phLang === 'ru' ? RU_WH_WORDS : WH_WORDS;
     ph.wh = !!(first?.w && phWhDict.has(first.w.text));
+    if (dialogue && first?.w && /^(а|і|ну|and|but|so)$/.test(first.w.text)) {
+      const next = ph.segs.find(s => s.w && s.w !== first.w);
+      if (next?.w && phWhDict.has(next.w.text)) ph.wh = true;
+    }
     const span = Math.max(0.05, ph.t1 - ph.t0);
     ph.wc = new Set(ph.segs.filter(s => s.type === 'ph' && s.w).map(s => s.w)).size;
     ph.segs.forEach(s => { s.phrase = ph; s.p = Math.min(1, Math.max(0, ((s.t0 + s.t1) / 2 - ph.t0) / span)); });
@@ -795,6 +845,8 @@ export function planUtterance(
         else if (cStyle === 'surprised') rawEnd = 2.6;
         else if (cStyle === 'angry') rawEnd = -2.6;
       }
+      // Keep the question peak on the stressed vowel. Let the following weak syllables settle.
+      if (ukDialogue && kind === 'question') rawEnd = yesNo ? (nucleus.isFinalVowel ? 2.1 : -0.45) : -1.65;
       const end = pitchShift + (rawEnd + delivery.end + (lp === 'last' ? -0.7 : 0)) * range;
       const hasReaction = ph.segs.some(s => Boolean(s.w?.reaction));
 
@@ -802,7 +854,8 @@ export function planUtterance(
         const span = Math.max(0.05, ph.t1 - ph.t0);
         const firstPh = ph.segs.find(s => s.type === 'ph');
         const startsUnstressed = Boolean(firstPh && (!firstPh.isStressed || firstPh.w?.isFunc));
-        const startLift = (startsUnstressed ? 0.16 : 0.72) * (slopeMul <= 0.3 ? 0.55 : 1);
+        const reset = dialogue ? (ph === phrases[0] ? dialogue.opening : ukDialogue ? 0.12 : 0.48) : 0;
+        const startLift = reset + (startsUnstressed ? 0.16 : 0.72) * (slopeMul <= 0.3 ? 0.55 : 1);
         const pNuc = Math.max(0.18, nucleus.p ?? 0.5);
         const decl = (p: number) => pitchShift + (startLift - 1.55 * slopeMul * Math.min(p, pNuc)) * range;
 
@@ -853,12 +906,14 @@ export function planUtterance(
             else if (cStyle === 'confused') amp = Math.max(accent * 0.82, 2.0) * range;
             else if (cStyle === 'sad') amp = accent * 0.58 * range;
             else amp = accent * range;
+            if (ukDialogue) amp *= yesNo ? 0.95 : kind === 'comma' ? 0.58 : 0.76;
           } else {
             const lightParticle = Boolean(s.w && (s.w.nSyll ?? 0) <= 1 && LIGHT_PRE_PARTICLES.has(s.w.text));
             const downstep = Math.pow(0.84, preCount++);
             let preAmp = (ph.focus ? 0.48 : 0.68) * stressLift * range * downstep * (lightParticle ? 0.60 : 1.0);
             if (cStyle === 'sad') preAmp *= 0.65;
             else if (cStyle === 'angry') preAmp *= 1.15;
+            if (dialogue && ph.focus && tPeak > tNucPeak) preAmp *= 0.46;
             amp = Math.min(preAmp, Math.max(0.85, Math.abs(accent) * 0.68 * range));
           }
 
@@ -867,7 +922,7 @@ export function planUtterance(
             if (ph.segs[k].type === 'ph') { prevPh = ph.segs[k]; break; }
           }
           const prevVoiced = Boolean(prevPh && prevPh.w === s.w && (prevPh.isVowel || prevPh.c === 'N' || prevPh.c === 'L' || prevPh.c === 'T'));
-          const riseW = Math.max(0.052, (tPeak - s.t0) + (prevVoiced ? 0.032 : 0.014));
+          const riseW = Math.max(ukDialogue && primary ? 0.125 : 0.052, (tPeak - s.t0) + (prevVoiced ? 0.032 : 0.014));
           const fallW = primary
             ? (isRuIk3 && !s.isFinalVowel
                 ? 0.068
@@ -876,7 +931,7 @@ export function planUtterance(
                   : Math.max(0.095, (s.t1 - tPeak) + 0.070))
             : Math.max(0.075, (s.t1 - tPeak) + 0.055);
 
-          const wantsScoop = primary && amp > 1.2 && (
+          const wantsScoop = !ukDialogue && primary && amp > 1.2 && (
             cStyle === 'bouncy' || cStyle === 'excited' || cStyle === 'sarcastic' || cStyle === 'confused' || (yesNo && !isEnRise)
           );
           const scoopAmp = wantsScoop
@@ -1831,6 +1886,20 @@ export function planUtterance(
       }
       midiCurve = SongMidi.sample(N, cr);
       rapDrift = robot ? z : smoothNoise(N, cr, 3.2, 0.16, baseSeed ^ 0x6ce1);
+    } else if (song.legato) {
+      // Glide at syllable boundaries, keeping the centre of each note in tune.
+      const melody = new Track(baseMidi);
+      let time = segs[0].t0;
+      const transpose = songTranspose(song, opts.basePitch);
+      for (const note of song.notes) {
+        if (note.midi !== undefined) {
+          const glide = Math.min(0.055, note.duration * 0.18);
+          melody.add(time + glide, note.midi + transpose);
+          melody.add(time + note.duration - glide, note.midi + transpose);
+        }
+        time += note.duration;
+      }
+      midiCurve = melody.sample(N, cr);
     }
 
     let pitch = baseMidi;

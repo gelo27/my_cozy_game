@@ -1,3 +1,4 @@
+import { mountTackle } from './FishingPose';
 import * as THREE from 'three';
 import type { WaterSampler } from './FishingFish';
 
@@ -46,16 +47,9 @@ export class FishingLine {
 
     // Classic float: red cap, white belly, a thin antenna
     this.bobber = new THREE.Group();
-    const red = new THREE.MeshLambertMaterial({ color: 0xff3b30, emissive: 0x3a0705 });
-    const white = new THREE.MeshLambertMaterial({ color: 0xf8fafc });
-    const cap = new THREE.Mesh(new THREE.SphereGeometry(0.055, 12, 6, 0, Math.PI * 2, 0, Math.PI / 2), red);
-    const belly = new THREE.Mesh(new THREE.SphereGeometry(0.055, 12, 6, 0, Math.PI * 2, Math.PI / 2, Math.PI / 2), white);
-    belly.scale.y = 1.5;
-    const stick = new THREE.Mesh(new THREE.CylinderGeometry(0.006, 0.006, 0.12, 5), red);
-    stick.position.y = 0.09;
-    const keel = new THREE.Mesh(new THREE.CylinderGeometry(0.004, 0.006, 0.07, 5), white);
-    keel.position.y = -0.1;
-    this.bobber.add(cap, belly, stick, keel);
+    this.bobber.add(new THREE.Mesh(new THREE.SphereGeometry(.055, 8, 6),
+      new THREE.MeshLambertMaterial({ color: 0xff3b30 })));
+    void mountTackle(this.bobber, 'Float');
     this.bobber.visible = false;
     scene.add(this.bobber);
 

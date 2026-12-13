@@ -53,8 +53,8 @@ export function useLang(): Lang {
 }
 
 /** Translate a UI string. `{name}` placeholders are filled from `params`. */
-export function t(key: TKey, params?: Record<string, string | number>): string {
-  const s = DICTS[current][key] ?? en[key] ?? key;
+export function t(key: TKey, params?: Record<string, string | number>, lang = current): string {
+  const s = DICTS[lang][key] ?? en[key] ?? key;
   return params ? s.replace(/\{(\w+)\}/g, (_, k: string) => String(params[k] ?? '')) : s;
 }
 

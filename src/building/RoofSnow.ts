@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { bindSnowUniforms } from '../world/SnowCover';
 import { injectSnowGlints } from '../world/SnowGlints';
 import { WORLD_HALF, WORLD_SIZE } from '../world/WorldSettings';
+import { injectRoofRunoff } from './RoofRunoff';
 
 const FADE_WIDTH = 0.42;
 const EDGE_COUNT = 4;
@@ -125,7 +126,7 @@ export class RoofSnowAttributes {
   }
 }
 
-export function injectRoofSnow(shader: THREE.WebGLProgramParametersWithUniforms): void {
+export function injectShingleWeather(shader: THREE.WebGLProgramParametersWithUniforms): void {
   bindSnowUniforms(shader.uniforms);
   injectSnowGlints(shader);
   const varyings = ATTRIBUTES.map((name) => `varying vec4 v_${name};`).join('\n');
@@ -159,9 +160,11 @@ if ((uSnowMaskOn > 0.5 || uSnowCover > 0.001) &&
     }
   }
 }`);
+  // Mixed building batches already carry these attributes to identify their shingle faces.
+  injectRoofRunoff(shader, true);
 }
 
-export const compileRoofSnow: THREE.Material['onBeforeCompile'] = function (shader, renderer) {
+export const compileShingleWeather: THREE.Material['onBeforeCompile'] = function (shader, renderer) {
   THREE.Material.prototype.onBeforeCompile.call(this, shader, renderer);
-  injectRoofSnow(shader);
+  injectShingleWeather(shader);
 };

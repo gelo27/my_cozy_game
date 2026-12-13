@@ -87,6 +87,32 @@ test('a visible distant worker moves between simulation updates', () => {
   assert.ok(worker.calls >= 14 && worker.calls <= 15);
 });
 
+test('decision budget rotates across a crowded frame and uses the current perception LOD', () => {
+  const player = new Vector3();
+  const manager = new WorkerManager(null, new Scene(), null, null, () => [], () => 0, null, player);
+  const permitted = new Set();
+  let decisions = 0;
+  const workers = Array.from({ length: 30 }, (_, slot) => {
+    const worker = addWorker(manager, slot, slot < 10 ? 5 : slot < 20 ? 40 : 75);
+    worker.update = () => {
+      if (manager.allowDecision()) {
+        decisions++;
+        permitted.add(slot);
+      }
+    };
+    return worker;
+  });
+  for (let frame = 0; frame < 35; frame++) {
+    decisions = 0;
+    manager.update(0.25, player);
+    assert.equal(decisions, 4);
+  }
+  assert.equal(permitted.size, 30);
+  assert.equal(workers[0].cognitiveLod, 'near');
+  assert.equal(workers[10].cognitiveLod, 'mid');
+  assert.equal(workers[20].cognitiveLod, 'far');
+});
+
 test('worker models and labels leave the render pass at the active draw distance', () => {
   const scene = new Scene();
   const camera = new PerspectiveCamera(60, 1, 0.1, 200);
@@ -116,6 +142,46 @@ test('worker models and labels leave the render pass at the active draw distance
   assert.equal(group.visible, true);
   renderer.finish();
   renderer.dispose();
+});
+
+test('miners take fallback work until an unclaimed and reachable mining job is available', () => {
+  const origin = new Vector3();
+  const field = { id: 'ripe-bed', center: origin, crop: { stage: 3 } };
+  const fields = {
+    getAll: () => [field],
+    get: () => field,
+    isSheltered: () => false,
+  };
+  const rock = { id: 7, position: new Vector3(60, 0, 0), radius: 1, isDepleted: false };
+  let stone = 41;
+  const board = new TaskBoard({ fields }, { count: () => stone }, () => false, () => origin);
+  board.rocks = {
+    byId: (id) => id === rock.id ? rock : null,
+    forEachIntactNear: (_x, _z, _radius, visit) => visit(rock),
+  };
+  board.update(0);
+  const fallback = board.claim(1, 'mine', origin);
+  assert.equal(fallback?.kind, 'harvest');
+  assert.equal(board.claim(2, 'mine', origin), null);
+
+  stone = 39;
+  board.update(5);
+  const mine = board.claim(2, 'mine', origin);
+  assert.equal(mine?.kind, 'mine');
+  board.release(fallback, 1);
+  assert.equal(board.claim(1, 'mine', origin)?.kind, 'harvest');
+  board.release(fallback, 1);
+  board.release(mine, 2);
+
+  assert.equal(board.claim(1, 'off', origin), null);
+  assert.equal(board.claim(1, 'mine', new Vector3(-40, 0, 0))?.kind, 'harvest');
+  board.release(fallback, 1);
+  assert.equal(board.claim(1, 'mine', origin)?.kind, 'mine');
+  board.release(mine, 1, true);
+  assert.equal(board.claim(1, 'mine', origin)?.kind, 'harvest');
+  board.release(fallback, 1);
+  board.update(30);
+  assert.equal(board.claim(1, 'mine', origin)?.kind, 'mine');
 });
 
 test('field jobs track edits, rain, and seed availability without scanning all fields again', () => {

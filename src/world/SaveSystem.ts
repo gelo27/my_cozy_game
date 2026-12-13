@@ -15,6 +15,8 @@ import type { ExplorationSaveData } from '../explore/ExplorationManager';
 import type { OrchardSaveData } from '../gathering/AppleOrchard';
 import type { NurserySaveData } from '../gathering/TreeNursery';
 import { MAX_WORKERS, type WorkerSaveData } from '../npc/WorkerManager';
+import { isAgreementSave, type AgreementSave } from '../npc/dialogue/AgreementBook';
+import { isCognitionSave } from '../npc/cognition/CognitiveCore';
 import { STORAGE_CHEST, STORAGE_CHEST_SPOT } from '../npc/FarmStorage';
 import { ROCK_TYPES } from '../gathering/GatheringConfig';
 import type { AuthoredRock } from '../gathering/RockField';
@@ -75,6 +77,7 @@ export interface WorldSaveData {
   pets: PetSaveData[];
   /** Farmhands (missing in older saves: the starting crew stays). */
   workers?: WorkerSaveData[];
+  workerAgreements?: AgreementSave;
   authoredRocks?: AuthoredRock[];
   authoredPests?: AuthoredPest[];
   /** The farm storage chests' shared stock. */
@@ -239,6 +242,12 @@ function isWorkerSave(value: unknown): boolean {
       !isNumberTuple(value.home, 3) || typeof value.asleep !== 'boolean' ||
       !(value.bed === undefined || value.bed === null || typeof value.bed === 'string')) return false;
   if (value.food !== undefined && !isFiniteNumber(value.food)) return false;
+  if (value.snack !== undefined && typeof value.snack !== 'boolean') return false;
+  if (value.cognition !== undefined && !isCognitionSave(value.cognition)) return false;
+  if (value.trust !== undefined && (!Array.isArray(value.trust) || value.trust.length > MAX_WORKERS - 1 ||
+      !value.trust.every((entry) => Array.isArray(entry) && entry.length === 2 &&
+        isIntegerInRange(entry[0], 0, MAX_WORKERS - 1) && entry[0] !== value.slot && isIntegerInRange(entry[1], -100, 100)) ||
+      new Set(value.trust.map((entry) => entry[0])).size !== value.trust.length)) return false;
   if (value.carry !== undefined &&
       (!Array.isArray(value.carry) || !value.carry.every((item) =>
         isRecord(item) && typeof item.itemId === 'string' && isFiniteNumber(item.amount) && item.amount >= 0))) return false;
@@ -317,6 +326,7 @@ function isWorldSaveData(value: unknown): value is WorldSaveData {
         Array.isArray(row) && row.length === 6 && typeof row[0] === 'string' &&
         row.slice(1).every(isFiniteNumber)))) return false;
   if (value.exploration !== undefined && !isExplorationSave(value.exploration)) return false;
+  if (value.workerAgreements !== undefined && (!value.workers || !isAgreementSave(value.workerAgreements))) return false;
   if (value.workers !== undefined &&
       (!Array.isArray(value.workers) || value.workers.length > MAX_WORKERS || !value.workers.every(isWorkerSave))) return false;
   if (value.authoredRocks !== undefined) {
@@ -439,6 +449,7 @@ export class SaveSystem {
       bulldozer: { p: w.bulldozer.getPosition().toArray(), yaw: w.bulldozer.getYaw() },
       pets: w.gameplay.pets.serialize(),
       workers: w.gameplay.workers?.serialize(),
+      workerAgreements: w.gameplay.workers?.agreements?.serialize(),
       authoredRocks: w.rocks.serializeAuthored(),
       authoredPests: w.gameplay.pests.serializeAuthored(),
       storage: w.gameplay.storage?.serialize(),
@@ -535,7 +546,9 @@ export class SaveSystem {
     if (data.workers && w.gameplay.workers) {
       w.gameplay.workers.deserialize(data.workers.map(worker => ({
         ...worker, carry: worker.carry?.map(item => ({ ...item, itemId: migrateOreId(item.itemId) })),
-      })));
+      })), data.workerAgreements);
+    } else {
+      w.gameplay.workers?.agreements?.restore();
     }
     w.rocks.restoreAuthored(data.authoredRocks ?? []);
     // Older worlds still carry enemy placements made before the map was cleared.

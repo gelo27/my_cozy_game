@@ -5,6 +5,7 @@ import { PhysicsWorld } from '../physics/PhysicsWorld';
 import { CharacterController } from '../character/CharacterController';
 import { CharacterModel } from '../character/CharacterModel';
 import { loadWheatModel } from '../farming/WheatModel';
+import { loadFishModels } from '../entities/FishModels';
 import { loadCropModels } from '../farming/CropModels';
 import { loadCropBillboards } from '../farming/CropBillboards';
 import { FIELD_CELLS } from '../farming/FieldManager';
@@ -39,6 +40,7 @@ import { keepOwnMaterial } from '../building/TextureArrayMaterials';
 import type { ExtraLight } from '../world/NightLighting';
 import { RoofGarlands } from '../building/RoofGarlands';
 import { RoofDrips } from '../building/RoofDrips';
+import { updateRoofRunoff } from '../building/RoofRunoff';
 import { CoastAudio, CoastState } from '../audio/CoastAudio';
 import { AmbientAudio, FIRE_EARSHOT } from '../audio/AmbientAudio';
 import { audioEngine } from '../audio/AudioEngine';
@@ -705,7 +707,9 @@ export class GameEngine {
 
   private async init(): Promise<void> {
     try {
-      await this.physics.init();
+      await Promise.all([this.physics.init(), Promise.race([
+        loadFishModels(), new Promise(resolve => setTimeout(resolve, 5000)),
+      ])]);
       if (this.isDisposed) return;
       await this.showLoadingStage('terrain');
       if (this.isDisposed) return;
@@ -933,7 +937,7 @@ export class GameEngine {
       });
       gameplay.companion = settlement.companion;
       gameplay.storage = settlement.storage;
-      gameplay.workers = settlement.workers;
+      gameplay.attachWorkers(settlement.workers);
       settlement.workers.onJobDone = (worker, listener) => gameplay.onWorkerJobDone(worker, listener);
       exploration = new ExplorationManager(scene, physics, terrain, props, rocks, inventoryManager, gameplay, weather, nightLighting, particleManager);
       character.gatheringAbility.caveNetwork = exploration.caveNetwork;
@@ -1081,6 +1085,7 @@ export class GameEngine {
       // A save loaded during play uploads its world before the next frame (the start-up load is
       // covered by prewarmShaders)
       this.world.saves.onApplied = (restoring) => {
+        gameplay.clearWorkerDialogue();
         npcRouteTester?.clear();
         if (bulldozer.isPlayerInside && !restoring) {
           bulldozer.exit(character, this.camera, character.getPosition());
@@ -1564,6 +1569,7 @@ export class GameEngine {
     {
       const rain = w.weather.rainIntensity * (1 - w.weather.snowAmount);
       updateGlassRain(dt, rain, !w.exploration.inCave);
+      updateRoofRunoff(dt, rain, !!w.exploration.inCave, this.isMobile || userSettings.graphicsQuality === 'performance');
       updateGlassFrost(dt, w.weather.snowAmount, w.weather.snowCover, currentSeason() === 'winter', w.weather.melting);
       if (rain > 0.02) this.puddleFill = Math.min(1, this.puddleFill + (rain * dt) / PUDDLE_FILL_TIME);
       else if (w.weather.snowAmount < 0.05) this.puddleFill = Math.max(0, this.puddleFill - dt / PUDDLE_DRY_TIME);
@@ -1592,7 +1598,8 @@ export class GameEngine {
     w.nursery.update(dt, character.getPosition());
     rocks.update(dt, tpCamera.camera.position);
     w.exploration.update(dt, ride ? ride.getPosition() : character.getPosition(), !editing && !isDriving);
-    w.wildlife.update(dt, editing ? tpCamera.camera.position : ride ? ride.getPosition() : character.getPosition(), tpCamera.camera, !!w.exploration.inCave);
+    w.wildlife.update(dt, editing ? tpCamera.camera.position : ride ? ride.getPosition() : character.getPosition(),
+      tpCamera.camera, !!w.exploration.inCave, w.gameplay.workers?.workers, w.gameplay.companion?.model.group.position, editing);
     w.shadows.update(editing ? rawDt : dt, editing ? tpCamera.camera.position : ride ? ride.getPosition() : character.getPosition());
     w.windowGlow.update(dt);
     if (!editing) {

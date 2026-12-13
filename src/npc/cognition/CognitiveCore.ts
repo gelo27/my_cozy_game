@@ -1,0 +1,339 @@
+import { CognitiveMemory, EventKind, isMemorySave, type MemorySave, type Point, type SemanticEvent } from './CognitiveMemory';
+
+export const TRAITS = [
+  'diligence', 'ambition', 'persistence', 'orderliness', 'patience', 'responsibility',
+  'comfortSeeking', 'caution', 'sensitivity', 'prudence', 'calmness', 'resilience',
+  'playfulness', 'curiosity', 'sociability', 'openness', 'energy', 'spontaneity',
+  'appetite', 'selfControl', 'adaptability', 'confidence', 'optimism', 'independence',
+] as const;
+
+export const NEEDS = ['comfort', 'social', 'fun', 'rest', 'curiosity', 'purpose'] as const;
+type Need = typeof NEEDS[number];
+type Trait = typeof TRAITS[number];
+export const ACTIONS = ['work', 'rest', 'leisure', 'eat'] as const;
+export type NpcAction = typeof ACTIONS[number];
+export type CognitiveLod = 'near' | 'mid' | 'far';
+export const DECISION_INTERVAL: Record<CognitiveLod, number> = { near: 0.5, mid: 1, far: 2 };
+
+interface DecisionContext {
+  food: number;
+  energy: number;
+  canWork: boolean;
+  canEat: boolean;
+}
+
+export interface CognitionSave {
+  version: 1;
+  minutes: number;
+  needs: number[];
+  preferences: number[];
+  traits?: number[];
+  lastAction: NpcAction | null;
+  memory: MemorySave;
+  player?: { version: 1; trust: number; next: number; promise: number; seeds: number; news: number };
+  speech?: { version: 1; tact: number; variants: [number, number][]; apologies: [number, number][] };
+}
+
+interface UtilityContext extends DecisionContext {
+  needs: Record<Need, number>;
+  workDrive: number;
+  comfortDrive: number;
+  leisureDrive: number;
+  appetite: number;
+}
+
+const ACTION_REGISTRY: Record<NpcAction, { available: (c: DecisionContext) => boolean; score: (c: UtilityContext) => number }> = {
+  work: {
+    available: (c) => c.canWork,
+    score: (c) => 0.28 + 0.45 * c.workDrive + 0.18 * c.needs.purpose - 0.36 * (1 - c.energy / 100),
+  },
+  rest: {
+    available: () => true,
+    score: (c) => 0.06 + 0.63 * (1 - c.energy / 100) + 0.18 * c.needs.rest +
+      0.13 * c.needs.comfort + 0.2 * c.comfortDrive +
+      severeFatigue(c.energy) * (0.2 + c.comfortDrive),
+  },
+  leisure: {
+    available: () => true,
+    score: (c) => 0.1 + 0.27 * c.leisureDrive + 0.19 * c.needs.fun + 0.13 * c.needs.curiosity + 0.14 * c.needs.social,
+  },
+  eat: {
+    available: (c) => c.canEat && c.food < 40,
+    score: (c) => (0.68 + 0.6 * (1 - c.food / 40) + 0.16 * c.appetite + 0.6 * clamp(1 - c.food / 30)) *
+      (1 - severeFatigue(c.energy) * c.comfortDrive * 0.85),
+  },
+};
+
+const clamp = (value: number, min = 0, max = 1) => Math.max(min, Math.min(max, value));
+const severeFatigue = (energy: number) => clamp((45 - energy) / 30);
+const valuesIn = (value: unknown, size: number, min: number, max: number): value is number[] =>
+  Array.isArray(value) && value.length === size && value.every((v) => typeof v === 'number' && v >= min && v <= max);
+
+function validSpeech(s: CognitionSave['speech']): boolean {
+  if (s === undefined) return true;
+  return !!s && s.version === 1 && Number.isInteger(s.tact) && Math.abs(s.tact) <= 12 &&
+    Array.isArray(s.variants) && s.variants.length <= 150 &&
+    s.variants.every((pair) => Array.isArray(pair) && pair.length === 2 &&
+      Number.isInteger(pair[0]) && pair[0] > 0 && pair[0] <= 150 &&
+      Number.isInteger(pair[1]) && pair[1] >= 0 && pair[1] <= 2) &&
+    new Set(s.variants.map(([id]) => id)).size === s.variants.length &&
+    Array.isArray(s.apologies) && s.apologies.length <= 30 &&
+    s.apologies.every((entry) => Array.isArray(entry) && entry.length === 2 &&
+      Number.isInteger(entry[0]) && entry[0] >= 0 && entry[0] < 30 &&
+      Number.isFinite(entry[1]) && entry[1] >= 0 && entry[1] <= 0xffffffff + 360) &&
+    new Set(s.apologies.map(([slot]) => slot)).size === s.apologies.length;
+}
+
+function validPlayer(p: CognitionSave['player']): boolean {
+  return p === undefined || !!p && p.version === 1 && Number.isInteger(p.trust) && Math.abs(p.trust) <= 100 &&
+    [p.next, p.promise, p.seeds, p.news].every((n) => Number.isFinite(n) && n >= 0 && n <= 0xffffffff + 1440);
+}
+
+export function isCognitionSave(value: unknown): value is CognitionSave {
+  if (!value || typeof value !== 'object') return false;
+  const save = value as Partial<CognitionSave>;
+  return save.version === 1 && validPlayer(save.player) && validSpeech(save.speech) && typeof save.minutes === 'number' && save.minutes >= 0 && save.minutes <= 0xffffffff &&
+    valuesIn(save.needs, NEEDS.length, 0, 1) && valuesIn(save.preferences, ACTIONS.length, -0.35, 0.35) &&
+    (save.traits === undefined || valuesIn(save.traits, TRAITS.length, 0, 1)) &&
+    (save.lastAction === null || ACTIONS.includes(save.lastAction!)) && isMemorySave(save.memory);
+}
+
+/** Stable identity is the worker's persistent slot. No locale strings or random runtime state seed it. */
+export function personalityFor(slot: number): Float32Array {
+  let seed = Math.imul(slot + 1, 0x9e3779b9) >>> 0;
+  const traits = new Float32Array(TRAITS.length);
+  for (let i = 0; i < traits.length; i++) {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    traits[i] = (seed >>> 0) / 0x100000000;
+  }
+  return traits;
+}
+
+function summarizeTraits(t: Float32Array) {
+  const mean = (a: number, b: number) => t.subarray(a, b).reduce((sum, v) => sum + v, 0) / (b - a);
+  return {
+    workDrive: (t[0] + mean(0, 6)) / 2,
+    comfortDrive: (t[6] + mean(6, 12)) / 2,
+    leisureDrive: (t[12] + mean(12, 18)) / 2,
+    appetite: (t[18] + 1 - t[19]) / 2,
+    learningRate: 0.12 + 0.18 * (t[20] + t[21] + t[22]) / 3,
+    inertia: 0.04 + 0.07 * (t[2] + t[23]) / 2,
+  };
+}
+
+export class CognitiveCore {
+  public readonly memory = new CognitiveMemory();
+  public readonly traits: Float32Array;
+  public readonly initialFood: number;
+  public readonly initialEnergy: number;
+  private readonly needs: Record<Need, number>;
+  private readonly preferences = new Float64Array(ACTIONS.length);
+  private readonly scores = new Float64Array(ACTIONS.length).fill(-Infinity);
+  private personality: ReturnType<typeof summarizeTraits>;
+  private customTraits = false;
+  private minutes = 0;
+  public readonly player: NonNullable<CognitionSave['player']> = {
+    version: 1, trust: 0, next: 0, promise: 0, seeds: 0, news: 0,
+  };
+
+  public changePlayerTrust(delta: number): void {
+    this.player.trust = Math.max(-100, Math.min(100, this.player.trust + delta));
+  }
+
+  public get minute(): number { return this.minutes; }
+  private lastAction: NpcAction | null = null;
+  private lastOutcome: { action: NpcAction; reward: number } | null = null;
+
+  constructor(private readonly slot: number) {
+    const t = this.traits = personalityFor(slot);
+    this.personality = summarizeTraits(t);
+    this.initialFood = 80 + 20 * (1 - this.personality.appetite);
+    this.initialEnergy = 70 + 25 * t[16];
+    this.needs = {
+      comfort: t[6] * 0.25, social: t[14] * 0.25, fun: t[12] * 0.25,
+      rest: t[8] * 0.25, curiosity: t[13] * 0.25, purpose: t[1] * 0.25,
+    };
+  }
+
+  public setNeed(need: Need, deficit: number): void {
+    if (Number.isFinite(deficit)) this.needs[need] = clamp(deficit);
+  }
+
+  public satisfyNeeds(): void {
+    for (const need of NEEDS) this.needs[need] = 0;
+  }
+
+  public setTrait(trait: Trait, value: number): void {
+    if (!Number.isFinite(value)) return;
+    this.traits[TRAITS.indexOf(trait)] = clamp(value);
+    this.personality = summarizeTraits(this.traits);
+    this.customTraits = true;
+  }
+
+  public resetTraits(): void {
+    this.traits.set(personalityFor(this.slot));
+    this.personality = summarizeTraits(this.traits);
+    this.customTraits = false;
+  }
+
+  public setPreference(action: NpcAction, value: number): void {
+    if (Number.isFinite(value)) this.preferences[ACTIONS.indexOf(action)] = clamp(value, -0.35, 0.35);
+  }
+
+  public advance(hours: number, activity: 'work' | 'rest' | 'leisure' | 'toBed' | 'sleep'): void {
+    if (hours <= 0) return;
+    this.minutes = Math.min(0xffffffff, this.minutes + hours * 60);
+    if (this.player.promise && this.minutes >= this.player.promise) this.player.promise = 0;
+    const n = this.needs;
+    const t = this.traits;
+    n.comfort = clamp(n.comfort + hours * (activity === 'rest' || activity === 'sleep' ? -0.16 : 0.03 + 0.05 * t[6]));
+    n.social = clamp(n.social + hours * (0.02 + 0.05 * t[14]));
+    n.fun = clamp(n.fun + hours * (activity === 'leisure' ? -0.13 : 0.03 + 0.05 * t[12]));
+    n.rest = clamp(n.rest + hours * (activity === 'rest' || activity === 'sleep' ? -0.20 : 0.04 + 0.05 * t[8]));
+    n.curiosity = clamp(n.curiosity + hours * (activity === 'leisure' ? -0.12 : 0.02 + 0.045 * t[13]));
+    n.purpose = clamp(n.purpose + hours * (activity === 'work' ? -0.05 : 0.025 + 0.05 * t[1]));
+  }
+
+  public get restDuration(): number {
+    return 7 + 6 * this.personality.comfortDrive;
+  }
+
+  public decide(context: DecisionContext): NpcAction {
+    const utility = { ...context, needs: this.needs, ...this.personality };
+    let best: NpcAction = 'rest';
+    let high = -Infinity;
+    for (let i = 0; i < ACTIONS.length; i++) {
+      const action = ACTIONS[i];
+      const entry = ACTION_REGISTRY[action];
+      const score = entry.available(context) ? entry.score(utility) + this.preferences[i] +
+        (action === this.lastAction ? this.personality.inertia : 0) : -Infinity;
+      this.scores[i] = score;
+      if (score > high) {
+        best = action;
+        high = score;
+      }
+    }
+    this.lastAction = best;
+    return best;
+  }
+
+  public outcome(action: NpcAction, reward: number, location: Point, target?: number, detail?: number): SemanticEvent {
+    const index = ACTIONS.indexOf(action);
+    reward = clamp(reward, -1, 1);
+    this.preferences[index] += this.personality.learningRate * (0.35 * reward - this.preferences[index]);
+    this.lastOutcome = { action, reward };
+    if (action === 'work' && reward > 0) this.needs.purpose = clamp(this.needs.purpose - 0.2 * reward);
+    const event = { kind: EventKind.Outcome, action: index + 1, actor: this.slot + 1, location, reward, target, detail };
+    this.memory.record(event, this.minutes, false);
+    return event;
+  }
+
+  public observe(event: SemanticEvent): void {
+    this.memory.record(event, this.minutes, true);
+    const need = event.kind === EventKind.Conversation ? 'social' : 'curiosity';
+    this.needs[need] = clamp(this.needs[need] - (need === 'social' ? 0.25 : 0.04));
+  }
+
+  private tact = 0;
+  private readonly variants = new Map<number, number>();
+  private readonly apologies = new Map<number, number>();
+
+  public nextPhrasing(intent: number): number {
+    const previous = this.variants.get(intent);
+    const choice = previous === undefined ? (this.slot * 7 + intent + Math.floor(this.traits[13] * 3)) % 3 : (previous + 1) % 3;
+    this.variants.set(intent, choice);
+    return choice;
+  }
+
+  public owesApology(slot: number): boolean {
+    return this.apologies.has(slot);
+  }
+
+  public offended(slot: number): void {
+    this.apologies.set(slot, this.minutes);
+    this.tact = Math.min(12, this.tact + 2);
+  }
+
+  public canReconcile(slot: number): boolean {
+    return this.minutes >= (this.apologies.get(slot) ?? Infinity);
+  }
+
+  public postponeApology(slot: number): void {
+    if (this.apologies.has(slot)) this.apologies.set(slot, this.minutes + 360);
+  }
+
+  public clearConflict(slot: number): void {
+    this.apologies.delete(slot);
+  }
+
+  public jokeWelcomed(): void {
+    this.tact = Math.max(-12, this.tact - 1);
+  }
+
+  public get speechProfile() {
+    return {
+      polite: clamp(this.traits[4] * 0.5 + this.traits[8] * 0.5 + this.tact / 40),
+      direct: clamp(this.traits[21] * 0.6 + this.traits[23] * 0.4 - this.tact / 50),
+      talkative: (this.traits[14] + this.traits[17]) / 2,
+      humor: clamp(this.traits[12] - this.tact / 40),
+      expressive: (this.traits[22] + this.traits[17]) / 2,
+      favorite: (this.slot + Math.floor(this.traits[13] * 4)) % 4,
+    };
+  }
+
+  public get dialogueProfile() {
+    return {
+      id: this.slot + 1, minute: this.minutes, socialNeed: this.needs.social,
+      sociability: this.traits[14], openness: this.traits[15], playfulness: clamp(this.traits[12] - this.tact / 40),
+      confidence: this.traits[21], comfort: this.personality.comfortDrive,
+    };
+  }
+
+  public debug(food: number, energy: number) {
+    return {
+      traits: TRAITS.map((name, i) => ({ name, value: this.traits[i] })),
+      customTraits: this.customTraits,
+      needs: { hunger: 1 - food / 100, energy: 1 - energy / 100, ...this.needs },
+      action: this.lastAction,
+      outcome: this.lastOutcome,
+      scores: ACTIONS.map((action, i) => ({ action, score: this.scores[i], preference: this.preferences[i] })),
+      memory: this.memory.counts,
+      recent: this.memory.recent(),
+      facts: this.memory.knownFacts(),
+    };
+  }
+
+  public serialize(): CognitionSave {
+    return { version: 1, minutes: this.minutes, player: { ...this.player }, needs: NEEDS.map((n) => this.needs[n]),
+      ...(this.customTraits ? { traits: Array.from(this.traits) } : {}),
+      ...(this.tact || this.variants.size || this.apologies.size ? {
+        speech: { version: 1 as const, tact: this.tact, variants: [...this.variants], apologies: [...this.apologies] },
+      } : {}),
+      preferences: Array.from(this.preferences), lastAction: this.lastAction, memory: this.memory.serialize() };
+  }
+
+  public restore(value: unknown): boolean {
+    if (!isCognitionSave(value)) return false;
+    if (value.traits) {
+      this.traits.set(value.traits);
+      this.personality = summarizeTraits(this.traits);
+      this.customTraits = true;
+    } else if (this.customTraits) this.resetTraits();
+    this.tact = value.speech?.tact ?? 0;
+    this.variants.clear();
+    this.apologies.clear();
+    for (const [id, variant] of value.speech?.variants ?? []) this.variants.set(id, variant);
+    for (const [slot, after] of value.speech?.apologies ?? []) if (slot !== this.slot) this.apologies.set(slot, after);
+    this.minutes = value.minutes;
+    Object.assign(this.player, value.player ?? { version: 1, trust: 0, next: 0, promise: 0, seeds: 0, news: 0 });
+    NEEDS.forEach((n, i) => { this.needs[n] = value.needs[i]; });
+    this.preferences.set(value.preferences);
+    this.lastAction = value.lastAction;
+    this.lastOutcome = null;
+    this.scores.fill(-Infinity);
+    this.memory.restore(value.memory);
+    return true;
+  }
+}

@@ -4,9 +4,12 @@ import { createGlassMaterial } from '../../scene/GlassMatcap';
 import { createRoofSurfaceMaterial, getRoofShingleMaterial, PROCEDURAL_ROOF_MATERIALS } from '../ProceduralRoofSystem';
 import { garlandFacadeMaterial } from '../GarlandFacadeLight';
 import { createStairOakTexture } from '../textures/FloorTextures';
+import { compileRoofRunoff } from '../RoofRunoff';
 
 const thatchPanelTexture = getRoofShingleMaterial('thatch').map!.clone();
 thatchPanelTexture.repeat.set(2, 2);
+const thatchPanel = createRoofSurfaceMaterial({ map: thatchPanelTexture });
+thatchPanel.onBeforeCompile = compileRoofRunoff;
 const stairOak = createStairOakTexture();
 
 // Cached shared materials
@@ -67,9 +70,7 @@ export const BUILDING_MATERIALS = {
   stone: new THREE.MeshLambertMaterial({
     map: createChiseledStoneTexture(),
     }),
-  roof: garlandFacadeMaterial(createRoofSurfaceMaterial({
-    map: thatchPanelTexture,
-  })),
+  roof: garlandFacadeMaterial(thatchPanel),
   thatchRoofTrim: garlandFacadeMaterial(createRoofSurfaceMaterial({ color: 0x4a2e18 })),
   // Greenhouse: oak glazing frame + clear glass (double-sided so it reads from inside)
   greenhouseFrame: new THREE.MeshLambertMaterial({

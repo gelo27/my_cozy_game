@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { injectNightLights } from '../world/NightLighting';
 import { injectWaterline } from '../scene/WaterDetails';
+import { FISH_SWIM_GLSL } from '../entities/FishModels';
 
 /**
  * How an animal's vertices move. All motion runs in the vertex shader from a per-instance
@@ -15,7 +16,7 @@ import { injectWaterline } from '../scene/WaterDetails';
  *         5 = head bobs, 6 = tail wags. aAnim.z = stride amplitude (0 when standing),
  *         aAnim.w = gait: 0 = trot (diagonal pairs), 1 = bound (front pair, then back pair).
  */
-export type AnimalAnimMode = 'flap' | 'swim' | 'walk';
+export type AnimalAnimMode = 'flap' | 'swim' | 'walk' | 'mallard';
 
 export const PART = { BODY: 0, WING_L: 1, WING_R: 2, LEG_FL: 1, LEG_FR: 2, LEG_BL: 3, LEG_BR: 4, HEAD: 5, TAIL: 6 } as const;
 
@@ -33,9 +34,21 @@ const DEFORM: Record<AnimalAnimMode, string> = {
       float c = cos(ang), s = sin(ang);
       transformed.xy = vec2(c * transformed.x - s * transformed.y, s * transformed.x + c * transformed.y);
     }`,
+  mallard: `
+    vColor.rgb = mix(vColor.rgb, aDrake, aAnim.w);
+    if (aPart == 1.0 || aPart == 2.0) {
+      float side = aPart == 1.0 ? -1.0 : 1.0;
+      vec2 pivot = vec2(side * 0.08, 0.108);
+      float angle = side * (0.22 + sin(aph) * 0.98);
+      float c = cos(angle), s = sin(angle);
+      transformed.xy = pivot + mat2(c,s,-s,c) * (transformed.xy - pivot) * aAnim.z;
+    }
+    if (aPart == 5.0) {
+      transformed.y += sin(aph) * 0.006;
+      transformed.x += sin(aph * 0.43) * (transformed.z - 0.16) * 0.21;
+    }`,
   swim: `
-    float tailT = clamp(0.5 - transformed.z / max(uLength, 0.001), 0.0, 1.2);
-    transformed.x += sin(aph - transformed.z * 6.0 / max(uLength, 0.001)) * aAnim.z * tailT * tailT * uLength;`,
+    transformed = swimFish(transformed, uLength, aph, aAnim.z, 0.0);`,
   walk: `
     if (aPart > 0.5 && aPart < 4.5) {
       float front = aPart < 2.5 ? 1.0 : 0.0;
@@ -72,8 +85,8 @@ export function createAnimalMaterial(mode: AnimalAnimMode, length: number, opts:
       .replace(
         '#include <common>',
         `#include <common>
-attribute float aPart;
-attribute float aHip;
+${mode === 'swim' ? FISH_SWIM_GLSL : 'attribute float aPart; attribute float aHip;'}
+${mode === 'mallard' ? 'attribute vec3 aDrake;' : ''}
 attribute vec4 aAnim;
 uniform float uTime;
 uniform float uLength;`

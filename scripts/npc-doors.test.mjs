@@ -4,7 +4,7 @@ import { Quaternion, Scene, Vector3 } from 'three';
 import { createServer } from 'vite';
 
 let server, types, BuildingManager, PhysicsWorld, GridNavigator, NPCAgent, NPC_WALK, CompanionNPC, NpcTraffic;
-let WorkerNPC;
+let WorkerNPC, WorkerManager, worldSettings, DialogueEngine, DialogueIntent, restUtility, EventKind, FishingSystem, waterLevelAt;
 
 before(async () => {
   const noop = () => {};
@@ -30,6 +30,430 @@ before(async () => {
   ({ NPCAgent, NPC_WALK } = await server.ssrLoadModule('/src/npc/NPCAgent.ts'));
   ({ NpcTraffic } = await server.ssrLoadModule('/src/npc/NpcTraffic.ts'));
   ({ WorkerNPC } = await server.ssrLoadModule('/src/npc/WorkerNPC.ts'));
+  ({ WorkerManager } = await server.ssrLoadModule('/src/npc/WorkerManager.ts'));
+  ({ worldSettings } = await server.ssrLoadModule('/src/world/WorldSettings.ts'));
+  ({ DialogueEngine, Intent: DialogueIntent, restUtility } = await server.ssrLoadModule('/src/npc/dialogue/DialogueEngine.ts'));
+  ({ EventKind } = await server.ssrLoadModule('/src/npc/cognition/CognitiveMemory.ts'));
+  ({ FishingSystem } = await server.ssrLoadModule('/src/gameplay/FishingSystem.ts'));
+  ({ waterLevelAt } = await server.ssrLoadModule('/src/world/rivers/RiverWorld.ts'));
+});
+
+test('a local dialogue starts a real two-worker break and records both completed actions across save/load', async () => {
+  const physics = new PhysicsWorld();
+  await physics.init();
+  const scene = new Scene();
+  const { ColliderDesc } = physics.rapier;
+  physics.world.createCollider(ColliderDesc.cuboid(20, 0.1, 20).setTranslation(0, -0.1, 0));
+  physics.world.createCollider(ColliderDesc.cuboid(3, 1, 0.12).setTranslation(1, 1, 1));
+  physics.world.step();
+  const nav = new GridNavigator(physics, () => 0, {
+    cell: 0.5, radius: 0.28, height: 1.5, maxStepUp: 0.45, maxDrop: 1.2,
+    minFloorY: () => -1, doors: () => [],
+  });
+  const player = new Vector3(0, 0, -4);
+  const crew = new WorkerManager(physics, scene, nav, null, () => [], () => 0, null, new Vector3());
+  const previousHour = worldSettings.timeOfDay;
+  try {
+    worldSettings.timeOfDay = 12;
+    let source;
+    for (let slot = 12; slot < 28 && !source; slot++) {
+      const candidate = crew.spawn(new Vector3(), slot);
+      const p = candidate.cognition.dialogueProfile;
+      if (p.sociability + p.socialNeed * 0.5 >= 0.48 && restUtility(p, 17) >= 0) source = candidate;
+      else crew.remove(candidate);
+    }
+    assert.ok(source);
+    const listener = crew.spawn(new Vector3(2, 0, 0), 29);
+    const outsider = crew.spawn(new Vector3(0, 0, 2), 28);
+    for (const w of crew.workers) {
+      w.energy = 17;
+      w.food = 90;
+      w.cognition.setTrait('comfortSeeking', 1);
+      w.cognition.setTrait('sociability', 1);
+      w.cognition.setNeed('social', 1);
+    }
+    source.observeEvent({
+      kind: EventKind.Outcome, actor: 1, action: 1, detail: 2,
+      location: source.getFeet(), reward: 0.8,
+    });
+    assert.equal(source.canWitness(outsider.getFeet()), false);
+    crew.update(1 / 60, player);
+    const engine = new DialogueEngine();
+    engine.update(1 / 60, crew.workers);
+    assert.equal(engine.history.at(-1)?.act.intent, DialogueIntent.Invite);
+    for (let i = 0; i < 23 * 30; i++) {
+      crew.update(1 / 30, player);
+      engine.update(1 / 30, crew.workers);
+      if (engine.history.at(-1)?.act.intent === DialogueIntent.Agreement) break;
+    }
+    assert.equal(engine.history.at(-1)?.act.intent, DialogueIntent.Agreement);
+    assert.equal(source.restingOnGround, true);
+    assert.equal(listener.restingOnGround, true);
+    assert.equal(outsider.cognition.memory.recent().some((event) => event.kind === EventKind.Report), false);
+    engine.clear();
+    for (let i = 0; i < 14 * 30; i++) crew.update(1 / 30, player);
+    const saved = JSON.parse(JSON.stringify(crew.serialize()));
+    crew.deserialize(saved);
+    const [newSource, newListener] = crew.workers;
+    assert.ok(newSource.cognition.memory.recent().some((entry) => entry.action === 2 && entry.detail === 1 && entry.target === listener.slot + 1));
+    assert.ok(newListener.cognition.memory.recent().some((entry) => entry.action === 2 && entry.detail === 1 && entry.target === source.slot + 1));
+    assert.ok(newListener.cognition.memory.recent().some((entry) => entry.kind === EventKind.Report && entry.confidence === 150));
+  } finally {
+    worldSettings.timeOfDay = previousHour;
+    for (const worker of [...crew.workers]) crew.remove(worker);
+    physics.dispose();
+  }
+});
+
+test('a real worker walks to the visible player, speaks at conversation distance and releases navigation', async () => {
+  const physics = new PhysicsWorld();
+  await physics.init();
+  const scene = new Scene();
+  physics.world.createCollider(physics.rapier.ColliderDesc.cuboid(20, 0.1, 20).setTranslation(0, -0.1, 0));
+  physics.world.step();
+  const nav = new GridNavigator(physics, () => 0, {
+    cell: 0.5, radius: 0.28, height: 1.5, maxStepUp: 0.45, maxDrop: 1.2,
+    minFloorY: () => -1, doors: () => [],
+  });
+  const player = new Vector3(0, 0.75, 0);
+  const crew = new WorkerManager(physics, scene, nav, null, () => [], () => 0, null, new Vector3());
+  const hour = worldSettings.timeOfDay;
+  try {
+    worldSettings.timeOfDay = 12;
+    const w = crew.spawn(new Vector3(5, 0, 0), 3);
+    w.food = 90;
+    w.energy = 90;
+    w.observeEvent({ kind: EventKind.Outcome, actor: 1, action: 1, detail: 2, location: w.getFeet(), reward: 0.8 });
+    const engine = new DialogueEngine();
+    const spoken = [];
+    engine.update(6, crew.workers);
+    for (let i = 0; i < 300 && !engine.visitor; i++) {
+      crew.update(1 / 30, player);
+      engine.update(1 / 30, crew.workers);
+      engine.updateVisits(crew.workers, player, true, true, (act) => spoken.push(act));
+    }
+    assert.equal(engine.visitor?.slot, w.slot);
+    assert.equal(spoken.length, 1);
+    assert.equal(spoken[0].intent, DialogueIntent.Report);
+    assert.ok(w.getFeet().distanceTo(new Vector3()) <= 1.85);
+    engine.updateVisits(crew.workers, player, false, false, () => assert.fail('paused'));
+    assert.equal(engine.approaching, false);
+    assert.equal(w.playerVisit, null);
+  } finally {
+    worldSettings.timeOfDay = hour;
+    for (const w of [...crew.workers]) crew.remove(w);
+    physics.dispose();
+  }
+});
+
+test('saved workers walk back to a promised meeting and finish only unfinished participants after a second load', async () => {
+  const physics = new PhysicsWorld();
+  await physics.init();
+  const scene = new Scene();
+  physics.world.createCollider(physics.rapier.ColliderDesc.cuboid(20, 0.1, 20).setTranslation(0, -0.1, 0));
+  physics.world.step();
+  const nav = new GridNavigator(physics, () => 0, {
+    cell: 0.5, radius: 0.28, height: 1.5, maxStepUp: 0.45, maxDrop: 1.2,
+    minFloorY: () => -1, doors: () => [],
+  });
+  const player = new Vector3(0, 0, -5);
+  const crew = new WorkerManager(physics, scene, nav, null, () => [], () => 0, null, new Vector3());
+  const { day, timeOfDay, secondsPerHour } = worldSettings;
+  const tick = () => crew.update(1 / 30, player);
+  const outcomes = (worker, partner) => worker.cognition.memory.recent().filter(({ kind, action, detail, target }) =>
+    kind === EventKind.Outcome && action === 2 && detail === 1 && target === partner);
+  const reload = (moveAway = false) => {
+    const save = JSON.parse(JSON.stringify({ workers: crew.serialize(), promises: crew.agreements.serialize() }));
+    if (moveAway) for (const worker of save.workers) worker.pos[2] += 4;
+    crew.deserialize(save.workers, save.promises);
+    return crew.agreements.entries[0];
+  };
+  try {
+    worldSettings.day = 5;
+    worldSettings.timeOfDay = 9;
+    worldSettings.secondsPerHour = 180;
+    const a = crew.spawn(new Vector3(0, 0, 0), 0);
+    const b = crew.spawn(new Vector3(2, 0, 0), 1);
+    a.cognition.setTrait('comfortSeeking', 0);
+    b.cognition.setTrait('comfortSeeking', 1);
+    const due = 6 * 1440 + 600;
+    assert.equal(crew.agreements.schedule([a, b], due, 5 * 1440 + 540), true);
+    assert.equal(crew.agreements.schedule([a, b], due, 5 * 1440 + 540), false);
+    let promise = reload(true);
+    assert.equal(promise.state, 'pending');
+    for (let i = 0; i < 30; i++) tick();
+    assert.equal(promise.state, 'pending');
+    assert.ok(crew.workers.every((worker) => worker.activeRestAgreement === null));
+    worldSettings.day = 6;
+    worldSettings.timeOfDay = 10;
+    for (let i = 0; i < 30 * 16 && promise.completed.length === 0; i++) tick();
+    assert.equal(promise.state, 'running');
+    assert.deepEqual(promise.completed, [0]);
+    assert.ok(crew.workers.every((worker) => worker.getFeet().z < 1));
+
+    promise = reload();
+    assert.deepEqual(promise.completed, [0]);
+    for (let i = 0; i < 30 * 22 && promise.state !== 'fulfilled'; i++) {
+      tick();
+      assert.equal(crew.workers[0].activeRestAgreement, null);
+    }
+    assert.equal(promise.state, 'fulfilled');
+    assert.deepEqual(promise.completed, [0, 1]);
+    assert.equal(outcomes(crew.workers[0], 2).length, 1);
+    assert.equal(outcomes(crew.workers[1], 1).length, 1);
+    assert.equal(reload().state, 'fulfilled');
+
+    assert.ok(crew.agreements.schedule(crew.workers, due + 1, due));
+    worldSettings.timeOfDay = 14;
+    for (let i = 0; i < 30; i++) tick();
+    assert.equal(crew.agreements.entries.at(-1).state, 'expired');
+    assert.ok(crew.agreements.schedule(crew.workers, due + 1440, due + 240));
+    crew.remove(crew.workers[1]);
+    crew.spawn(new Vector3(2, 0, 0), 1);
+    assert.equal(crew.agreements.entries.at(-1).state, 'cancelled');
+    assert.equal(crew.agreements.pendingFor(1), undefined);
+  } finally {
+    Object.assign(worldSettings, { day, timeOfDay, secondsPerHour });
+    for (const worker of [...crew.workers]) crew.remove(worker);
+    physics.dispose();
+  }
+});
+
+test('NPC water checks reuse the fishing ground and species without touching the player rig', () => {
+  let flooded = true;
+  const terrain = {
+    getHeight(x, z) {
+      const level = waterLevelAt(x, z);
+      return flooded && x >= 2.5 ? level - 1 : level + 0.3;
+    },
+  };
+  const fishing = new FishingSystem(new Scene(), terrain);
+  try {
+    const shore = new Vector3(0, waterLevelAt(0, 0) + 0.3, 0);
+    assert.equal(fishing.npcCast(shore, () => false), undefined);
+    const cast = fishing.npcCast(shore, () => true);
+    assert.ok(cast && cast.x >= 2.5);
+    assert.equal(cast.y, waterLevelAt(cast.x, cast.z));
+    assert.equal(fishing.npcCast(cast.clone().setY(cast.y - 1), () => true), undefined);
+    const catches = Array.from({ length: 80 }, (_, index) => fishing.npcCatch(cast, 10, 0, index + 1));
+    assert.ok(catches.includes('fish_carp'));
+    assert.ok(catches.includes(undefined));
+    assert.ok(catches.every((item) => [undefined, 'fish_carp', 'fish_perch', 'fish_catfish', 'fish_golden'].includes(item)));
+    flooded = false;
+    assert.equal(fishing.npcCast(shore, () => true), undefined);
+    assert.equal(fishing.npcCatch(cast, 10, 0, 1), undefined);
+    assert.equal(fishing.state.phase, 'idle');
+    assert.equal(fishing.cameraShot, null);
+  } finally {
+    fishing.dispose();
+  }
+});
+
+test('workers fish with rods after reload and a transferred apple and trust survive without duplicating items', async () => {
+  const physics = new PhysicsWorld();
+  await physics.init();
+  const scene = new Scene();
+  physics.world.createCollider(physics.rapier.ColliderDesc.cuboid(20, 0.1, 20).setTranslation(0, -0.1, 0));
+  physics.world.step();
+  const nav = new GridNavigator(physics, () => 0, {
+    cell: 0.5, radius: 0.28, height: 1.5, maxStepUp: 0.45, maxDrop: 1.2,
+    minFloorY: () => -1, doors: () => [],
+  });
+  const player = new Vector3(0, 0, -6);
+  const crew = new WorkerManager(physics, scene, nav, null, () => [], () => 0, null, new Vector3());
+  const { day, timeOfDay, secondsPerHour } = worldSettings;
+  const tick = () => crew.update(1 / 30, player);
+  const reload = () => {
+    const snapshot = JSON.parse(JSON.stringify({ workers: crew.serialize(), promises: crew.agreements.serialize() }));
+    crew.deserialize(snapshot.workers, snapshot.promises);
+  };
+  let catches = 0;
+  let hasWater = true;
+  crew.agreements.fishing = {
+    waterAt: () => hasWater ? 0.2 : undefined,
+    catchAt: () => { catches++; return 'fish_carp'; },
+  };
+  try {
+    Object.assign(worldSettings, { day: 3, timeOfDay: 11, secondsPerHour: 180 });
+    let a = crew.spawn(new Vector3(0, 0, 0), 0);
+    let b = crew.spawn(new Vector3(2, 0, 0), 1);
+    a.restoreCarry([{ itemId: 'apple', amount: 1 }]);
+    b.food = 27;
+    assert.equal(a.giveAppleTo(b), true);
+    assert.equal(a.giveAppleTo(b), false);
+    b.adjustTrust(a.slot, -8);
+    const deposited = [];
+    b.board = { store: { put: (items) => deposited.push(...items) } };
+    reload();
+    [a, b] = crew.workers;
+    assert.deepEqual(deposited, []);
+    assert.equal(a.carry.length, 0);
+    assert.equal(b.hasSnack, true);
+    assert.equal(b.trustFor(a.slot), -0.08);
+    for (let i = 0; i < 30; i++) tick();
+    assert.equal(b.hasSnack, false);
+    assert.ok(b.food > 45);
+    b.food = 90;
+
+    worldSettings.timeOfDay = 12;
+    const now = 3 * 1440 + 12 * 60;
+    const casts = crew.workers.map((w) => w.getFeet().add(new Vector3(0, 0.2, 4)));
+    assert.equal(crew.agreements.schedule(crew.workers, now + 1, now, casts), true);
+    reload();
+    worldSettings.timeOfDay = 12 + 1 / 60;
+    for (let i = 0; i < 60 && !crew.workers.every((w) => w.activeMeeting === 1); i++) tick();
+    assert.ok(crew.workers.every((w) => w.activeMeeting === 1));
+    for (let i = 0; i < 20; i++) tick();
+    assert.ok(crew.workers.every((w) => w.model.getRodTip(new Vector3())));
+    assert.equal(catches, 0);
+    reload();
+    for (let i = 0; i < 30 * 20 && catches < 2; i++) tick();
+    assert.equal(catches, 2);
+    assert.equal(crew.agreements.entries[0].state, 'fulfilled');
+    assert.ok(crew.workers.every((w) => w.carry.some((item) => item.itemId === 'fish_carp' && item.amount === 1)));
+    reload();
+    for (let i = 0; i < 30; i++) tick();
+    assert.equal(catches, 2);
+
+    hasWater = false;
+    for (const w of crew.workers) w.restoreCarry([]);
+    assert.equal(crew.agreements.schedule(crew.workers, now + 2, now + 1, casts), true);
+    worldSettings.timeOfDay = 12 + 2 / 60;
+    for (let i = 0; i < 60; i++) tick();
+    assert.equal(crew.agreements.entries.at(-1).state, 'cancelled');
+    assert.equal(catches, 2);
+    crew.remove(crew.workers[0]);
+    assert.equal(crew.workers[0].trustFor(0), 0);
+  } finally {
+    Object.assign(worldSettings, { day, timeOfDay, secondsPerHour });
+    for (const worker of [...crew.workers]) crew.remove(worker);
+    physics.dispose();
+  }
+});
+
+test('a completed worker job reaches only witnesses with a clear local view and survives a crew reload', async () => {
+  const physics = new PhysicsWorld();
+  await physics.init();
+  const scene = new Scene();
+  const { ColliderDesc } = physics.rapier;
+  physics.world.createCollider(ColliderDesc.cuboid(20, 0.1, 20).setTranslation(0, -0.1, 0));
+  physics.world.createCollider(ColliderDesc.cuboid(0.15, 1, 2).setTranslation(2, 1, 0));
+  physics.world.step();
+  const nav = new GridNavigator(physics, () => 0, {
+    cell: 0.5, radius: 0.28, height: 1.5, maxStepUp: 0.45, maxDrop: 1.2,
+    minFloorY: () => -1, doors: () => [],
+  });
+  let work;
+  let assigned = false;
+  const board = {
+    update() {}, release() {}, isValid: () => true, complete: () => true,
+    claim() {
+      if (assigned) return null;
+      assigned = true;
+      return work;
+    },
+  };
+  const player = new Vector3(0, 0, -6);
+  const crew = new WorkerManager(physics, scene, nav, null, () => [], () => 0, board, new Vector3());
+  try {
+    const source = crew.spawn(new Vector3());
+    const visible = crew.spawn(new Vector3(-3, 0, 0));
+    const behindWall = crew.spawn(new Vector3(4, 0, 0));
+    const distant = crew.spawn(new Vector3(12, 0, 0));
+    const location = source.getFeet();
+    work = { key: 'water:field', kind: 'water', pos: location.clone(), stand: location.clone(), reach: 1 };
+    source.energy = 100;
+    source.food = 100;
+    assert.equal(visible.canWitness(location), true);
+    assert.equal(behindWall.canWitness(location), false);
+    assert.equal(distant.canWitness(location), false);
+    for (let frame = 0; frame < 240 && source.jobsDone === 0; frame++) source.update(1 / 30, player, 12, 0);
+    assert.equal(source.jobsDone, 1);
+    crew.update(1 / 60, player);
+    assert.equal(source.cognition.memory.recent()[0].witnessed, false);
+    assert.equal(visible.cognition.memory.recent()[0].witnessed, true);
+    assert.equal(behindWall.cognition.memory.counts.episodes, 0);
+    assert.equal(distant.cognition.memory.counts.episodes, 0);
+
+    const saves = JSON.parse(JSON.stringify(crew.serialize()));
+    delete saves[3].cognition;
+    crew.deserialize(saves);
+    assert.deepEqual(crew.workers[0].cognition.serialize(), saves[0].cognition);
+    assert.deepEqual(crew.workers[1].cognition.serialize(), saves[1].cognition);
+    assert.equal(crew.workers[3].cognition.memory.counts.episodes, 0);
+    assert.deepEqual(crew.workers[3].cognition.traits, distant.cognition.traits);
+  } finally {
+    for (const worker of [...crew.workers]) crew.remove(worker);
+    physics.dispose();
+  }
+});
+
+test('equally depleted workers can visibly sit down or take one emergency apple at the chest', async () => {
+  const physics = new PhysicsWorld();
+  await physics.init();
+  const scene = new Scene();
+  physics.world.createCollider(physics.rapier.ColliderDesc.cuboid(20, 0.1, 20).setTranslation(0, -0.1, 0));
+  physics.world.step();
+  const nav = new GridNavigator(physics, () => 0, {
+    cell: 0.5, radius: 0.28, height: 1.5, maxStepUp: 0.45, maxDrop: 1.2,
+    minFloorY: () => -1, doors: () => [],
+  });
+  let apples = 2;
+  let stockReads = 0;
+  const board = { update() {}, store: {
+    count: () => { stockReads++; return 0; },
+    take: (id) => {
+      if (id !== 'apple' || !apples) return false;
+      apples--;
+      return true;
+    },
+    put() {},
+  } };
+  const crew = new WorkerManager(physics, scene, nav, null, () => [], () => 0, board, new Vector3());
+  const player = new Vector3(0, 0, -6);
+  const previousHour = worldSettings.timeOfDay;
+  try {
+    worldSettings.timeOfDay = 20;
+    let rest;
+    let hungry;
+    for (let slot = 0; slot < 30 && (!rest || !hungry); slot++) {
+      const worker = crew.spawn(new Vector3(slot % 2 ? 0 : 8, 0, 0), slot);
+      worker.energy = 23;
+      worker.food = 0;
+      const action = worker.cognition.decide({ food: 0, energy: 23, canWork: false, canEat: true });
+      if (action === 'rest' && !rest) rest = worker;
+      else if (action === 'eat' && !hungry) hungry = worker;
+      else crew.remove(worker);
+    }
+    assert.ok(rest && hungry);
+    rest.setEditorPosition(new Vector3(8, 0, 0));
+    hungry.setEditorPosition(new Vector3(0, 0, 0));
+    const chest = new Vector3(0, 0, 5);
+    crew.findChest = () => chest;
+    const restingAt = rest.getFeet();
+    const restingEnergy = rest.energy;
+    for (let frame = 0; frame < 30; frame++) crew.update(1 / 30, player);
+    assert.equal(hungry.errand, 'eat');
+    assert.equal(stockReads, 0);
+    let sawApple = false;
+    let sawRest = false;
+    for (let frame = 0; frame < 240; frame++) {
+      crew.update(1 / 30, player);
+      sawApple ||= hungry.eatingApple;
+      sawRest ||= rest.restingOnGround && rest.model.groundRestWeight > 0.5;
+      if (hungry.food > 20) break;
+    }
+    assert.ok(sawRest, `activity=${rest.activity}, grounded=${rest.grounded}, target=${rest.target?.toArray()}, minutes=${rest.cognition.serialize().minutes}`);
+    assert.ok(sawApple, `feet=${hungry.getFeet().toArray()}, target=${hungry.target?.toArray()}, errand=${hungry.errand}, reads=${stockReads}`);
+    assert.ok(hungry.food > 20, `food=${hungry.food}, apples=${apples}`);
+    assert.equal(apples, 1);
+    assert.ok(rest.energy > restingEnergy);
+    assert.ok(rest.getFeet().distanceTo(restingAt) < 0.01);
+  } finally {
+    worldSettings.timeOfDay = previousHour;
+    for (const worker of [...crew.workers]) crew.remove(worker);
+    physics.dispose();
+  }
 });
 
 test('Workers walk around exterior walls to bed and stay awake if the entrance is blocked', async () => {
@@ -154,6 +578,85 @@ test('Door reservations are released in order when the owner leaves', () => {
 after(async () => {
   await server?.close();
   delete globalThis.document;
+});
+
+test('farmhands use the glass doors before harvesting a bed beside a greenhouse wall', async () => {
+  const physics = new PhysicsWorld();
+  await physics.init();
+  const scene = new Scene();
+  const { RigidBodyDesc, ColliderDesc } = physics.rapier;
+  const manager = Object.assign(Object.create(BuildingManager.prototype), { physics, pieces: new Map() });
+  const wall = (x, z, angle) => {
+    const rotation = new Quaternion().setFromAxisAngle(new Vector3(0, 1, 0), angle);
+    const body = physics.world.createRigidBody(RigidBodyDesc.fixed().setTranslation(x, 1.5, z).setRotation(rotation));
+    manager.createColliderForPiece(types.GLASS_WALL_2X3, body);
+  };
+  physics.world.createCollider(ColliderDesc.cuboid(28, 0.1, 32).setTranslation(0, -0.1, 0));
+  // Same 10 × 26 m shell and side-by-side doors as the farm greenhouse.
+  for (let z = -20; z <= 4; z += 2) {
+    wall(-5, z, Math.PI / 2);
+    wall(5, z, Math.PI / 2);
+  }
+  for (let x = -4; x <= 4; x += 2) {
+    wall(x, -21, 0);
+    if (x !== 0) wall(x, 5, 0);
+  }
+  for (const x of [-0.5, 0.5]) {
+    const position = new Vector3(x, 1.5, 5);
+    const quaternion = new Quaternion().setFromAxisAngle(new Vector3(0, 1, 0), Math.PI);
+    const staticBody = physics.world.createRigidBody(RigidBodyDesc.fixed()
+      .setTranslation(x, position.y, position.z).setRotation(quaternion));
+    const piece = { id: `glass:${x}`, type: types.GLASS_DOOR_1X3, position, quaternion, staticBody, isOpen: false };
+    manager.pieces.set(piece.id, piece);
+    manager.rebuildDoorPhysicsCollider(piece);
+  }
+  physics.world.step();
+  const nav = new GridNavigator(physics, () => 0, {
+    cell: 0.5, radius: 0.28, height: 1.5, maxStepUp: 0.45, maxDrop: 1.2,
+    minFloorY: () => -1, doors: () => manager.getDoorOpenings(),
+  });
+  const opened = [];
+  const doors = {
+    isOpen: (id) => manager.pieces.get(id).isOpen,
+    toggle: (id) => {
+      const piece = manager.pieces.get(id);
+      piece.isOpen = !piece.isOpen;
+      if (piece.isOpen) opened.push(id);
+      manager.rebuildDoorPhysicsCollider(piece);
+      physics.world.step();
+      nav.doorToggled(piece.position);
+    },
+  };
+  const nearWall = new Vector3(-4.25, 0, -17.75);
+  const outside = new Vector3(-5.5, 0, -17.75);
+  const task = { key: 'harvest:greenhouse', fieldId: 'greenhouse', kind: 'harvest', pos: nearWall, stand: nearWall, reach: 1.3 };
+  let completedAt;
+  const worker = new WorkerNPC(physics, scene, nav, outside, 'Harvester', doors, 0xffffff, 0, 0);
+  worker.board = {
+    claim: () => task,
+    isValid: () => true,
+    release() {},
+    complete: () => { completedAt = worker.getFeet(); return true; },
+  };
+  worker.energy = 100;
+  worker.food = 100;
+  try {
+    assert.equal(worker.lineClear(outside, nearWall), false);
+    let entry;
+    const feet = new Vector3();
+    for (let frame = 0; frame < 30 * 42 && !completedAt; frame++) {
+      worker.update(1 / 30, outside, 12, 0);
+      worker.getFeet(feet);
+      if (!entry && Math.abs(feet.x) < 5 && feet.z > -21 && feet.z < 5) entry = feet.clone();
+    }
+    assert.ok(completedAt && completedAt.x > -5 && completedAt.z < 5,
+      `job position ${completedAt?.toArray()}, current feet ${worker.getFeet().toArray()}, doors ${opened.join(',')}`);
+    assert.ok(opened.length > 0, 'a closed glass door must be opened on the trip');
+    assert.ok(entry && Math.abs(entry.x) < 1 && entry.z > 4.7, `greenhouse entry ${entry?.toArray()}`);
+  } finally {
+    worker.dispose();
+    physics.dispose();
+  }
 });
 
 test('NPCs cross open doors from both sides with offset approaches', async () => {

@@ -93,7 +93,7 @@ export const PauseMenu: React.FC<{ onResume(): void; onSave(): void; onRespawn()
   const canFullscreen = typeof document.documentElement.requestFullscreen === 'function';
 
   return (
-    <div className="absolute inset-0 z-[60] flex items-center justify-center bg-black/35 backdrop-blur-[2px] px-4" onClick={onResume}>
+    <div className="absolute inset-0 z-[60] flex items-center justify-center bg-black/45 px-4" onClick={onResume}>
       <div
         className={`${panel} w-full max-w-sm rounded-3xl p-5 max-h-[90dvh] overflow-y-auto`}
         onClick={(e) => e.stopPropagation()}

@@ -7,7 +7,8 @@ import { emitWaterRipple } from '../scene/WaterDetails';
 import { waterRippleSim } from '../scene/WaterRippleSim';
 import { duckweedSim, DUCKWEED_BOBBER_SLOT } from '../scene/DuckweedSim';
 import type { ParticleManager } from '../particles/ParticleManager';
-import { FishingFish, FishAgent, FishingWater, WaterSampler } from './fishing/FishingFish';
+import { FISH, FishingFish, FishAgent, FishingWater, WaterSampler } from './fishing/FishingFish';
+import { fishLip } from '../entities/FishModels';
 import { FishingLine } from './fishing/FishingLine';
 import { CastCircle, MIN_CAST_DEPTH } from './fishing/CastCircle';
 import type { AlgaeField } from '../world/AlgaeChains';
@@ -154,6 +155,7 @@ export class FishingSystem {
   private readonly sample: WaterSampler;
   private readonly fish: FishingFish;
   private readonly line: FishingLine;
+  public get tension(): number { return this.line.pull; }
   private readonly circle: CastCircle;
 
   private readonly bobber = new THREE.Vector3();
@@ -251,6 +253,43 @@ export class FishingSystem {
     return false;
   }
 
+  /** A nearby cast from the NPC's current bank. The player's rig and camera are independent. */
+  public npcCast(feet: THREE.Vector3, clear: (target: THREE.Vector3) => boolean): THREE.Vector3 | undefined {
+    const bank = this.sample(feet.x, feet.z);
+    if (bank.level - feet.y > 0.15) return undefined;
+    const point = new THREE.Vector3();
+    for (const distance of [3, 5, 8]) {
+      for (let direction = 0; direction < 8; direction++) {
+        const angle = direction * Math.PI / 4;
+        point.set(feet.x + distance * Math.cos(angle), 0, feet.z + distance * Math.sin(angle));
+        const water = this.sample(point.x, point.z);
+        point.y = water.level;
+        if (water.level - water.ground > MIN_CAST_DEPTH && clear(point)) return point;
+      }
+    }
+    return undefined;
+  }
+
+  public npcWaterAt(point: THREE.Vector3): number | undefined {
+    const water = this.sample(point.x, point.z);
+    return water.level - water.ground > MIN_CAST_DEPTH ? water.level : undefined;
+  }
+
+  public npcCatch(point: THREE.Vector3, hour: number, rain: number, seed: number): string | undefined {
+    if (this.npcWaterAt(point) === undefined) return undefined;
+    const water = waterAt(point.x, point.z);
+    const roll = ((Math.imul(seed ^ (seed >>> 16), 0x45d9f3b) >>> 0) / 0x100000000);
+    if (roll >= 0.6) return undefined;
+    const species = FISH.filter((fish) => fish.waters.includes(water));
+    const total = species.reduce((sum, fish) => sum + fish.weight(hour, rain), 0);
+    let pick = roll / 0.6 * total;
+    for (const fish of species) {
+      pick -= fish.weight(hour, rain);
+      if (pick < 0) return fish.id;
+    }
+    return undefined;
+  }
+
   /** Starts charging a cast (the button went down). */
   public beginAim(): void {
     if (this.state.phase !== 'idle') return;
@@ -300,7 +339,17 @@ export class FishingSystem {
         break;
       }
       case 'flight': {
+        // Follow the top guide through the forward stroke. Release on frame 5 of Fish_Cast.
+        if (this.flightT < 0) {
+          this.flightFrom.copy(inp.rodTip);
+          this.bobber.copy(inp.rodTip);
+          if (this.flightT + dt >= 0) {
+            this.line.reset(inp.rodTip, this.bobber, 0.3);
+            this.line.visible = true;
+          }
+        }
         this.flightT += dt;
+        if (this.flightT < 0) break;
         const t = Math.min(1, this.flightT / this.flightDur);
         this.prevBobber.copy(this.bobber);
         this.bobber.lerpVectors(this.flightFrom, this.flightTo, t);
@@ -331,8 +380,8 @@ export class FishingSystem {
           // Swings round to hang head up from the hook (eased from how it was swimming)
           this.tmp2.set(Math.sin(this.time * 9) * 0.25, 1, Math.cos(this.time * 7) * 0.2).normalize();
           this.fishHeading.lerp(this.tmp2, 1 - Math.exp(-dt * 7)).normalize();
-          this.tmp.copy(this.line.hookPos).addScaledVector(this.fishHeading, -f.scale * 0.48);
-          this.fish.holdAt(f, this.tmp, this.fishHeading, 1);
+          this.tmp.copy(this.line.hookPos).addScaledVector(this.fishHeading, -f.scale * fishLip(f.def.id));
+          this.fish.holdAt(f, this.tmp, this.fishHeading, 0.55 + 0.45 * Math.cos(this.caughtT * 11));
         }
         if (this.caughtT >= CAUGHT_TIME) this.reset();
         break;
@@ -379,7 +428,7 @@ export class FishingSystem {
       }
     }
 
-    if (s.phase === 'flight' || s.phase === 'wait' || s.phase === 'hooked' || s.phase === 'caught') {
+    if ((s.phase === 'flight' && this.flightT >= 0) || s.phase === 'wait' || s.phase === 'hooked' || s.phase === 'caught') {
       let pin: THREE.Vector3 | null = null;
       if (s.phase === 'hooked' && this.hooked) {
         this.reelW += ((s.reeling ? 1 : 0) - this.reelW) * (1 - Math.exp(-dt * 4));
@@ -443,11 +492,10 @@ export class FishingSystem {
     this.castDist = Math.hypot(this.flightTo.x - inp.player.x, this.flightTo.z - inp.player.z);
     this.flightDur = 0.55 + this.castDist * 0.04;
     this.arcH = 0.8 + this.castDist * 0.22;
-    this.flightT = 0;
+    this.flightT = -5 / 24;
     this.lineLen = 0.3;
-    this.line.reset(inp.rodTip, this.bobber, 0.3);
     fishingSounds.play('cast', inp.rodTip, 0.55 + s.power * 0.45, 1.1 - s.power * 0.2);
-    this.line.visible = true;
+    this.line.visible = false;
     s.water = waterAt(this.flightTo.x, this.flightTo.z);
     s.phase = 'flight';
     s.nibble = false;
@@ -743,7 +791,7 @@ export class FishingSystem {
   /** Behind the angler's shoulder, drifting forward with the flight. */
   private flightCamera(inp: FishingInput, out: THREE.Vector3): THREE.Vector3 {
     const d = this.castDir;
-    const t = Math.min(1, this.flightT / this.flightDur);
+    const t = THREE.MathUtils.clamp(this.flightT / this.flightDur, 0, 1);
     return out
       .copy(inp.player)
       .addScaledVector(d, -3.0 + t * this.castDist * 0.3)
@@ -1041,7 +1089,7 @@ export class FishingSystem {
   /** The hooked fish hangs by its mouth on the hook, its body behind it along its heading. */
   private placeFish(): void {
     const f = this.hooked!;
-    this.fishBody.copy(this.line.hookPos).addScaledVector(this.fishHeading, -f.scale * 0.48);
+    this.fishBody.copy(this.line.hookPos).addScaledVector(this.fishHeading, -f.scale * fishLip(f.def.id));
     if (this.biteT < 1) {
       const e = this.biteT * this.biteT * (3 - 2 * this.biteT);
       this.fishBody.lerpVectors(this.biteFromBody, this.fishBody, e);

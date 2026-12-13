@@ -1,6 +1,10 @@
 import type { NpcSpeechLanguage } from '../../../config/userSettings';
-import type { NpcSongId } from '../npcSongs';
+import { NPC_SONGS, type NpcSongId } from '../npcSongs';
+import { chyiaTinScore, mixChyiaTin, lyrics as tinLyrics } from './ChyiaTin';
+import { kysheniaScore, mixKyshenia, lyrics as kysheniaLyrics } from './Kyshenia';
 import { planUtterance, registerInfo, type UtterancePlan } from './articulatory/planner';
+import type { DialogueDelivery } from '../DialogueProsody';
+import type { SpeechProsody } from './articulatory/SpeechProsody';
 import { CHOIR_SONGS, choirScore, type IntentKey, type ParsedSong } from './phonetics/ukrainian';
 import { speechVisemes, type VisemeCue } from '../SpeechViseme';
 import { singingExpressions, type SingingExpressionCue } from '../SingingExpression';
@@ -157,32 +161,46 @@ function scheduleVoice(ctx: OfflineAudioContext, destination: AudioNode, plan: U
   noise.start(0, Math.random() * 1.5);
 }
 
-const NPC_ARRANGEMENTS = {
-  ru_ulybka: CHOIR_SONGS.ru_ulybka,
-  ru_vagon: CHOIR_SONGS.ru_vagon,
-};
+export interface LyricCue {
+  readonly start: number;
+  readonly end: number;
+  readonly text: string;
+}
 
 export interface RenderedStudioVoice {
   readonly buffer: AudioBuffer;
   readonly visemes: readonly VisemeCue[];
   readonly songExpressions?: readonly SingingExpressionCue[];
+  readonly lyrics?: readonly LyricCue[];
+}
+
+function studioArrangement(id: NpcSongId) {
+  switch (id) {
+    case 'uk_tin': return { song: chyiaTinScore(), mix: mixChyiaTin, lines: tinLyrics };
+    case 'uk_kyshenia': return { song: kysheniaScore(), mix: mixKyshenia, lines: kysheniaLyrics };
+    default: return { song: choirScore(CHOIR_SONGS[id], 'lead') };
+  }
 }
 
 export function renderStudioSong(id: NpcSongId): Promise<RenderedStudioVoice | null> {
-  const song = choirScore(NPC_ARRANGEMENTS[id], 'lead');
-  return renderStudioVoice(song.text, 'ru', true, { song });
+  const arrangement = studioArrangement(id);
+  return renderStudioVoice(arrangement.song.text, NPC_SONGS[id].lang, true, arrangement);
 }
 
 export async function renderStudioVoice(
   text: string, lang: NpcSpeechLanguage, chipmunk: boolean,
-  { song, intent, intonation }: { song?: ParsedSong; intent?: IntentKey; intonation?: number } = {},
+  { song, intent, intonation, prosody, dialogue, mix, lines }: {
+    song?: ParsedSong; intent?: IntentKey; intonation?: number; prosody?: SpeechProsody; dialogue?: DialogueDelivery;
+    mix?: (ctx: OfflineAudioContext, vocal: AudioNode, output: AudioNode, start: number) => void;
+    lines?: readonly string[];
+  } = {},
 ): Promise<RenderedStudioVoice | null> {
-  const basePitch = chipmunk ? 278 : 154;
+  const basePitch = (chipmunk ? 278 : 154) * 2 ** ((dialogue?.pitch ?? 0) / 12);
   const timbre = chipmunk ? 1.24 : 1;
   const plan = planUtterance(text, {
-    basePitch, timbre, speed: 1, expressiveness: chipmunk ? 1.35 : 1, robotMode: false, chipmunkMode: chipmunk,
+    basePitch, timbre, speed: dialogue?.speed ?? 1, expressiveness: chipmunk ? 1.35 : 1, robotMode: false, chipmunkMode: chipmunk,
     oqBase: 0.58, breathiness: 1, nasalBias: 0,
-  }, { lang, song, intent, intonation });
+  }, { lang, song, intent: dialogue?.intent ?? intent, intonation: dialogue?.intonation ?? intonation, prosody, dialogue });
   if (plan.empty) return null;
 
   const sampleRate = 24000;
@@ -204,9 +222,26 @@ export async function renderStudioVoice(
   const limiter = ctx.createWaveShaper();
   limiter.curve = Float32Array.from({ length: 2048 }, (_, i) => Math.tanh((i / 2047 * 2 - 1) * 1.5) / 1.5);
   limiter.oversample = '2x';
-  highPass.connect(warm).connect(presence).connect(limiter).connect(ctx.destination);
+  highPass.connect(warm).connect(presence);
+  if (mix) mix(ctx, presence, limiter, plan.segs[0].t0);
+  else presence.connect(limiter);
+  limiter.connect(ctx.destination);
 
   scheduleVoice(ctx, highPass, plan, timbre, chipmunk);
+  // Each sung line is separated by a rest. Use the actual phoneme clock for captions.
+  const cues: LyricCue[] = [];
+  if (lines) {
+    let start: number | undefined;
+    for (const seg of plan.segs) {
+      if (seg.type !== 'pause') {
+        start ??= seg.t0;
+      } else if (start !== undefined) {
+        cues.push({ start, end: Math.min(seg.t1, seg.t0 + 0.6), text: lines[cues.length] });
+        start = undefined;
+      }
+    }
+  }
   const buffer = await ctx.startRendering();
-  return { buffer, visemes: speechVisemes(plan.segs), songExpressions: song ? singingExpressions(plan.segs) : undefined };
+  return { buffer, visemes: speechVisemes(plan.segs), songExpressions: song ? singingExpressions(plan.segs) : undefined,
+    lyrics: lines ? cues : undefined };
 }

@@ -14,6 +14,12 @@ import { CavePanel } from './CavePanel';
 import { ScenePanel } from './ScenePanel';
 import { RenderPanel } from './RenderPanel';
 import { NpcRoutePanel } from './NpcRoutePanel';
+import { NpcCognitionPanel } from './NpcCognitionPanel';
+import { CHARACTER_CLOTHING, type CharacterClothingId } from '../../character/CharacterClothing';
+import { hairstyles, type Hairstyle } from '../../character/CharacterHair';
+import { Intent, Topic } from '../../npc/dialogue/DialogueEngine';
+import { dialogueText } from '../../npc/dialogue/DialogueText';
+import { getLang } from '../../i18n/i18n';
 import { btn, chip, Section, Slider, NumberField } from './EditorWidgets';
 import { GameEngine, DevStats } from '../../engine/GameEngine';
 import { EditorTool, isScatterable } from '../../editor/EditorController';
@@ -2073,6 +2079,19 @@ const DebugTab: React.FC<EditorUIProps> = ({ engine, stats, isWireframe, onToggl
     setFrameHistory((values) => [...values, currentFrameMs].slice(-48));
   }, [currentFrameMs]);
   const w = engine.world!;
+  const playerModel = w.character.model;
+  const [clothingLoading, setClothingLoading] = useState(false);
+  const [hairLoading, setHairLoading] = useState(false);
+  const changeClothing = async (id: CharacterClothingId | null) => {
+    setClothingLoading(true);
+    try {
+      await playerModel.setClothing(id);
+    } catch {
+      notify('Не вдалося завантажити текстуру одягу', 'warn');
+    } finally {
+      setClothingLoading(false);
+    }
+  };
   const row = (label: string, value: string, warn = false) => (
     <div className="flex justify-between">
       <span className="text-zinc-400">{label}</span>
@@ -2081,6 +2100,68 @@ const DebugTab: React.FC<EditorUIProps> = ({ engine, stats, isWireframe, onToggl
   );
   return (
     <>
+      <Section title="Зовнішність гравця">
+        <label className="flex items-center justify-between gap-2 text-zinc-300">
+          Зачіска
+          <select
+            className="min-w-0 rounded bg-zinc-800 px-2 py-1 text-zinc-100"
+            value={playerModel.hair.style ?? ''}
+            disabled={hairLoading}
+            onChange={async (event) => {
+              const id = event.currentTarget.value as Hairstyle | '';
+              setHairLoading(true);
+              try {
+                await playerModel.hair.setStyle(id || null);
+              } catch {
+                notify('Не вдалося завантажити зачіску', 'warn');
+              } finally {
+                setHairLoading(false);
+              }
+            }}
+          >
+            <option value="">Оригінальна</option>
+            {Object.entries(hairstyles).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </select>
+        </label>
+        <label className="flex items-center justify-between gap-2 text-zinc-300">
+          Колір волосся
+          <input
+            type="color"
+            className="h-7 w-12 rounded bg-zinc-800 disabled:opacity-40"
+            value={playerModel.hair.color}
+            disabled={!playerModel.hair.style}
+            onChange={(event) => {
+              playerModel.hair.setColor(event.currentTarget.value);
+              force((value) => value + 1);
+            }}
+          />
+        </label>
+        <label className="flex items-center justify-between gap-2 text-zinc-300">
+          Одяг
+          <select
+            className="min-w-0 rounded bg-zinc-800 px-2 py-1 text-zinc-100"
+            value={playerModel.clothing ?? ''}
+            disabled={clothingLoading}
+            onChange={(event) => void changeClothing((event.currentTarget.value || null) as CharacterClothingId | null)}
+          >
+            <option value="">Оригінальний</option>
+            {CHARACTER_CLOTHING.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+          </select>
+        </label>
+        <label className="flex items-center justify-between gap-2 text-zinc-300">
+          Колір шкіри
+          <input
+            type="color"
+            className="h-7 w-12 rounded bg-zinc-800 disabled:opacity-40"
+            value={playerModel.skinColor}
+            disabled={!playerModel.clothing}
+            onChange={(event) => {
+              playerModel.setSkinColor(event.currentTarget.value);
+              force((value) => value + 1);
+            }}
+          />
+        </label>
+      </Section>
       <Section title="Продуктивність">
         {stats ? (
           <div className="flex flex-col gap-0.5">
@@ -2134,6 +2215,35 @@ const DebugTab: React.FC<EditorUIProps> = ({ engine, stats, isWireframe, onToggl
         </div>}
       </Section>
       {w.npcRouteTester && <NpcRoutePanel tester={w.npcRouteTester} />}
+      {w.gameplay.workers && <NpcCognitionPanel manager={w.gameplay.workers} />}
+      <Section title="NPC Dialogue">
+        <div className="text-[11px] text-zinc-400">Активні групи {w.gameplay.dialogue.crewCount} · учасники {w.gameplay.dialogue.crewMembers}</div>
+        {!!w.gameplay.workers?.agreements.entries.length && <ul aria-label="Домовленості NPC" className="max-h-32 overflow-auto text-[11px]">
+          {w.gameplay.workers.agreements.entries.slice().reverse().map(({ id, participants, due, state, completed }) => (
+            <li key={id} className="rounded bg-black/20 p-2">
+              <div>{participants.map(({ slot }) => w.gameplay.dialogueActorName(slot + 1) ?? `#${slot + 1}`).join(', ')}</div>
+              <div className="text-zinc-400">{participants[0].cast ? 'Риболовля' : 'Спільна перерва'} · день {Math.floor(due / 1440) + 1}, {String(Math.floor(due % 1440 / 60)).padStart(2, '0')}:{String(due % 60).padStart(2, '0')} · {{
+                pending: 'заплановано', running: 'виконується', fulfilled: 'виконано', expired: 'час минув', cancelled: 'скасовано',
+              }[state]} · {completed.length}/{participants.length}</div>
+            </li>
+          ))}
+        </ul>}
+        <ol className="max-h-60 space-y-2 overflow-auto text-[11px]">
+          {w.gameplay.dialogue.history.slice().reverse().map(({ act, result, utility, candidates }) => (
+            <li key={act.id} className="rounded bg-black/20 p-2">
+              <div>#{act.conversation}/{act.id} · {Topic[act.topic]} · {Intent[act.intent]} · {act.style}</div>
+              <div>{w.gameplay.dialogueActorName(act.speaker) ?? '—'} → {(act.audience ?? [act.listener]).map((id) =>
+                w.gameplay.dialogueActorName(id) ?? (id === 0 ? 'гравець' : `#${id}`)).join(', ') || '—'}</div>
+              <div>{dialogueText(act, getLang(), w.gameplay.dialogueActorName)}</div>
+              {act.evidence && <div>Джерело #{act.evidence.source} · впевненість {act.evidence.confidence}/255</div>}
+              <div className="text-zinc-400">{result}{utility !== undefined && ` · utility ${utility.toFixed(2)}`}</div>
+              {candidates && <div className="text-zinc-400">{candidates.slice(0, 4).map(({ intent, utility }) =>
+                `${Intent[intent]} ${utility.toFixed(2)}`).join(' · ')}</div>}
+            </li>
+          ))}
+        </ol>
+        {w.gameplay.dialogue.history.length === 0 && <p className="text-zinc-500">Історія розмов поки порожня.</p>}
+      </Section>
       <Section title="Симуляція">
         <Slider
           label="Швидкість часу"

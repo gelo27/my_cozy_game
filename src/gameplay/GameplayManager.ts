@@ -27,7 +27,13 @@ import { worldSettings } from '../world/WorldSettings';
 import { critterSounds } from './CritterSounds';
 import { RECIPES, DISH_BUFF, Recipe, matchesRecipe } from './Recipes';
 import { audioEngine } from '../audio/AudioEngine';
-import { NpcVoice } from '../audio/NpcVoice';
+import { getNpcSpeechLanguage, NpcVoice } from '../audio/NpcVoice';
+import { DialogueEngine, Intent, type DialogueAct } from '../npc/dialogue/DialogueEngine';
+import { DialogueProsody } from '../audio/voices/DialogueProsody';
+import { dialogueChoiceText, dialogueText } from '../npc/dialogue/DialogueText';
+import { CrewSpeech } from '../npc/dialogue/CrewSpeech';
+import { gameMinute, tomorrowRest } from '../npc/dialogue/AgreementBook';
+import { ukSpeechText } from '../npc/dialogue/UkrainianMorphology';
 import { CompanionNPC } from '../npc/CompanionNPC';
 import { NpcAnimationView } from '../npc/NpcAnimationView';
 import { MAX_WORKERS, WORKER_HIRE_COST, WorkerManager } from '../npc/WorkerManager';
@@ -36,13 +42,14 @@ import { DISH_ORDER, WorkerNPC } from '../npc/WorkerNPC';
 import type { WorkerRole } from '../npc/TaskBoard';
 import { FarmStorage, STORAGE_CHEST } from '../npc/FarmStorage';
 import { t, dataName, getLang } from '../i18n/i18n';
+import type { TKey } from '../i18n/en';
 import { interactionFocus, FOCUS_HELD, FOCUS_TOOL } from './InteractionFocus';
 import { uiScreens } from '../ui/UiScreens';
 
 /** Flour from one crate of wheat at the millstone (3 flour bake one loaf). */
 const FLOUR_PER_CRATE = 3;
 
-export type GameplayPanel = 'cook' | 'shop' | 'workers' | 'storage' | 'workerMenu' | null;
+export type GameplayPanel = 'cook' | 'shop' | 'workers' | 'storage' | 'workerMenu' | 'workerDialogue' | null;
 
 /** Coins a pest knocks out of the player's pockets per hit. */
 const HIT_COIN_LOSS = 5;
@@ -128,6 +135,36 @@ const FAINT_RAGDOLL_MS = 2800;
 export class GameplayManager {
   private readonly npcAnimationView = new NpcAnimationView();
   public readonly npcVoice = new NpcVoice();
+  public readonly dialogue = new DialogueEngine({
+    when: () => this.workers ? tomorrowRest(worldSettings.day) : undefined,
+    available: (worker) => this.workers !== null && !this.workers.agreements.pendingFor(worker.slot),
+    accept: (members, due) => this.workers?.agreements.schedule(members, due,
+      gameMinute(worldSettings.day, worldSettings.timeOfDay)) ?? false,
+    cast: (worker) => this.fishing.npcCast(worker.getFeet(), (point) => worker.canCastAt(point)),
+    fish: (members, casts) => {
+      const now = gameMinute(worldSettings.day, worldSettings.timeOfDay);
+      return this.workers?.agreements.schedule(members, now + 1, now, casts) ?? false;
+    },
+    reminder: (speaker, audience) => {
+      const record = this.workers?.agreements.pendingFor(speaker.slot);
+      if (record?.state === 'pending' && !record.participants[0].cast && audience.every((worker) => record.participants.some(({ slot }) => slot === worker.slot)) &&
+          gameMinute(worldSettings.day, worldSettings.timeOfDay) < record.due) return record;
+      return undefined;
+    },
+  }, {
+    takeApple: () => this.inventory.removeItem('apple', 1),
+    canFish: (worker) => !this.fishing.busy && this.inventory.hasItem('fishing_rod') &&
+      worker.canTakeDialogueBreak() && !this.workers?.agreements.pendingFor(worker.slot) &&
+      !!this.fishing.npcCast(worker.getFeet(), (point) => worker.canCastAt(point)),
+    acquaintances: () => this.workers?.workers ?? [],
+    plan: (worker) => {
+      const record = this.workers?.agreements.pendingFor(worker.slot);
+      if (!record || record.state !== 'pending') return undefined;
+      return { due: record.due, fishing: !!record.participants[0].cast };
+    },
+  });
+  private readonly dialogueProsody = new DialogueProsody();
+  private readonly crewSpeech = new CrewSpeech<{ act: DialogueAct; worker: WorkerNPC }>();
   private npcGreetingTimer = 0;
   private npcAudioDriving = false;
   public panel: GameplayPanel = null;
@@ -142,6 +179,14 @@ export class GameplayManager {
   public readonly healthBars: EnemyHealthBars;
   public companion: CompanionNPC | null = null;
   public workers: WorkerManager | null = null;
+
+  public attachWorkers(workers: WorkerManager): void {
+    this.workers = workers;
+    workers.agreements.fishing = {
+      waterAt: (point) => this.fishing.npcWaterAt(point),
+      catchAt: (point, seed) => this.fishing.npcCatch(point, worldSettings.timeOfDay, this.weather.rainIntensity, seed),
+    };
+  }
   /** The storage chests' shared stock (workers' seeds, meals and yield). */
   public storage: FarmStorage | null = null;
   /** The farmhand the current 'worker' prompt is about. */
@@ -472,10 +517,33 @@ export class GameplayManager {
     this.npcAudioDriving = isDriving;
     this.npcVoice.updateListener(pos);
     this.workers?.update(dt, pos, animationView);
+    if (this.panel === 'workerDialogue' && !this.workerInDialogueRange(this.menuWorker, pos)) this.openPanel(null);
+    const canHear = this.canHearAmbientNpc && !document.hidden;
+    const inEarshot = (worker: WorkerNPC) => worker.cognitiveLod !== 'far' &&
+      worker.getPosition().distanceToSquared(pos) < 64;
+    if (!canHear) this.crewSpeech.clear();
+    this.dialogue.updateVisits(this.workers?.workers ?? [], pos,
+      canHear && !this.fishing.busy && !this.character.telemetry.isSwimming && !this.panel,
+      !this.crewSpeech.reserved && this.npcVoice.ambientReady,
+      (act, worker) => {
+        this.promptTimer = 0;
+        this.presentWorkerDialogue(act, worker, pos, false);
+      });
+    this.dialogue.update(dt, this.workers?.workers ?? [], canHear ? (act, worker) => {
+      if (inEarshot(worker)) {
+        this.crewSpeech.offer(act.conversation, { act, worker }, act.intent === Intent.Invite, this.npcVoice.ambientReady);
+      }
+    } : undefined);
+    this.crewSpeech.update(dt, canHear && this.npcVoice.readyForCrewLine, (id) => this.dialogue.crewPlaybackState(id), ({ act, worker }) => {
+      if (!inEarshot(worker) || worker.asleep || this.workers?.byId(worker.id) !== worker) return false;
+      this.presentWorkerDialogue(act, worker, pos, false, true);
+      return true;
+    });
+    if (this.panel === 'workerDialogue' && !this.dialogue.playerView) this.openPanel(null);
     this.npcGreetingTimer -= dt;
     if (this.npcGreetingTimer <= 0) {
       this.npcGreetingTimer = 1;
-      if (this.npcVoice.ambientReady && this.canHearAmbientNpc) {
+      if (!this.dialogue.approaching && !this.crewSpeech.reserved && this.npcVoice.ambientReady && this.canHearAmbientNpc) {
         const { day, timeOfDay } = worldSettings;
         const worker = this.workers?.nearest(pos, 4, (w) => !w.asleep && this.npcVoice.canGreet(w, day));
         if (worker) {
@@ -523,6 +591,7 @@ export class GameplayManager {
     const swimming = this.character.telemetry.isSwimming;
     if (swimming && this.fishing.busy) this.fishing.cancel();
     const equipped = swimming ? null : this.inventory.getEquippedItemId();
+    if (equipped !== 'fishing_rod' && this.fishing.busy && this.fishing.state.phase !== 'caught') this.fishing.cancel();
     const pressed = m.interactJustPressed;
 
     // Slingshot: hold LMB / the touch tool button (or E, when nothing here wants it) to draw, release to shoot
@@ -571,13 +640,17 @@ export class GameplayManager {
     // Aiming: the angler turns to the cast
     if (f.state.phase === 'aim') this.character.model?.setFacingAngleInstant(Math.atan2(this.castDir.x, this.castDir.z));
 
-    if (!this.character.model?.getRodTip(this.rodTip)) {
+    if (!this.character.model?.updateRodTip(dt, f.state, f.tension, this.rodTip)) {
       this.rodTip.copy(pos).addScaledVector(this.character.getFacingDirection(), 0.9);
       this.rodTip.y += 1.9;
     }
     const ev = f.update(dt, { player: pos, rodTip: this.rodTip, aimDir: this.castDir, hold, tap, rain: this.weather.rainIntensity });
     // (the rod's own sounds play in the fishing system); phones also feel the line
     if (ev) haptic(ev.type === 'bite' ? [40, 40, 90] : ev.type === 'escape' ? 160 : ev.type === 'snag' ? [30, 30, 30] : ev.type === 'caught' ? 50 : ev.type === 'unsnag' ? 25 : 0);
+    if (ev?.type === 'cast' && this.dialogue.waitingToFish) {
+      const seed = gameMinute(worldSettings.day, worldSettings.timeOfDay) * 31 + this.dialogue.waitingToFish.slot;
+      this.dialogue.playerCast(pos, (point) => this.fishing.npcCatch(point, worldSettings.timeOfDay, this.weather.rainIntensity, seed));
+    }
     if (ev?.type === 'noWater') this.onNotify(t('fishing.noWater'), 'info');
     else if (ev?.type === 'escape') this.onNotify(t('fishing.escaped'), 'warning');
     else if (ev?.type === 'snag') this.onNotify(t(ev.lostFish ? 'fishing.snagLost' : 'fishing.snagged'), 'warning');
@@ -676,8 +749,10 @@ export class GameplayManager {
       const at = npc.getPosition(new THREE.Vector3());
       if (at.distanceTo(pos) < 2.6) consider({ text: t(npc.following ? 'npc.stay' : 'npc.follow', { name: npc.name }), key: 'E', action: 'npc' }, at);
     }
-    const worker = this.workers?.nearest(pos, 2.4);
-    if (worker && consider({ text: t('worker.talk', { name: worker.name }), key: 'E', action: 'worker' }, worker.getPosition())) bestWorker = worker;
+    const visitor = this.dialogue.visitor;
+    const worker = this.workerInDialogueRange(visitor, pos) ? visitor : this.workers?.nearest(pos, 2.4);
+    if (worker && consider({ text: t(worker === visitor ? 'worker.answer' : 'worker.talk', { name: worker.name }),
+      key: 'E', action: 'worker' }, worker.getPosition(), worker === visitor ? 1.5 : 0)) bestWorker = worker;
 
     const clump = this.flowers?.findPickTarget(pos, facing);
     if (clump && consider({ text: t('flower.pick'), key: 'E', action: 'flowers' }, clump.position)) bestClump = clump;
@@ -744,12 +819,24 @@ export class GameplayManager {
     } else if (action === 'worker') {
       const w = this.promptWorker ?? this.workers?.nearest(pos, 2.4);
       if (w && this.workers) {
+        if (w === this.dialogue.visitor && this.workerInDialogueRange(w, pos)) {
+          this.openPanel('workerDialogue');
+          if (this.panel === 'workerDialogue') {
+            this.menuWorker = w;
+            this.dialogue.start(w);
+            w.recordConversation();
+            w.talking = true;
+          }
+          this.promptTimer = 0;
+          return;
+        }
         // A radial menu of jobs (WorkerRadialMenu) instead of cycling through them
         this.openPanel('workerMenu');
         if (this.panel === 'workerMenu') {
           if (this.menuWorker && this.menuWorker !== w) this.menuWorker.talking = false;
           this.menuWorker = w;
           w.talking = true; // stops working while the menu is open
+          w.recordConversation();
           if (!this.npcVoice.greet(w, w.model.group.position, pos, worldSettings.day, worldSettings.timeOfDay, true)) {
             audioEngine.at(w.getPosition()).playBuildSelect();
           }
@@ -953,12 +1040,71 @@ export class GameplayManager {
   public openPanel(panel: GameplayPanel): void {
     // One screen at a time (UiScreens): a panel replaces the backpack, the map or the build mode
     if (panel && !this.panel && !uiScreens.request('panel')) return;
+    if (this.panel === 'workerDialogue' && panel !== 'workerDialogue') {
+      this.dialogue.close();
+      this.npcVoice.stopDialogue();
+    }
     this.panel = panel;
-    if (panel !== 'workerMenu' && this.menuWorker) {
+    if (panel !== 'workerMenu' && panel !== 'workerDialogue' && this.menuWorker) {
       this.menuWorker.talking = false; // back to work
       this.menuWorker = null;
     }
     this.revision++;
+  }
+
+  public startWorkerDialogue(): void {
+    const worker = this.menuWorker;
+    const pos = this.playerPosition;
+    if (this.panel !== 'workerMenu' || !this.workerInDialogueRange(worker, pos)) return;
+    const view = this.dialogue.start(worker);
+    worker.talking = true;
+    this.openPanel('workerDialogue');
+    this.presentWorkerDialogue(view.act, worker, pos, true);
+  }
+
+  public answerWorkerDialogue(replyTo: number, intent: Intent): void {
+    const worker = this.menuWorker;
+    const pos = this.playerPosition;
+    if (this.panel !== 'workerDialogue') return;
+    if (!this.workerInDialogueRange(worker, pos)) {
+      this.openPanel(null);
+      return;
+    }
+    worker.talking = false;
+    const view = this.dialogue.choose(worker, replyTo, intent);
+    worker.talking = !worker.restingOnGround;
+    if (view) this.presentWorkerDialogue(view.act, worker, pos, true, false, intent);
+    else if (!this.dialogue.playerView) this.openPanel(null);
+  }
+
+  public dialogueActorName = (id: number, lang = getLang()): string | undefined => {
+    const worker = this.workers?.workers.find((candidate) => candidate.slot + 1 === id);
+    return worker ? t(`worker.name${worker.slot}` as TKey, undefined, lang) : undefined;
+  };
+
+  private workerInDialogueRange(worker: WorkerNPC | null, player: THREE.Vector3): worker is WorkerNPC {
+    return !!worker && !worker.asleep && worker.activity !== 'toBed' && this.workers?.byId(worker.id) === worker &&
+      worker.getPosition().distanceToSquared(player) <= 9 &&
+      worker.canWitness({ x: player.x, y: player.y - 0.75, z: player.z });
+  }
+
+  private presentWorkerDialogue(act: DialogueAct, worker: WorkerNPC, player: THREE.Vector3, direct: boolean, continuation = false, choice?: Intent): void {
+    const uiLang = getLang();
+    const configured = getNpcSpeechLanguage();
+    const voiceLang = configured === 'ru' ? uiLang : configured;
+    const mood = act.style === 'plain' || act.intent === Intent.DeclineRest ? 'calm' : 'happy';
+    const line = dialogueText(act, voiceLang, (id) => this.dialogueActorName(id, voiceLang), worldSettings.day);
+    const spoken = voiceLang === 'uk' ? ukSpeechText(line) : line;
+    void this.npcVoice.speakDialogue(worker, spoken, voiceLang, worker.model.group.position, player, mood,
+      this.dialogueProsody.prepare(act, line, choice ? dialogueChoiceText(choice, voiceLang) : undefined), direct,
+      voiceLang === uiLang ? line : dialogueText(act, uiLang, this.dialogueActorName, worldSettings.day), continuation);
+  }
+
+  public clearWorkerDialogue(): void {
+    if (this.panel === 'workerDialogue' || this.panel === 'workerMenu') this.openPanel(null);
+    this.dialogue.clear();
+    this.crewSpeech.clear();
+    this.npcVoice.stopDialogue();
   }
 
   /** A job picked in the radial menu: the worker takes it and the menu closes. */
@@ -998,7 +1144,7 @@ export class GameplayManager {
   }
 
   public onWorkerJobDone(worker: WorkerNPC, listener: THREE.Vector3): void {
-    if (!this.canHearAmbientNpc || !this.npcVoice.ambientReady || Math.random() >= 0.24) return;
+    if (this.dialogue.approaching || this.crewSpeech.reserved || !this.canHearAmbientNpc || !this.npcVoice.ambientReady || Math.random() >= 0.24) return;
     const roll = Math.random();
     this.npcVoice.say(worker, roll < 1 / 3 ? 'done' : roll < 2 / 3 ? 'ready' : 'finished', worker.model.group.position, listener);
   }
@@ -1104,6 +1250,7 @@ export class GameplayManager {
   }
 
   public dispose(): void {
+    this.dialogue.clear();
     this.npcVoice.clear();
     this.slingshot.dispose();
     this.lockOn.dispose();

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, Sparkles, Droplet, Wheat, Sprout, Axe, Pickaxe, Coffee, Music2, Square, Zap, Utensils, X } from 'lucide-react';
+import { ArrowLeft, Sparkles, Droplet, Wheat, Sprout, Axe, Pickaxe, Coffee, MessageCircle, Music2, Square, Zap, Utensils, X } from 'lucide-react';
 import { NPC_SONGS, type NpcSongId } from '../../audio/voices/npcSongs';
 import { GameplayManager } from '../../gameplay/GameplayManager';
 import { WORKER_ROLES, WorkerRole } from '../../npc/TaskBoard';
@@ -47,6 +47,7 @@ interface Snap {
   food: number;
   doing: string;
   singing: boolean;
+  asleep: boolean;
 }
 
 /**
@@ -67,8 +68,9 @@ export const WorkerRadialMenu: React.FC<{ gameplay: GameplayManager }> = ({ game
     if (!w || !crew) return null;
     return {
       name: w.name, role: w.role, energy: Math.round(w.energy), food: Math.round(w.food),
-      doing: w.singing ? t('workers.singing', { song: NPC_SONGS[w.singing] }) : crew.doingText(w),
+      doing: w.singing ? t('workers.singing', { song: NPC_SONGS[w.singing].title }) : crew.doingText(w),
       singing: w.singing !== null,
+      asleep: w.asleep,
     };
   };
   const [snap, setSnap] = useState(read);
@@ -176,7 +178,7 @@ export const WorkerRadialMenu: React.FC<{ gameplay: GameplayManager }> = ({ game
                 className="flex min-h-11 w-full items-center gap-2 rounded-xl border border-[#e9dcc3] px-3 text-left text-sm font-bold hover:bg-[#e8d4ad]"
               >
                 <Music2 className="h-4 w-4 shrink-0" />
-                <span className="flex-1" lang="ru">{NPC_SONGS[id]}</span>
+                <span className="flex-1" lang={NPC_SONGS[id].lang}>{NPC_SONGS[id].title}</span>
                 <kbd className="hidden text-xs text-[#8a7556] [@media(hover:hover)]:block">{index + 1}</kbd>
               </button>
             ))}
@@ -281,6 +283,12 @@ export const WorkerRadialMenu: React.FC<{ gameplay: GameplayManager }> = ({ game
       <div className="mt-4 max-w-[90vw] px-3 py-1.5 rounded-full bg-[#fffaf0]/95 border border-[#e9dcc3] text-[11px] sm:text-xs font-semibold text-[#8a7556] text-center pointer-events-none">
         {snap.doing} · {t('workers.menuHint')}
       </div>
+      <button type="button" disabled={snap.asleep} onPointerDown={(e) => e.stopPropagation()} onPointerUp={(e) => e.stopPropagation()}
+        onClick={() => gameplay.startWorkerDialogue()}
+        className="mt-2 flex min-h-11 items-center gap-2 rounded-xl border border-[#e9dcc3] bg-[#fffaf0] px-4 text-sm font-bold text-[#4a3b2a] hover:bg-[#e8d4ad] disabled:opacity-50">
+        <MessageCircle aria-hidden="true" className="h-4 w-4" />
+        {t('workers.chat')}
+      </button>
     </div>
   );
 };

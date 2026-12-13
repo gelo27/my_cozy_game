@@ -11,10 +11,12 @@ export interface WildContext {
   snow: number;
   /** Player (or the vehicle they ride) position. */
   player: THREE.Vector3;
+  workers?: readonly { asleep: boolean; model: { group: { position: THREE.Vector3 } } }[];
+  companion?: THREE.Vector3;
+  editing?: boolean;
   time: number;
-  /** Trees / flower patches in the 8 m habitat cell around (x, z). */
+  /** Tree density around (x, z). */
   trees(x: number, z: number): number;
-  flowers(x: number, z: number): number;
   isSnow(x: number, z: number): boolean;
   /** Water surface (sea, lake or river) and river surface (NaN outside rivers). */
   water(x: number, z: number): number;
@@ -147,7 +149,7 @@ export abstract class Species {
     const p = ctx.player;
     const want = Math.min(this.target(ctx), T.capacity);
     let active = 0;
-    // Release far agents, and surplus ones out of sight (e.g. butterflies at dusk)
+    // Release far agents, and surplus ones out of sight (e.g. wildlife at dusk)
     for (const a of this.agents) {
       if (!a.active) continue;
       const dx = a.x - p.x, dz = a.z - p.z;
@@ -176,9 +178,9 @@ export abstract class Species {
         const r = T.spawnMin + Math.sqrt(this.rnd()) * (T.spawnMax - T.spawnMin);
         const x = p.x + Math.cos(ang) * r, z = p.z + Math.sin(ang) * r;
         resetAgent(slot);
+        slot.dist2 = r * r;
         if (this.spawn(slot, x, z, ctx)) {
           slot.active = true;
-          slot.dist2 = r * r;
           active++;
         }
       }

@@ -98,7 +98,7 @@ export class NPCAgent {
   /** The last plan stopped at the sample budget: finish planning a few frames later. */
   private partial = false;
   private vy = 0;
-  private grounded = false;
+  protected grounded = false;
   protected isSwimming = false;
   private swimTime = 0;
   private rippleTime = 0;

@@ -9,7 +9,7 @@ import { isGreenhousePiece, isWindowOrDoorPiece, BuildingPieceType, type BuiltPi
 import { RECTANGULAR_WINDOW_FRAME } from './config/BuildingConstants';
 import { bakeOpeningTile, OPENING_SOLID_ALPHA } from './HouseLodOpeningTile';
 import type { WallPaintingSystem } from './WallPaintingSystem';
-import { injectRoofSnow } from './RoofSnow';
+import { injectShingleWeather } from './RoofSnow';
 import { injectWallCornerTrim } from './WallCornerTrim';
 import { getHalfTimberGableMaterial, HALF_TIMBER_UV_GLSL, HALF_TIMBER_WALLPAPER_ID } from './textures/HalfTimberTextures';
 
@@ -71,7 +71,7 @@ export class HouseLodTextures {
     this.material.name = 'HouseLOD1Textures';
     this.material.onBeforeCompile = function (shader, renderer) {
       THREE.Material.prototype.onBeforeCompile.call(this, shader, renderer);
-      injectRoofSnow(shader);
+      injectShingleWeather(shader);
       injectGarlandFacadeLight(shader);
       injectWallCornerTrim(shader);
       bindGarlandMask(shader.uniforms);

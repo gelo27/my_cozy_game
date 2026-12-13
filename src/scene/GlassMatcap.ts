@@ -202,7 +202,7 @@ outgoingLight = max(vec3(0.0), outgoingLight + glassWater.z * waterLight);
 diffuseColor.a = mix(diffuseColor.a, 1.0, min(1.0, glassWater.a) * 0.26);` : ''}
 #include <opaque_fragment>`
     );
-    if (rain) installGlassRain(shader);
+    if (rain) installGlassRain(shader, frost === 'greenhouse');
     if (frost) installGlassFrost(shader, frost);
   };
 }

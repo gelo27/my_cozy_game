@@ -4,7 +4,7 @@ import {
 } from 'lucide-react';
 import { GameplayHudState, GameplayPrompt } from '../../gameplay/GameplayManager';
 import { InventoryManager } from '../../inventory/InventoryManager';
-import { getItemEmoji, InventoryItem } from '../../inventory/types/InventoryTypes';
+import { InventoryItem } from '../../inventory/types/InventoryTypes';
 import { WeatherType } from '../../world/WeatherSystem';
 import { t, dataName } from '../../i18n/i18n';
 import { worldSettings } from '../../world/WorldSettings';
@@ -162,7 +162,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 key={i}
                 onClick={() => item.isEquippable && inventory.equipItem(item.id)}
                 title={dataName('item', item.id, item.name)}
-                className={`relative w-11 h-11 sm:w-12 sm:h-12 touch:w-9 touch:h-9 touch:text-lg rounded-xl touch:rounded-lg flex items-center justify-center text-xl transition-all ${
+                className={`relative w-11 h-11 sm:w-12 sm:h-12 touch:w-9 touch:h-9 rounded-xl touch:rounded-lg flex items-center justify-center text-[32px] sm:text-4xl touch:text-[26px] transition-all ${
                   equipped === item.id
                     ? 'bg-amber-200 ring-2 ring-amber-500 scale-105'
                     : 'bg-white/70 hover:bg-amber-50'

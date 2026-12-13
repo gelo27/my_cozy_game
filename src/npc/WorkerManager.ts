@@ -3,12 +3,15 @@ import { PhysicsWorld } from '../physics/PhysicsWorld';
 import { GridNavigator } from '../navigation/GridNavigator';
 import { BuiltPiece, BuildingPieceType } from '../building/types/BuildingTypes';
 import { worldSettings } from '../world/WorldSettings';
+import { AgreementBook, gameMinute, type AgreementSave } from './dialogue/AgreementBook';
 import { t } from '../i18n/i18n';
 import { TKey } from '../i18n/en';
 import { DoorControl } from './NPCAgent';
 import type { NpcAnimationView } from './NpcAnimationView';
 import { BedSpot, CHEST_STANDS, HUNGRY, WorkerActivity, WorkerErrand, WorkerNPC } from './WorkerNPC';
 import { Items, TaskBoard, TaskKind, WORKER_ROLES, WorkerRole } from './TaskBoard';
+import type { CognitionSave } from './cognition/CognitiveCore';
+import { SemanticEventBus } from './cognition/SemanticEventBus';
 
 export const MAX_WORKERS = 30;
 /** Coins a new farmhand costs to hire (the first ones come with the farm). */
@@ -31,6 +34,9 @@ export interface WorkerSaveData {
   carry?: Items;
   /** Bed it slept in ("pieceId:slot"); it gets the same one back while it stands. */
   bed: string | null;
+  cognition?: CognitionSave;
+  trust?: [number, number][];
+  snack?: boolean;
 }
 
 /** One row of the workers panel. */
@@ -57,6 +63,7 @@ const VIEW_MARGIN = 1.5;
 const BED_REFRESH = 4;
 /** "No food in the chests" is said at most this often (ms). */
 const NO_FOOD_NOTICE = 180000;
+const DECISIONS_PER_FRAME = 4;
 
 const TINTS = [0xffd9b0, 0xc8f0c0, 0xf0c8e0, 0xc0d8ff, 0xfff0a0, 0xe0c8ff, 0xb8f0f0, 0xffc8c0, 0xd8d8d8, 0xf8e0c8];
 
@@ -95,6 +102,11 @@ export class WorkerManager {
   public readonly workers: WorkerNPC[] = [];
 
   private plannedThisFrame = false;
+  private decisionsLeft = DECISIONS_PER_FRAME;
+  private firstWorker = 0;
+  private readonly events = new SemanticEventBus();
+  public readonly agreements = new AgreementBook();
+  private agreementTimer = 0;
   private nextId = 0;
   private simulationTime = 0;
   private bedTimer = 0;
@@ -113,6 +125,11 @@ export class WorkerManager {
   private readonly gate = (): boolean => {
     if (this.plannedThisFrame) return false;
     this.plannedThisFrame = true;
+    return true;
+  };
+  private readonly allowDecision = (): boolean => {
+    if (this.decisionsLeft <= 0) return false;
+    this.decisionsLeft--;
     return true;
   };
 
@@ -140,11 +157,13 @@ export class WorkerManager {
     if (slot === undefined) p.y = this.groundHeight(p.x, p.z);
     const spot = this.nav.snap(p.x, p.z, p.y);
     if (spot) p.set(spot.x, spot.y, spot.z);
-    const w = new WorkerNPC(this.physics, this.scene, this.nav, p, t(`worker.name${i}` as TKey), this.doors, TINTS[i % TINTS.length], i / MAX_WORKERS, this.nextId++);
-    w.slot = i;
+    const w = new WorkerNPC(this.physics, this.scene, this.nav, p, t(`worker.name${i}` as TKey), this.doors, TINTS[i % TINTS.length], i / MAX_WORKERS, this.nextId++, i);
     w.workCenter = this.workCenter.clone();
     w.board = this.board;
     w.planGate = this.gate;
+    w.decisionGate = this.allowDecision;
+    w.onSemanticEvent = (event) => this.events.emit(w, event, this.workers);
+    w.onRestAgreementDone = (id) => this.agreements.complete(id, w, this.workers);
     w.findChest = (from) => this.findChest?.(from) ?? null;
     w.onNoFood = () => {
       const now = performance.now();
@@ -162,10 +181,12 @@ export class WorkerManager {
     return w;
   }
 
-  public remove(w: WorkerNPC): void {
+  public remove(w: WorkerNPC, returnItems = true): void {
     const i = this.workers.indexOf(w);
     if (i < 0) return;
-    w.dispose();
+    this.agreements.workerRemoved(w, this.workers);
+    for (const worker of this.workers) worker.forgetTrust(w.slot);
+    w.dispose(returnItems);
     this.workers.splice(i, 1);
     this.updates.splice(i, 1);
     this.bedTimer = 0;
@@ -173,6 +194,8 @@ export class WorkerManager {
 
   public update(dt: number, player: THREE.Vector3, animationView: NpcAnimationView | null = null): void {
     this.plannedThisFrame = false;
+    this.decisionsLeft = DECISIONS_PER_FRAME;
+    this.events.beginFrame();
     this.simulationTime += dt;
     this.board?.update(dt);
     if (this.navResetIn > 0 && --this.navResetIn === 0) {
@@ -188,9 +211,19 @@ export class WorkerManager {
     }
     const hour = worldSettings.timeOfDay;
     const sph = worldSettings.secondsPerHour;
-    for (let i = 0; i < this.workers.length; i++) {
+    const workerCount = this.workers.length;
+    for (let j = 0; j < workerCount; j++) {
+      const i = (this.firstWorker + j) % workerCount;
       const w = this.workers[i];
       this.updateWorker(w, this.updates[i], dt, player, hour, sph, animationView);
+    }
+    // Rotate access to the shared budgets when many workers are due during the same frame.
+    if (workerCount) this.firstWorker = (this.firstWorker + 1) % workerCount;
+    this.events.flush(this.workers);
+    this.agreementTimer -= dt;
+    if (this.agreementTimer <= 0) {
+      this.agreementTimer = 0.5;
+      this.agreements.advance(gameMinute(worldSettings.day, hour), this.workers);
     }
   }
 
@@ -230,6 +263,7 @@ export class WorkerManager {
       position.copy(simulatedPosition);
       const wasAsleep = worker.asleep;
       worker.animationView = view;
+      worker.cognitiveLod = near && (inView || distanceSq < INTERACTION_RADIUS ** 2) ? 'near' : far ? 'far' : 'mid';
       const jobsDone = worker.jobsDone;
       worker.update(step, player, hour, secondsPerHour > 0 ? step / secondsPerHour : 0);
       if (near && worker.jobsDone > jobsDone) this.onJobDone?.(worker, player);
@@ -291,13 +325,20 @@ export class WorkerManager {
         home: [r(w.home.x), r(w.home.y), r(w.home.z)],
         asleep: w.asleep,
         bed: w.bed?.key ?? null,
+        cognition: w.cognition.serialize(),
+        trust: w.serializeTrust(),
+        snack: w.hasSnack || undefined,
       };
     });
   }
 
   /** Replaces the crew with the saved one (buildings must be loaded first, for the beds). */
-  public deserialize(data: WorkerSaveData[]): void {
-    for (const w of [...this.workers]) this.remove(w);
+  public deserialize(data: WorkerSaveData[], agreements?: AgreementSave): void {
+    for (const w of [...this.workers]) this.remove(w, false);
+    this.events.clear();
+    this.agreements.restore(agreements);
+    this.agreementTimer = 0;
+    this.firstWorker = 0;
     const sleepers: WorkerNPC[] = [];
     for (const d of data.slice(0, MAX_WORKERS)) {
       const w = this.spawn(new THREE.Vector3(...d.pos), d.slot);
@@ -308,6 +349,9 @@ export class WorkerManager {
       w.food = THREE.MathUtils.clamp(d.food ?? 90, 0, 100);
       if (Array.isArray(d.carry)) w.restoreCarry(d.carry);
       w.jobsDone = d.jobsDone ?? 0;
+      if (d.cognition) w.cognition.restore(d.cognition);
+      w.restoreTrust(d.trust);
+      w.hasSnack = d.snack === true;
       w.setRole(WORKER_ROLES.includes(d.role) ? d.role : 'all');
       w.preferredBed = d.bed;
     }
@@ -340,8 +384,14 @@ export class WorkerManager {
     return this.workers.find((w) => w.id === id) ?? null;
   }
 
+  public get cognitiveEventStats() {
+    return this.events.stats;
+  }
+
   /** What it is doing, ready to show ("watering a field", "having a meal"). */
   public doingText(w: WorkerNPC): string {
+    if (w.isFishing) return t('worker.act.fishing');
+    if (w.eatingApple) return t('worker.errand.apple');
     if (w.errand) return t(ERRAND_KEY[w.errand]);
     if (w.task && w.activity === 'work') return t(TASK_KEY[w.task.kind]);
     if (w.activity !== 'sleep' && w.food < HUNGRY) return t('worker.act.hungry', { activity: t(ACTIVITY_KEY[w.activity]) });

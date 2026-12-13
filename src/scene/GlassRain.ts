@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { bindRoofRunoff } from '../building/RoofRunoff';
 
 const wetness = { value: 0 };
 const time = { value: 0 };
@@ -53,7 +54,8 @@ function createBeadTexture(): THREE.DataTexture {
   return texture;
 }
 
-export function installGlassRain(shader: THREE.WebGLProgramParametersWithUniforms): void {
+export function installGlassRain(shader: THREE.WebGLProgramParametersWithUniforms, greenhouse: boolean): void {
+  if (greenhouse) bindRoofRunoff(shader);
   shader.uniforms.uGlassWetness = wetness;
   shader.uniforms.uGlassRainTime = time;
   shader.uniforms.uGlassBeads = { value: beadTexture ??= createBeadTexture() };
@@ -90,7 +92,24 @@ export function installGlassRain(shader: THREE.WebGLProgramParametersWithUniform
     .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
       vec4 glassWater = vec4(0.0);
       vec3 glassWetNormal = normal;
-      if (vGlassSheltered < 0.5 && uGlassWetness > 0.003) {
+      ${greenhouse ? `
+      bool slopedGreenhouseGlass = false;
+      if (vGlassSheltered < 0.5 && (uRoofFlow.x > 0.0 || uGlassWetness > 0.003)) {
+        vec3 up = viewMatrix[1].xyz;
+        float upward = dot(up, normal);
+        // Roof panes and vertical glazing share the same material and batch.
+        slopedGreenhouseGlass = abs(upward) > 0.001 && abs(upward) < 0.999999;
+        if (slopedGreenhouseGlass && uRoofFlow.x > 0.0) {
+          float distanceSq = dot(vViewPosition, vViewPosition);
+          if (distanceSq < uRoofFlowFade.y) {
+            // The water is on the outside. Keep its downhill direction when viewed from inside.
+            vec4 runoff = sampleRoofRunoff(up, normal * sign(upward), vViewPosition, distanceSq);
+            glassWater.z = runoff.z * 1.4;
+            glassWater.a = runoff.x * 0.92 + runoff.y * 0.55;
+          }
+        }
+      }` : ''}
+      if (vGlassSheltered < 0.5 && uGlassWetness > 0.003${greenhouse ? ' && !slopedGreenhouseGlass' : ''}) {
         vec3 worldNormal = inverseTransformDirection(normal, viewMatrix);
         float incline = length(worldNormal.xz);
         vec3 tangent = incline > 0.001 ? vec3(worldNormal.z, 0.0, -worldNormal.x) / incline : vec3(1.0, 0.0, 0.0);

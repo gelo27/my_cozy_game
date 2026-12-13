@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { dormerColliderTriangles, emitRoof, roofColliderTriangles, solveRoofShape } from './RoofGeometry';
 import type { RoofDormer } from './RoofDormers';
-import { compileRoofSnow, type RoofSnowAttributes } from './RoofSnow';
+import { compileShingleWeather, type RoofSnowAttributes } from './RoofSnow';
 import {
   createBarkwoodShingleTexture, createSunriseShingleTexture, createMissionTileTexture,
   createBlueSlateTexture, createScallopedRoofTexture, createStandingSeamRoofTexture, createStrawRoofTexture,
@@ -182,7 +182,7 @@ export function getRoofShingleMaterial(style: RoofStyle): THREE.MeshLambertMater
   if (!mat) {
     mat = createRoofSurfaceMaterial({ map: SHINGLE_TEXTURES[style]() });
     mat.name = `RoofShingle_${style}`;
-    mat.onBeforeCompile = compileRoofSnow;
+    mat.onBeforeCompile = compileShingleWeather;
     shingleMaterials.set(style, mat);
   }
   return mat;

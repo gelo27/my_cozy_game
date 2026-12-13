@@ -1,3 +1,5 @@
+import { FishingPose } from '../gameplay/fishing/FishingPose';
+import type { RodState } from '../gameplay/fishing/FishingPose';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
@@ -6,6 +8,8 @@ import { createTool, loadToolModel, type ToolModelId } from './ToolModels';
 import { FarmingMeshGenerator } from '../farming/FarmingMeshGenerator';
 import { BakedLocomotion } from './BakedLocomotion';
 import { applyFaceShader, FaceAnimation } from './FaceAnimation';
+import { CharacterHair } from './CharacterHair';
+import { applyClothingShader, CLOTHING_OVERLAY, loadCharacterClothing, type CharacterClothingId } from './CharacterClothing';
 import type { NpcAtlasRegion, NpcRenderPart } from './NpcAppearance';
 
 export interface AnimationState {
@@ -118,6 +122,7 @@ const SURFACE_SWIM_PITCH = -0.32;
 
 export class CharacterModel {
   public readonly faceAnimation = new FaceAnimation();
+  public readonly hair = new CharacterHair();
   public group: THREE.Group;
   public leanVisualEntity: THREE.Group;
   public squashGroup: THREE.Group;
@@ -125,8 +130,55 @@ export class CharacterModel {
   // Custom Model & Materials
   private customModelGroup: THREE.Group;
   private materials: THREE.Material[] = [];
+  private readonly clothingMaterials = new Map<THREE.MeshLambertMaterial, { map: THREE.Texture; color: THREE.Color }>();
+  private clothingId: CharacterClothingId | null = null;
+  private clothingTexture: THREE.Texture | null = null;
+  private clothingRequest = 0;
+  private readonly skinTone = new THREE.Color(0xb98554);
   private readonly npcParts: NpcRenderPart[] = [];
   private readonly npcAccessories = new Map<string, NpcRenderPart>();
+
+  public get clothing(): CharacterClothingId | null {
+    return this.clothingId;
+  }
+
+  public get skinColor(): string {
+    return `#${this.skinTone.getHexString()}`;
+  }
+
+  public setSkinColor(color: THREE.ColorRepresentation): void {
+    this.skinTone.set(color);
+    if (this.clothingTexture) {
+      for (const material of this.clothingMaterials.keys()) material.color.copy(this.skinTone);
+    }
+  }
+
+  /** Select a shared clothing atlas, or restore the model's original appearance with null. */
+  public async setClothing(id: CharacterClothingId | null): Promise<void> {
+    const request = ++this.clothingRequest;
+    const texture = id === null ? null : await loadCharacterClothing(id);
+    if (request !== this.clothingRequest) return;
+    this.clothingId = id;
+    this.clothingTexture = texture;
+    this.applyClothingMaterials();
+  }
+
+  private applyClothingMaterials(): void {
+    for (const [material, original] of this.clothingMaterials) {
+      material.map = this.clothingTexture ?? original.map;
+      material.color.copy(this.clothingTexture ? this.skinTone : original.color);
+      if (this.clothingTexture) {
+        const defines = material.defines ??= {};
+        if (defines[CLOTHING_OVERLAY] === undefined) {
+          defines[CLOTHING_OVERLAY] = 1;
+          material.needsUpdate = true;
+        }
+      } else if (material.defines?.[CLOTHING_OVERLAY] !== undefined) {
+        delete material.defines[CLOTHING_OVERLAY];
+        material.needsUpdate = true;
+      }
+    }
+  }
 
   public get npcRenderParts(): readonly NpcRenderPart[] {
     return this.npcParts;
@@ -166,6 +218,8 @@ export class CharacterModel {
   private bakedLocomotion: BakedLocomotion | null = null;
   private bakedPoseInterval: number | null = null;
   private bakedPoseRemaining = 0;
+  public restingOnGround = false;
+  private groundRestWeight = 0;
   private mixerPoseUntil = 0;
   /** Clip times (s) where a foot touches down, per gait clip (measured from the clip itself). */
   private readonly footPlants = new Map<LocomotionClip, number[]>();
@@ -181,7 +235,7 @@ export class CharacterModel {
   // Weapon / tool mount attachment pivot
   public weaponPivot: THREE.Group;
   /** Marks the fishing rod's tip (attached while the rod is in hand). */
-  private readonly rodTip = new THREE.Object3D();
+  private fishingPose?: FishingPose;
 
   private currentFacingAngle: number = 0;
 
@@ -392,6 +446,7 @@ export class CharacterModel {
 
     // Swap glTF PBR materials for cheap Lambert ones (keeps texture, vertex colors and tint)
     this.materials = [];
+    this.clothingMaterials.clear();
     cloned.traverse((child) => {
       const mesh = child as THREE.Mesh;
       if (!mesh.isMesh) return;
@@ -405,11 +460,22 @@ export class CharacterModel {
         map: origMat?.map ?? null,
       });
       mesh.material = lambertMat;
+      if (mesh.parent?.name === 'head_mesh' && !lambertMat.map) {
+        this.hair.bind(mesh as THREE.Mesh<THREE.BufferGeometry, THREE.MeshLambertMaterial>);
+      }
       this.materials.push(lambertMat);
       this.waterEffectsProjection?.applyProjectedCaustics(lambertMat);
       const face = mesh.name === 'head_mesh' ? this.faceAnimation.bind(mesh, lambertMat) : undefined;
-      this.npcParts.push({ mesh, face });
+      if (lambertMat.map) {
+        this.clothingMaterials.set(lambertMat, { map: lambertMat.map, color: lambertMat.color.clone() });
+        applyClothingShader(lambertMat);
+      }
+      this.npcParts.push({
+        mesh, face,
+        batchableHook: !this.waterEffectsProjection ? lambertMat.onBeforeCompile : undefined,
+      });
     });
+    this.applyClothingMaterials();
 
     // Attach weapon pivot to the tool hand; tools are modelled in meters, so undo the model scale
     const toolHand = cloned.getObjectByName(TOOL_HAND_BONE);
@@ -1000,20 +1066,8 @@ export class CharacterModel {
       can.rotation.set(0.04, 0, 0);
       this.weaponPivot.add(can);
     } else if (this.activeWeapon === 13) {
-      // Fishing rod: tapered pole held forward and up, with a reel
-      const rod = new THREE.Group();
-      const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.018, 1.5, 6), new THREE.MeshLambertMaterial({ color: 0x8b5a2b }));
-      pole.position.set(0, 0.55, 0.25);
-      pole.rotation.x = 0.75;
-      rod.add(pole);
-      const reel = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.04, 10), new THREE.MeshLambertMaterial({ color: 0x475569 }));
-      reel.rotation.z = Math.PI / 2;
-      reel.position.set(0.03, 0.02, 0.0);
-      rod.add(reel);
-      // The tip of the pole (its top end after the tilt): the fishing line starts here
-      this.rodTip.position.set(0, 0.55 + 0.75 * Math.cos(0.75), 0.25 + 0.75 * Math.sin(0.75));
-      rod.add(this.rodTip);
-      this.weaponPivot.add(rod);
+      this.fishingPose ??= new FishingPose();
+      this.weaponPivot.add(this.fishingPose.mount);
     } else if (this.activeWeapon === 16) {
       // A small wrapped charge, reused through the held-item cache like the other tools
       const charge = new THREE.Group();
@@ -1298,6 +1352,7 @@ export class CharacterModel {
     this.detectFootsteps(state);
     if (this.isRiding) this.applyRidingPose();
     if (state.isSkating || this.skates || state.skateSpin !== undefined) this.updateSkatingPose(dt, state);
+    else if (this.restingOnGround || this.groundRestWeight > 0) this.updateGroundRestPose(dt, state, bakedPoseInterval !== 0);
   }
 
   /** Fires onFootstep each time the playing gait clip passes one of its foot-plant moments. */
@@ -1351,6 +1406,21 @@ export class CharacterModel {
     this.poseLimb('leg_1_left', root, -1.05, 0, 0);
     this.poseLimb('arm_1_right', root, -1.15, 0, 0);
     this.poseLimb('arm_1_left', root, -1.15, 0, 0);
+  }
+
+  private updateGroundRestPose(dt: number, state: AnimationState, applyLimbs: boolean): void {
+    const resting = this.restingOnGround && state.isGrounded && !state.isMoving && !state.isSwimming && !this.oneShot;
+    this.groundRestWeight = THREE.MathUtils.damp(this.groundRestWeight, resting ? 1 : 0, 10, dt);
+    if (this.groundRestWeight < 0.005) this.groundRestWeight = 0;
+    const weight = this.groundRestWeight;
+    this.customModelGroup.position.y = -0.31 * weight;
+    if (!this.rig || !weight || !applyLimbs) return;
+    this.rig.updateMatrixWorld(true);
+    const root = this.group.getWorldQuaternion(CharacterModel._rootQ);
+    this.poseLimb('leg_1_right', root, -1.4 * weight, 0.16 * weight, 0);
+    this.poseLimb('leg_1_left', root, -1.4 * weight, -0.16 * weight, 0);
+    this.poseLimb('arm_1_right', root, -0.48 * weight, 0, 0);
+    this.poseLimb('arm_1_left', root, -0.48 * weight, 0, 0);
   }
 
   /** Apply model-space rotations independent of the rig's bone rolls. */
@@ -1440,11 +1510,28 @@ export class CharacterModel {
     return skates;
   }
 
-  /** The fishing rod's tip in world space; false when the rod is not in hand. */
+  private readonly applyFishingBone = (name: string, rotation: THREE.Quaternion, weight: number) => {
+    const bone = this.rig?.getObjectByName(name);
+    if (!bone) return;
+    let base = this.limbBase.get(bone);
+    if (!base) this.limbBase.set(bone, base = new THREE.Quaternion());
+    if (!this.posedLimbs.has(bone)) base.copy(bone.quaternion);
+    this.posedLimbs.add(bone);
+    bone.quaternion.slerp(rotation, weight);
+  };
+
+  /** Called after locomotion, before the line simulation samples the top guide. */
+  public updateRodTip(dt: number, state: RodState, tension: number, out: THREE.Vector3): boolean {
+    const pose = this.fishingPose;
+    if (!pose || pose.mount.parent !== this.weaponPivot || !this.weaponPivot.visible) return false;
+    pose.update(dt, state, tension, this.group, this.applyFishingBone);
+    return this.getRodTip(out);
+  }
+
   public getRodTip(out: THREE.Vector3): boolean {
-    if (this.rodTip.parent?.parent !== this.weaponPivot || !this.weaponPivot.visible) return false;
-    this.rodTip.updateWorldMatrix(true, false);
-    out.setFromMatrixPosition(this.rodTip.matrixWorld);
+    const pose = this.fishingPose;
+    if (!pose || pose.mount.parent !== this.weaponPivot || !this.weaponPivot.visible) return false;
+    pose.tip.getWorldPosition(out);
     return true;
   }
 
@@ -1455,13 +1542,16 @@ export class CharacterModel {
 
   public applyCausticsProjection(waterEffects: { applyProjectedCaustics: (mat: THREE.Material) => void }): void {
     this.waterEffectsProjection = waterEffects;
-    this.materials.forEach((m) => waterEffects.applyProjectedCaustics(m));
+    this.materials.forEach((material) => {
+      material.customProgramCacheKey = THREE.Material.prototype.customProgramCacheKey;
+      waterEffects.applyProjectedCaustics(material);
+    });
     const head = this.npcParts.find((part) => part.face);
     if (head?.face && head.mesh.material instanceof THREE.MeshLambertMaterial) {
       const material = head.mesh.material;
-      material.customProgramCacheKey = THREE.Material.prototype.customProgramCacheKey;
       applyFaceShader(material, head.face.texture, head.face.frame);
     }
+    for (const material of this.clothingMaterials.keys()) applyClothingShader(material);
   }
 }
 

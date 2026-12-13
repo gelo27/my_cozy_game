@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { shapeFishGeometry } from '../../entities/FishFlockSystem';
+import { fishModel, FISH_SWIM_GLSL } from '../../entities/FishModels';
 import { isMobileDevice, worldSettings } from '../../world/WorldSettings';
 
 /** Which fish bite depends on the water: the farm pond, the far inland lakes, or the open sea. */
@@ -74,6 +74,8 @@ export interface FishAgent {
   patience: number;
   scale: number;
   wag: number;
+  bend: number;
+  thrash: number;
   /** Fades in after spawning, out on clear. */
   alpha: number;
 }
@@ -99,12 +101,14 @@ const _q = new THREE.Quaternion();
 const _s = new THREE.Vector3();
 const _v = new THREE.Vector3();
 const _w = new THREE.Vector3();
-const _fwd = new THREE.Vector3(0, 0, 1);
+const _facing = new THREE.Euler(0, 0, 0, 'YXZ');
 const _color = new THREE.Color();
 
 const MAX_PER_KIND = 24;
 /** Scales every kind's eyesight for the bait. */
 const SIGHT_SCALE = 1.35;
+/** Keep a swimming fish's back upright even when the bait is almost straight above it. */
+const MAX_SWIM_PITCH = Math.PI / 3;
 
 /**
  * The fish of a fishing trip: a few schools of small fish and some bigger loners, spawned around
@@ -218,7 +222,7 @@ export class FishingFish {
   public holdAt(f: FishAgent, pos: THREE.Vector3, dir: THREE.Vector3, thrash: number): void {
     f.pos.copy(pos);
     f.dir.copy(dir).normalize();
-    f.wag += thrash * 0.25;
+    f.thrash = thrash;
     f.vel.set(0, 0, 0);
   }
 
@@ -266,7 +270,11 @@ export class FishingFish {
         }
       } else if (f.alpha < 1) f.alpha = Math.min(1, f.alpha + dt * 1.2);
 
-      if (f.mood === 'hooked') continue; // the fishing system moves it
+      if (f.mood === 'hooked') {
+        f.wag += dt * (5 + f.thrash * 13);
+        f.bend *= Math.exp(-dt * 8);
+        continue; // the fishing system moves it
+      }
       if (f.mood === 'curious' || f.mood === 'nibble') {
         if (!bait.active || f !== this.engaged) {
           this.loseInterest(f, 3);
@@ -297,7 +305,7 @@ export class FishingFish {
             const d = _v.length() || 1;
             _w.copy(bait.pos).addScaledVector(_v.divideScalar(d), 0.1 + f.def.size * 0.45);
             this.steer(f, _w, 0.6, dt, 6);
-            f.dir.lerp(_v.copy(bait.pos).sub(f.pos).normalize(), Math.min(1, dt * 6)).normalize();
+            this.turn(f, _v.copy(bait.pos).sub(f.pos), dt, 6);
             this.nibbleTick += dt;
             res.nibble = Math.max(res.nibble, 0.5 + 0.5 * Math.sin(this.nibbleTick * 11) * Math.sin(this.nibbleTick * 3.3));
             if (f.timer <= 0) {
@@ -337,6 +345,7 @@ export class FishingFish {
       this.scene.remove(mesh);
       mesh.geometry.dispose();
       (mesh.material as THREE.Material).dispose();
+      mesh.dispose();
     }
     this.meshes.clear();
   }
@@ -441,6 +450,8 @@ export class FishingFish {
       patience: 1,
       scale: def.size * (0.85 + Math.random() * 0.3),
       wag: Math.random() * 10,
+      bend: 0,
+      thrash: 0,
       alpha: 0,
     };
     this.fish.push(f);
@@ -476,37 +487,55 @@ export class FishingFish {
     const hi = here.level - 0.12 - f.def.size * 0.1;
     f.pos.y = THREE.MathUtils.clamp(f.pos.y, lo, Math.max(lo, hi));
     const sp = f.vel.length();
-    if (sp > 0.03) {
-      _w.copy(f.vel).divideScalar(sp);
+    const turn = (f.dir.z * f.vel.x - f.dir.x * f.vel.z) / Math.max(sp, 0.03);
+    f.bend += (turn * 0.13 - f.bend) * (1 - Math.exp(-dt * 7));
+    if (sp > 0.03 && f.mood !== 'nibble') {
+      _w.copy(f.vel);
       _w.y *= 0.5;
-      f.dir.lerp(_w, Math.min(1, dt * 4)).normalize();
+      this.turn(f, _w, dt, 4);
     }
-    f.wag += dt * (2 + sp * 9 / Math.max(0.3, f.def.size));
+    f.wag += dt * Math.min(26, 3 + sp * 7 / Math.max(0.3, f.def.size));
+  }
+
+  private turn(f: FishAgent, target: THREE.Vector3, dt: number, rate: number): void {
+    if (target.lengthSq() < 1e-8) return;
+    let yaw = Math.atan2(f.dir.x, f.dir.z);
+    const horizontal = Math.hypot(target.x, target.z);
+    const blend = 1 - Math.exp(-dt * rate);
+    // Keep the last heading on a near-vertical approach. Turn along the shorter arc on reversals.
+    if (horizontal > Math.abs(target.y) * 0.05) {
+      const delta = Math.atan2(target.x, target.z) - yaw;
+      yaw += Math.atan2(Math.sin(delta), Math.cos(delta)) * blend;
+    }
+    const pitch = THREE.MathUtils.lerp(
+      Math.atan2(f.dir.y, Math.hypot(f.dir.x, f.dir.z)),
+      THREE.MathUtils.clamp(Math.atan2(target.y, horizontal), -MAX_SWIM_PITCH, MAX_SWIM_PITCH),
+      blend,
+    );
+    const flat = Math.cos(pitch);
+    f.dir.set(Math.sin(yaw) * flat, Math.sin(pitch), Math.cos(yaw) * flat);
   }
 
   private mesh(def: FishDef): THREE.InstancedMesh {
     let mesh = this.meshes.get(def.id);
     if (mesh) return mesh;
-    const geo = new THREE.BoxGeometry(0.2, 0.4, 1.0, 1, 2, 6);
-    shapeFishGeometry(geo, 1.0);
-    if (def.id === 'fish_catfish' || def.id === 'fish_sturgeon' || def.id === 'fish_pike') geo.scale(1, 0.75, 1);
-    if (def.id === 'fish_moonfish') geo.scale(0.8, 1.6, 0.8);
-    const wag = new THREE.InstancedBufferAttribute(new Float32Array(MAX_PER_KIND), 1);
+    const geo = fishModel(def.id, 1, def.color);
+    const wag = new THREE.InstancedBufferAttribute(new Float32Array(MAX_PER_KIND * 3), 3);
     wag.setUsage(THREE.DynamicDrawUsage);
     geo.setAttribute('aWag', wag);
-    const mat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    const mat = new THREE.MeshLambertMaterial({ vertexColors: true });
     mat.onBeforeCompile = (shader) => {
       shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', '#include <common>\nattribute float aWag;')
+        .replace('#include <common>', '#include <common>\nattribute vec3 aWag;\n' + FISH_SWIM_GLSL)
         .replace(
           '#include <begin_vertex>',
           `#include <begin_vertex>
-  // Tail wag: the back half swings, more towards the tip
-  float tailK = clamp(-position.z - 0.05, 0.0, 1.0);
-  transformed.x += sin(aWag + position.z * 4.0) * tailK * tailK * 0.55 + sin(aWag) * 0.03;`
+  transformed = swimFish(transformed, 1.0, aWag.x, aWag.y, aWag.z);`
         );
     };
     mesh = new THREE.InstancedMesh(geo, mat, MAX_PER_KIND);
+    mesh.name = def.id;
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     mesh.count = 0;
     mesh.frustumCulled = false;
     mesh.castShadow = false;
@@ -524,14 +553,19 @@ export class FishingFish {
       const mesh = this.mesh(f.def);
       if (mesh.count >= MAX_PER_KIND) continue;
       const i = mesh.count++;
-      _q.setFromUnitVectors(_fwd, f.dir);
+      // Resolve yaw and pitch independently so reversing direction cannot roll the fish over.
+      _facing.set(-Math.atan2(f.dir.y, Math.hypot(f.dir.x, f.dir.z)), Math.atan2(f.dir.x, f.dir.z), 0);
+      _q.setFromEuler(_facing);
       const sc = f.scale * Math.max(0.001, f.alpha);
       _s.set(sc, sc, sc);
       _m.compose(f.pos, _q, _s);
       mesh.setMatrixAt(i, _m);
-      (mesh.geometry.getAttribute('aWag') as THREE.InstancedBufferAttribute).setX(i, f.wag);
+      const amplitude = f.mood === 'hooked' ? 0.08 + f.thrash * 0.17
+        : f.mood === 'flee' ? 0.21 : f.mood === 'nibble' ? 0.055
+        : 0.06 + Math.min(0.09, f.vel.length() * 0.07);
+      (mesh.geometry.getAttribute('aWag') as THREE.InstancedBufferAttribute).setXYZ(i, f.wag, amplitude, f.bend);
       const shade = 0.85 + ((i * 37) % 10) * 0.03;
-      _color.setHex(f.def.color).multiplyScalar(shade);
+      _color.setScalar(shade);
       mesh.setColorAt(i, _color);
     }
     for (const mesh of this.meshes.values()) {

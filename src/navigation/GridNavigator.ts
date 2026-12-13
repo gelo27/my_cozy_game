@@ -139,6 +139,7 @@ export class GridNavigator {
   /** Open door leaves are no obstacle for villagers (they walk through them). */
   private readonly solid = (c: RAPIER.Collider): boolean => !NPC_GHOST_COLLIDERS.has(c.handle);
   private readonly ray = new RAPIER.Ray({ x: 0, y: 0, z: 0 }, { x: 0, y: -1, z: 0 });
+  private readonly sightRay = new RAPIER.Ray({ x: 0, y: 0, z: 0 }, { x: 1, y: 0, z: 0 });
   private readonly box: RAPIER.Cuboid;
   private readonly doorClearance: RAPIER.Cylinder;
   private readonly identity = { x: 0, y: 0, z: 0, w: 1 };
@@ -149,8 +150,8 @@ export class GridNavigator {
   /** True when the last findPath stopped early (budget) and returned a partial path. */
   public lastPartial = false;
   /**
-   * With lastPartial: the goal is on another floor and the search ran out of budget before it found
-   * that floor, so no path was returned; calling again continues with a warmer cache.
+   * With lastPartial: the search ran out of samples before returning a usable path.
+   * Calling again continues with a warmer cache.
    */
   public lastSearching = false;
   private sampleLimit = Infinity;
@@ -266,7 +267,7 @@ export class GridNavigator {
    * the goal or the closest reachable point). Empty when no progress is possible.
    */
   public findPath(start: THREE.Vector3, goal: THREE.Vector3, maxNodes = 2500, sampleBudget = 160,
-    doorSearchRadius = DOOR_DETOUR, preciseGoal = false): PathPoint[] {
+    doorSearchRadius = DOOR_DETOUR, preciseGoal = false, aroundEnclosure = false): PathPoint[] {
     if (this.cfg.roads) this.refreshRoadClearance();
     else this.checkRevision();
     this.lastPartial = false;
@@ -274,7 +275,7 @@ export class GridNavigator {
     this.sampleLimit = this.samples + sampleBudget;
     this.sampleWater = !!this.cfg.waterPathHeight;
     try {
-      return this.plan(start, goal, maxNodes, true, doorSearchRadius, preciseGoal);
+      return this.plan(start, goal, maxNodes, true, doorSearchRadius, preciseGoal, aroundEnclosure);
     } finally {
       this.sampleLimit = Infinity;
       this.sampleWater = false;
@@ -282,7 +283,7 @@ export class GridNavigator {
   }
 
   private plan(start: THREE.Vector3, goal: THREE.Vector3, maxNodes: number, useRoads = true,
-    doorSearchRadius = DOOR_DETOUR, preciseGoal = false): PathPoint[] {
+    doorSearchRadius = DOOR_DETOUR, preciseGoal = false, aroundEnclosure = false): PathPoint[] {
     // An agent can stand safely beside the wall while the centre of its grid cell intersects it.
     const startNeedsExact = !this.snap(start.x, start.z, start.y);
     const s = this.routeEndpoint(start, startNeedsExact);
@@ -291,7 +292,7 @@ export class GridNavigator {
       const free = this.nearestWalkable(start, 2);
       if (!free) return [];
       const off = new THREE.Vector3(free.x, free.y, free.z) as PathPoint;
-      return [off, ...this.plan(off, goal, maxNodes, useRoads, doorSearchRadius, preciseGoal)];
+      return [off, ...this.plan(off, goal, maxNodes, useRoads, doorSearchRadius, preciseGoal, aroundEnclosure)];
     }
     let g = this.routeEndpoint(goal, preciseGoal);
     if (!g) g = this.nearestWalkable(goal);
@@ -336,10 +337,14 @@ export class GridNavigator {
 
     const roadPath = useRoads && this.tryRoadPath(s, goalPt);
     if (roadPath) return roadPath;
+    if (aroundEnclosure) {
+      const viaEntrance = this.planAroundEnclosure(start, goalPt, maxNodes, doorSearchRadius);
+      if (viaEntrance) return viaEntrance;
+    }
 
     // 2. A*
     if (this.inspection && useRoads) this.inspection.source = 'grid';
-    const nodes = this.astar(s, g, maxNodes);
+    const nodes = this.astar(s, g, maxNodes, doorSearchRadius);
     if (nodes.length === 0) return [];
 
     // 3. String pulling. Keep the doorway waypoints so agents align before crossing.
@@ -371,6 +376,53 @@ export class GridNavigator {
     }
     if (startNeedsExact && out.length) out[0].precise = true;
     return out;
+  }
+
+  /** For a job behind the long side of a building, head around to the entrance before aiming inside. */
+  private planAroundEnclosure(start: THREE.Vector3, goal: PathPoint, maxNodes: number, radius: number): PathPoint[] | null {
+    const candidates: { outside: PathPoint; inside: PathPoint; distance: number }[] = [];
+    for (const door of this.doors) {
+      if (Math.abs(start.y - door.y) >= 0.8 || Math.abs(goal.y - door.y) >= 0.8) continue;
+      const side = Math.sign((goal.x - door.x) * door.nx + (goal.z - door.z) * door.nz);
+      const startSide = Math.sign((start.x - door.x) * door.nx + (start.z - door.z) * door.nz);
+      // The normal door detour already handles a start on the opposite side of its plane.
+      if (!side || startSide !== side) continue;
+      const outside = this.doorPoint(door, -side);
+      const inside = this.doorPoint(door, side, true);
+      const approach = start.distanceTo(outside);
+      const departure = inside.distanceTo(goal);
+      if (approach <= radius && departure <= radius) candidates.push({ outside, inside, distance: approach + departure });
+    }
+    candidates.sort((a, b) => a.distance - b.distance);
+    for (const { outside, inside } of candidates.slice(0, 4)) {
+      if (!this.sightClear(inside, goal) || this.sightClear(start, inside)) continue;
+      const approach = this.plan(start, outside, maxNodes);
+      if (this.lastPartial) return approach;
+      const entry = approach.at(-1);
+      if (!entry || entry.distanceToSquared(outside) > 0.04) continue;
+
+      if (!this.legsClear(outside.x, outside.z, outside.y, [inside])) continue;
+      const departure = this.plan(inside, goal, maxNodes, false, DOOR_DETOUR, !!goal.precise);
+      if (!departure.length && !this.lastPartial) continue;
+      approach[approach.length - 1] = outside;
+      return [...approach, inside, ...departure];
+    }
+    return null;
+  }
+
+  private sightClear(a: THREE.Vector3, b: THREE.Vector3): boolean {
+    const ray = this.sightRay;
+    const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+    const distance = Math.hypot(dx, dy, dz);
+    if (distance < 0.05) return true;
+    ray.origin.x = a.x;
+    ray.origin.y = a.y + 1;
+    ray.origin.z = a.z;
+    ray.dir.x = dx / distance;
+    ray.dir.y = dy / distance;
+    ray.dir.z = dz / distance;
+    this.samples++;
+    return !this.physics.world.castRay(ray, distance, true, this.flags, undefined, undefined, undefined, this.solid);
   }
 
   private tryRoadPath(start: { x: number; y: number; z: number }, goal: PathPoint): PathPoint[] | null {
@@ -654,7 +706,8 @@ export class GridNavigator {
   }
 
   /** Closest walkable cell in growing rings around p (for unreachable goals). */
-  public nearestWalkable(p: THREE.Vector3, maxRing = 6): { x: number; z: number; y: number } | null {
+  public nearestWalkable(p: THREE.Vector3, maxRing = 6,
+    accepts?: (spot: { x: number; z: number; y: number }) => boolean): { x: number; z: number; y: number } | null {
     this.checkRevision();
     const cx = this.toCell(p.x);
     const cz = this.toCell(p.z);
@@ -663,7 +716,9 @@ export class GridNavigator {
         for (let dx = -r; dx <= r; dx++) {
           if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
           const c = this.sample(cx + dx, cz + dz, p.y);
-          if (c.walkable) return { x: this.toWorld(cx + dx), z: this.toWorld(cz + dz), y: c.y };
+          if (!c.walkable) continue;
+          const spot = { x: this.toWorld(cx + dx), z: this.toWorld(cz + dz), y: c.y };
+          if (!accepts || accepts(spot)) return spot;
         }
       }
     }
@@ -728,13 +783,14 @@ export class GridNavigator {
 
   // ------------------------------------------------------------------ A*
 
-  private astar(s: { x: number; z: number; y: number }, g: { x: number; z: number; y: number }, maxNodes: number): Node[] {
+  private astar(s: { x: number; z: number; y: number }, g: { x: number; z: number; y: number }, maxNodes: number,
+    doorSearchRadius: number): Node[] {
     const gcx = this.toCell(g.x);
     const gcz = this.toCell(g.z);
     const scx = this.toCell(s.x);
     const scz = this.toCell(s.z);
     // Search window: the bounding box of start/goal plus a margin to walk around buildings
-    const margin = 40;
+    const margin = Math.max(40, Math.ceil(doorSearchRadius / this.cfg.cell));
     const minX = Math.min(scx, gcx) - margin, maxX = Math.max(scx, gcx) + margin;
     const minZ = Math.min(scz, gcz) - margin, maxZ = Math.max(scz, gcz) + margin;
 
@@ -825,7 +881,13 @@ export class GridNavigator {
       }
     }
     // Budget spent or goal unreachable: go as close as we got, on the goal's floor if we got there
-    if (bestOnFloor) return bestOnFloor === start ? [] : this.unwind(bestOnFloor);
+    if (bestOnFloor) {
+      if (bestOnFloor !== start) return this.unwind(bestOnFloor);
+      // A wall can keep every sampled cell farther from the goal than the starting point.
+      // Let the next budgeted search use the populated cache to look farther along it.
+      if (coldStop) this.lastSearching = true;
+      return [];
+    }
     // Sample budget spent before the search found a way up (or down) to the goal's floor. From
     // afar, head for the closest node anyway (it nears the house). Close by, that node may be
     // right under / over the goal and lead nowhere: walk nothing yet and let the agent search on

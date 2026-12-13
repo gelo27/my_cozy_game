@@ -1,5 +1,6 @@
 import type { NpcSpeechLanguage } from '../../config/userSettings';
 import type { NpcPhrase } from './NpcStress';
+import type { SpeechProsody } from './physical/articulatory/SpeechProsody';
 import type { IntentKey } from './physical/phonetics/ukrainian';
 
 export const NPC_INTENT_LABELS: Record<IntentKey, string> = {
@@ -29,6 +30,19 @@ const DEFAULT_INTENTS: Record<NpcPhrase, IntentKey> = {
   follow: 'joyful',
   wait: 'tender',
   thanks: 'tender',
+};
+
+export const UK_CHIPMUNK_PROSODY: Readonly<Partial<Record<NpcPhrase, SpeechProsody>>> = {
+  wait: [ // Я тут зачека́ю.
+    { vowels: { scale: 0.73 } },
+    { focus: true, vowels: { scale: 0.87 }, gapAfter: 0.54 },
+    { vowels: { unstressed: 0.72, stressed: 0.86, phraseFinal: 0.71 } },
+  ],
+  follow: [ // Я за тобо́ю!
+    { vowels: { scale: 0.71 } },
+    { vowels: { scale: 0.71 } },
+    { focus: true, vowels: { unstressed: 0.77, stressed: 0.93, phraseFinal: 0.76 } },
+  ],
 };
 
 export interface NpcDelivery {

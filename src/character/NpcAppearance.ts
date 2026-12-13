@@ -11,4 +11,5 @@ export interface NpcRenderPart {
   readonly mesh: THREE.Mesh;
   atlas?: NpcAtlasRegion;
   face?: FaceRenderData;
+  batchableHook?: THREE.Material['onBeforeCompile'];
 }

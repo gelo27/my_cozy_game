@@ -1,3 +1,4 @@
+import { renderGull, type GullCall } from './GullSynth';
 import * as THREE from 'three';
 import { audioEngine } from './AudioEngine';
 import { WORLD_HALF } from '../world/WorldSettings';
@@ -53,6 +54,9 @@ interface SurfVoice {
 }
 
 interface GullTrack {
+  mew?: AudioBuffer;
+  laugh?: AudioBuffer;
+  reply?: AudioBuffer;
   input: GainNode;
   level: GainNode;
   muffle: BiquadFilterNode;
@@ -473,7 +477,7 @@ export class CoastAudio {
       const g: GullTrack = {
         input, level, muffle, panner,
         next: ctx.currentTime + 1 + Math.random() * 6 + i * 2,
-        centre: new THREE.Vector3(), radius: 0, phase: Math.random() * Math.PI * 2, pitch: 0.88 + Math.random() * 0.25,
+        centre: new THREE.Vector3(), radius: 0, phase: Math.random() * Math.PI * 2, pitch: 0.95 + Math.random() * 0.10,
       };
       this.placeGull(g, waterLevel);
       tracks.push(g);
@@ -489,76 +493,40 @@ export class CoastAudio {
     g.radius = 4 + Math.random() * 9;
   }
 
-  /** One gull's phrase: a few "kee-ow" mews, sometimes a laughing run. Returns its length (s). */
+  /** A long call with a rhythmic run, or an isolated cry between runs. */
   private gullCall(ctx: AudioContext, g: GullTrack, t0: number): number {
     const R = Math.random;
-    const osc = ctx.createOscillator();
-    osc.type = 'sawtooth';
-    const osc2 = ctx.createOscillator();
-    osc2.type = 'square';
-    const o2g = ctx.createGain();
-    o2g.gain.value = 0.25;
-    // A buzzy throat: fast vibrato on both oscillators
-    const vib = ctx.createOscillator();
-    vib.frequency.value = 28 + R() * 14;
-    const vg = ctx.createGain();
-    vg.gain.value = 40;
-    vib.connect(vg);
-    vg.connect(osc.frequency);
-    vg.connect(osc2.frequency);
-    const band = ctx.createBiquadFilter();
-    band.type = 'bandpass';
-    band.frequency.value = 1900 * g.pitch;
-    band.Q.value = 1.3;
-    const amp = ctx.createGain();
-    amp.gain.value = 0;
-    osc.connect(band);
-    osc2.connect(o2g).connect(band);
-    band.connect(amp).connect(g.input);
-
-    const p = g.pitch;
-    let t = t0;
-    const note = (dur: number, f0: number, fPeak: number, f1: number, vol: number) => {
-      for (const [o, m] of [[osc, 1], [osc2, 0.5]] as const) {
-        o.frequency.setValueAtTime(f0 * m, t);
-        o.frequency.linearRampToValueAtTime(fPeak * m, t + dur * 0.3);
-        o.frequency.exponentialRampToValueAtTime(f1 * m, t + dur);
-      }
-      amp.gain.setValueAtTime(0.0001, t);
-      amp.gain.linearRampToValueAtTime(vol, t + dur * 0.12);
-      amp.gain.linearRampToValueAtTime(vol * 0.8, t + dur * 0.6);
-      amp.gain.linearRampToValueAtTime(0.0001, t + dur);
+    const pitch = g.pitch * (0.98 + R() * 0.04);
+    let end = t0;
+    const play = (kind: GullCall, gap: number, rate: number, gain: number) => {
+      const buffer = g[kind] ??= renderGull(ctx, kind);
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.playbackRate.value = pitch * rate;
+      source.connect(g.input);
+      const t = end + gap;
+      g.input.gain.setValueAtTime(gain, t);
+      source.start(t);
+      end = t + buffer.duration / (pitch * rate);
     };
-    if (R() < 0.3) {
-      // Laughing run: short notes, falling
-      const n = 4 + Math.floor(R() * 5);
-      for (let i = 0; i < n; i++) {
-        const f = (1250 - i * 45) * p;
-        note(0.11 + R() * 0.04, f * 0.85, f * 1.08, f * 0.8, 0.05);
-        t += 0.17 + R() * 0.05;
-      }
+
+    const phrase = R();
+    if (phrase < 0.4) {
+      play('reply', 0, 1, 0.022);
+      if (R() < 0.28) play('reply', 0.32 + R() * 0.5, 0.96, 0.016);
     } else {
-      // Long mews: "kee-ow", with pauses
-      const n = 1 + Math.floor(R() * 3);
-      for (let i = 0; i < n; i++) {
-        const dur = 0.32 + R() * 0.22;
-        note(dur, 950 * p, 1500 * p, 700 * p, 0.06);
-        t += dur + 0.25 + R() * 0.45;
+      play('mew', 0, 1, 0.026);
+      if (phrase > 0.7) {
+        const count = 7 + Math.floor(R() * 5);
+        const gap = 0.098 + R() * 0.024;
+        for (let i = 0; i < count; i++) {
+          const last = i === count - 1;
+          const pause = i === 0 ? 0.055 : gap + (last ? 0.11 : 0) + R() * 0.015;
+          const rate = 0.98 + 0.04 * i / count + R() * 0.025;
+          play('laugh', pause, rate, 0.021 + R() * 0.004);
+        }
       }
     }
-    const end = t + 0.1;
-    osc.start(t0);
-    osc2.start(t0);
-    vib.start(t0);
-    osc.stop(end);
-    osc2.stop(end);
-    vib.stop(end);
-    osc.onended = () => {
-      amp.disconnect();
-      band.disconnect();
-      vg.disconnect();
-      o2g.disconnect();
-    };
     return end - t0;
   }
 

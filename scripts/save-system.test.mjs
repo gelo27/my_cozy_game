@@ -9,6 +9,7 @@ const starter = JSON.parse(await readFile(new URL('../public/worlds/default.worl
 const noop = () => {};
 let server;
 let SaveSystem;
+let CognitiveCore;
 let generatedRockModule;
 let bridgeTypes;
 let buildBridge;
@@ -34,6 +35,7 @@ before(async () => {
     server: { middlewareMode: true, watch: null, ws: false },
   });
   ({ SaveSystem } = await server.ssrLoadModule('/src/world/SaveSystem.ts'));
+  ({ CognitiveCore } = await server.ssrLoadModule('/src/npc/cognition/CognitiveCore.ts'));
   generatedRockModule = await server.ssrLoadModule('/src/world/GeneratedRocks.ts');
   bridgeTypes = await server.ssrLoadModule('/src/world/BridgeTypes.ts');
   ({ buildBridge } = await server.ssrLoadModule('/src/world/BridgeGeometry.ts'));
@@ -491,6 +493,84 @@ test('loads a legacy slot and rejects invalid save data before mutating the worl
   assert.deepEqual(world.character.getPosition().toArray(), [
     legacy.player[0], legacy.player[1] + 0.3, legacy.player[2],
   ]);
+});
+
+test('world slots preserve versioned worker cognition and accept older workers without it', (t) => {
+  const { slots, world, saves } = setup(t);
+  slots.set('cozyfarm.save.starter', JSON.stringify(starter));
+  assert.equal(saves.load('starter'), true);
+  const core = new CognitiveCore(3);
+  const worker = { slot: 3, role: 'all', food: 61, energy: 72, jobsDone: 1, pos: [1, 2, 3], home: [1, 2, 3], asleep: false, bed: null };
+  core.advance(2, 'work');
+  core.outcome('work', 0.8, { x: 1, y: 2, z: 3 }, 55);
+  const cognition = core.serialize();
+  let loaded;
+  world.gameplay.workers = {
+    serialize: () => [{ ...worker, cognition }],
+    deserialize: (value) => { [loaded] = value; },
+  };
+  assert.equal(saves.save('cognition'), true);
+  assert.equal(saves.load('cognition'), true);
+  assert.deepEqual(loaded.cognition, cognition);
+  const restored = new CognitiveCore(loaded.slot);
+  assert.equal(restored.restore(loaded.cognition), true);
+  assert.equal(restored.memory.recent()[0].target, 55);
+
+  const save = JSON.parse(slots.get('cozyfarm.save.cognition'));
+  for (const version of [2, 3]) {
+    slots.set('cozyfarm.save.older-worker', JSON.stringify({ ...save, version, workers: [worker] }));
+    assert.equal(saves.load('older-worker'), true);
+    assert.equal(loaded.cognition, undefined);
+    assert.equal(loaded.food, 61);
+  }
+  slots.set('cozyfarm.save.corrupt-cognition', JSON.stringify({
+    ...save, workers: [{ ...worker, cognition: { ...cognition, memory: { ...cognition.memory, facts: 'ABCD' } } }],
+  }));
+  assert.equal(saves.load('corrupt-cognition'), false);
+});
+
+test('world slots serialize, validate and restore versioned NPC commitments', (t) => {
+  const { slots, world, saves } = setup(t);
+  slots.set('cozyfarm.save.starter', JSON.stringify(starter));
+  assert.equal(saves.load('starter'), true);
+  const worker = { slot: 3, role: 'all', food: 61, energy: 72, jobsDone: 0, pos: [1, 2, 3],
+    home: [1, 2, 3], asleep: false, bed: null, snack: true, trust: [[4, -8]] };
+  const commitment = {
+    id: 1, due: 2040, deadline: 2220, state: 'running', completed: [3],
+    participants: [{ slot: 3, position: [1, 2, 3] }, { slot: 4, position: [2, 2, 3] }],
+  };
+  const agreements = { version: 1, nextId: 2, records: [commitment] };
+  let loaded;
+  world.gameplay.workers = {
+    agreements: { serialize: () => agreements, restore: () => { loaded = undefined; } },
+    serialize: () => [worker, { ...worker, slot: 4, snack: undefined, trust: [] }],
+    deserialize: (_workers, data) => { loaded = data; },
+  };
+  assert.equal(saves.save('promises'), true);
+  const save = JSON.parse(slots.get('cozyfarm.save.promises'));
+  assert.deepEqual(save.workerAgreements, agreements);
+  assert.deepEqual(save.workers[0].trust, [[4, -8]]);
+  assert.equal(save.workers[0].snack, true);
+  slots.set('cozyfarm.save.corrupt-trust', JSON.stringify({
+    ...save, workers: [{ ...worker, trust: [[4, -8], [4, 20]] }, save.workers[1]],
+  }));
+  assert.equal(saves.load('corrupt-trust'), false);
+  assert.equal(saves.load('promises'), true);
+  assert.deepEqual(loaded, agreements);
+
+  const duplicate = { ...commitment, id: 2 };
+  const incompatible = [
+    { ...agreements, version: 2 },
+    { ...agreements, records: [{ ...commitment, completed: [5] }] },
+    { ...agreements, nextId: 3, records: [commitment, duplicate] },
+  ];
+  for (const workerAgreements of incompatible) {
+    slots.set('cozyfarm.save.corrupt-promises', JSON.stringify({ ...save, workerAgreements }));
+    assert.equal(saves.load('corrupt-promises'), false);
+  }
+  slots.set('cozyfarm.save.old-promises', JSON.stringify({ ...save, version: 2, workerAgreements: undefined }));
+  assert.equal(saves.load('old-promises'), true);
+  assert.equal(loaded, undefined);
 });
 
 test('checks cancellation again after decoding the starter world', async (t) => {

@@ -38,7 +38,7 @@ export const ActionPrompt: React.FC<ActionPromptProps> = ({ text, canAct, hold, 
 
   return (
     <div className="fixed bottom-60 sm:bottom-24 touch:sm:bottom-16 left-1/2 -translate-x-1/2 z-40 pointer-events-none select-none">
-      <div className="flex items-center gap-2.5 pl-1.5 pr-4 py-1.5 bg-black/60 backdrop-blur-sm rounded-xl shadow-lg text-white">
+      <div className="flex items-center gap-2.5 pl-1.5 pr-4 py-1.5 bg-black/75 rounded-xl shadow-lg text-white">
         {canAct ? (
           <span className="flex items-center gap-1">
             <span className="relative">

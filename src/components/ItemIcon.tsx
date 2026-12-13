@@ -1,37 +1,40 @@
 import React from 'react';
-import { Gem, Shovel } from 'lucide-react';
-import { InventoryItem, getItemEmoji, isPreciousOreItem } from '../inventory/types/InventoryTypes';
+import type { InventoryItem } from '../inventory/types/InventoryTypes';
+import atlasUrl from '../inventory/inventory-icons.png?url';
 
-/**
- * Item glyph for slots and tooltips. Emoji for most items; the shovel draws a vector icon because
- * its emoji (🪏, Unicode 13) is missing from older system fonts such as Windows 10.
- */
+const COLUMNS = 8;
+const ROWS = 8;
+
+// Row-major order of the cells in inventory-icons.png.
+const tiles = [
+  'watering_can', 'axe', 'pickaxe', 'shovel', 'fishing_rod', 'slingshot', 'dynamite', 'backpack',
+  'wheat_seed', 'carrot_seed', 'tomato_seed', 'strawberry_seed', 'cabbage_seed', 'corn_seed', 'sunflower_seed', 'eggplant_seed',
+  'pumpkin_seed', 'apple_sapling', 'tulip_purple', 'tulip_white', 'tulip_yellow', 'tulip_red', 'pine_cone', 'acorn',
+  'decorative_bush', 'bush_sapling', 'apple', 'crate', 'wood', 'stone', 'iron_ore', 'copper_ore',
+  'gold_ore', 'silver_ore', 'crystal', 'gem_ruby', 'sand', 'shell', 'pearl', 'cave_mushroom',
+  'fish_carp', 'fish_perch', 'fish_catfish', 'fish_golden', 'fish_trout', 'fish_pike', 'fish_sturgeon', 'fish_mackerel',
+  'fish_seabass', 'fish_tuna', 'fish_moonfish', 'flour', 'dish_bread', 'dish_salad', 'dish_soup', 'dish_grilled_fish',
+  'dish_fish_stew', 'dish_mushroom_stew', 'dish_seafood_platter', 'pet_treat', 'coins', 'parcel',
+];
+
+const tileById = new Map(tiles.map((id, index) => [id, index]));
+
 export const ItemIcon: React.FC<{ item?: InventoryItem | null }> = ({ item }) => {
-  if (item?.id === 'shovel') return <Shovel className="w-[1.1em] h-[1.1em] text-[#8b5a2b]" strokeWidth={2.4} />;
-  if (item && isPreciousOreItem(item.id)) {
-    return <Gem className="w-[1.1em] h-[1.1em]" fill={item.color} stroke={item.id === 'gold_ore' ? '#8e4c0e' : '#4b6485'} strokeWidth={1.8} />;
-  }
-  // Pine cone: there is no emoji for it (🌲 is already the wood), so a small drawn one
-  if (item?.id === 'pine_cone') {
-    return (
-      <svg viewBox="0 0 24 24" className="w-[1.1em] h-[1.1em]" aria-hidden>
-        <path d="M12 2c1.2 0 2 .8 2 1.6V4" stroke="#4f7a32" strokeWidth="1.8" fill="none" strokeLinecap="round" />
-        <path d="M12 4c4 0 6.5 5 6.5 9.5S15.5 22 12 22s-6.5-4-6.5-8.5S8 4 12 4z" fill="#8a5a2e" />
-        <path d="M7 10.5l5 3 5-3M6.2 14.5l5.8 3 5.8-3M8.5 7.5l3.5 2 3.5-2" stroke="#d9a35e" strokeWidth="1.3" fill="none" strokeLinejoin="round" />
-      </svg>
-    );
-  }
-  // Tulips: one emoji for all four, the petal colour as a dot in the corner
-  if (item?.id.startsWith('tulip_')) {
-    return (
-      <span className="relative inline-block leading-none">
-        🌷
-        <span
-          className="absolute -bottom-[0.05em] -right-[0.15em] w-[0.42em] h-[0.42em] rounded-full border border-white/80 shadow-sm"
-          style={{ background: item.color }}
-        />
-      </span>
-    );
-  }
-  return <>{getItemEmoji(item)}</>;
+  const id = item?.id.startsWith('crate_') ? 'crate' : item?.id ?? 'backpack';
+  const tile = tileById.get(id) ?? tileById.get('parcel')!;
+  const column = tile % COLUMNS;
+  const row = Math.floor(tile / COLUMNS);
+
+  return (
+    <span
+      aria-hidden="true"
+      className="inline-block w-[1.35em] h-[1.35em] shrink-0 align-middle"
+      style={{
+        backgroundImage: `url("${atlasUrl}")`,
+        backgroundRepeat: 'no-repeat',
+        backgroundSize: `${COLUMNS * 100}% ${ROWS * 100}%`,
+        backgroundPosition: `${column * 100 / (COLUMNS - 1)}% ${row * 100 / (ROWS - 1)}%`,
+      }}
+    />
+  );
 };

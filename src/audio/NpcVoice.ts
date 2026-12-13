@@ -1,3 +1,4 @@
+import type { DialogueDelivery } from './voices/DialogueProsody';
 import { audioEngine, type SoundPos } from './AudioEngine';
 import { userSettings, type NpcSpeechLanguage, type NpcVoiceStyle } from '../config/userSettings';
 import { getLang, type Lang } from '../i18n/i18n';
@@ -10,7 +11,7 @@ import { defaultStressText, getStressOverride, loadSynthesizedVoice, type NpcPhr
 import type { NpcSongId } from './voices/npcSongs';
 import type { SpeechViseme, VisemeCue } from './voices/SpeechViseme';
 import { singingPoseAt, type SingingExpressionCue } from './voices/SingingExpression';
-import type { RenderedStudioVoice } from './voices/physical/renderStudioVoice';
+import type { LyricCue, RenderedStudioVoice } from './voices/physical/renderStudioVoice';
 import type { FaceAnimation, SpeakingMood } from '../character/FaceAnimation';
 
 export { NPC_PHRASES };
@@ -43,6 +44,9 @@ interface Voice {
 interface SingingVoice extends Voice {
   position: SoundPos;
   onStop: () => void;
+  lyrics?: readonly LyricCue[];
+  startedAt?: number;
+  subtitle?: Subtitle;
 }
 
 const SONG_RADIUS = 18;
@@ -113,20 +117,89 @@ export class NpcVoice {
   private nextAmbient = 0;
   private line: Subtitle | null = null;
   private subtitleTimer?: number;
+  private dialogueVoice: Voice | null = null;
+  private renderingDialogue = false;
+  private pendingDialogue: (() => void) | null = null;
+  private dialogueSubtitle: Subtitle | null = null;
   private readonly listeners = new Set<() => void>();
 
-  public readonly getSubtitle = (): Subtitle | null => this.line;
+  public readonly getSubtitle = (): Subtitle | null => this.line ?? this.song?.subtitle ?? null;
   public readonly subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   };
 
   public get ambientReady(): boolean {
-    return !this.song && performance.now() >= this.nextAmbient && this.line === null;
+    return performance.now() >= this.nextAmbient && this.readyForCrewLine;
+  }
+
+  public get readyForCrewLine(): boolean {
+    return !this.song && !this.dialogueVoice && !this.renderingDialogue && this.line === null;
   }
 
   public canGreet(speaker: Speaker, day: number): boolean {
     return this.greetedDay.get(speaker) !== day;
+  }
+
+  public stopDialogue(): void {
+    this.pendingDialogue = null;
+    if (this.dialogueVoice) this.stop(this.dialogueVoice);
+    this.dialogueVoice = null;
+    if (this.dialogueSubtitle && this.line === this.dialogueSubtitle) this.clearSubtitle();
+    this.dialogueSubtitle = null;
+  }
+
+  /** Local dynamic speech shares the same positional mixer and voice cap as fixed barks. */
+  public async speakDialogue(speaker: Speaker, text: string, lang: Lang, pos: SoundPos, listener: SoundPos,
+    mood: SpeakingMood, delivery: DialogueDelivery, direct: boolean, subtitleText = text, continuation = false): Promise<void> {
+    const radius = direct ? 12 : 8;
+    if (!text || document.hidden || this.song || (!direct && !(continuation ? this.readyForCrewLine : this.ambientReady)) ||
+        (pos.x - listener.x) ** 2 + (pos.y - listener.y) ** 2 + (pos.z - listener.z) ** 2 >= radius ** 2) return;
+    if (direct) this.stopDialogue();
+    this.setListenerEyes(listener);
+    this.nextAmbient = Math.max(this.nextAmbient, performance.now() + 4500);
+    if (!direct) {
+      this.dialogueSubtitle = this.line = { name: speaker.name, text: subtitleText };
+      this.publish();
+      this.scheduleSubtitleClear(Math.max(2, subtitleText.length / 18));
+    }
+    const ctx = audioEngine.context;
+    if (!ctx || !audioEngine.canPlayVoice) return;
+    if (this.renderingDialogue) {
+      if (direct) this.pendingDialogue = () => {
+        void this.speakDialogue(speaker, text, lang, pos, listener, mood, delivery, direct, subtitleText, continuation);
+      };
+      return;
+    }
+    const cheap = this.mobile || userSettings.graphicsQuality === 'performance';
+    if (direct) for (const voice of this.playing) this.stop(voice);
+    if (this.playing.size >= (cheap ? 1 : 2)) return;
+    const voice: Voice = { speaker, priority: direct };
+    this.dialogueVoice = voice;
+    this.playing.add(voice);
+    this.renderingDialogue = true;
+    try {
+      const { renderStudioVoice } = await import('./voices/physical/renderStudioVoice');
+      const rendered = await renderStudioVoice(text, lang, true, { dialogue: delivery });
+      if (this.dialogueVoice !== voice || !this.playing.has(voice) || !rendered || document.hidden || !audioEngine.canPlayVoice) return;
+      if (this.startVoice(voice, ctx, rendered.buffer, {
+        offset: 0, duration: rendered.buffer.duration, rate: 1, mood, visemes: rendered.visemes,
+        position: { x: pos.x, y: pos.y + 0.45, z: pos.z }, radius, cheap,
+      }) && this.dialogueSubtitle && this.line === this.dialogueSubtitle) {
+        this.scheduleSubtitleClear(rendered.buffer.duration);
+      }
+    } catch {
+      // The choice and subtitle already exist when synthesis is unavailable.
+    } finally {
+      this.renderingDialogue = false;
+      if (this.dialogueVoice === voice && !voice.source) {
+        this.stop(voice);
+        this.dialogueVoice = null;
+      }
+      const pending = this.pendingDialogue;
+      this.pendingDialogue = null;
+      pending?.();
+    }
   }
 
   public greet(speaker: Speaker, pos: SoundPos, listener: SoundPos, day: number, hour: number, direct = false): boolean {
@@ -193,6 +266,8 @@ export class NpcVoice {
     const rendered = await rendering;
     if (!rendered && this.songBuffers.get(id) === rendering) this.songBuffers.delete(id);
     if (this.song !== voice) return true;
+    voice.lyrics = rendered?.lyrics;
+    voice.startedAt = ctx.currentTime;
     if (rendered && audioEngine.canPlayVoice && this.startVoice(voice, ctx, rendered.buffer, {
       offset: 0, duration: rendered.buffer.duration, rate: 1, mood: 'happy',
       visemes: rendered.visemes, songExpressions: rendered.songExpressions,
@@ -213,6 +288,15 @@ export class NpcVoice {
     const pos = this.song?.position;
     if (pos && (pos.x - listener.x) ** 2 + (pos.y - listener.y) ** 2 + (pos.z - listener.z) ** 2 >= SONG_RADIUS ** 2) {
       this.stopSong();
+    }
+    const song = this.song;
+    if (song?.lyrics && song.source && song.startedAt !== undefined && song.speaker) {
+      const time = song.source.context.currentTime - song.startedAt;
+      const text = song.lyrics.find(cue => cue.start <= time && time < cue.end)?.text;
+      if (text !== song.subtitle?.text) {
+        song.subtitle = text ? { name: song.speaker.name, text } : undefined;
+        this.publish();
+      }
     }
   }
 
@@ -314,8 +398,10 @@ export class NpcVoice {
     if (this.song === voice) {
       const song = this.song;
       this.song = null;
+      if (song.subtitle) this.publish();
       song.onStop();
     }
+    if (this.dialogueVoice === voice) this.dialogueVoice = null;
   }
 
   private scheduleSubtitleClear(duration: number): void {
@@ -335,6 +421,7 @@ export class NpcVoice {
   }
 
   public clear(): void {
+    this.stopDialogue();
     this.stopSong();
     for (const voice of this.playing) this.stop(voice);
     this.clearSubtitle();

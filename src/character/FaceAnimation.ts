@@ -45,8 +45,9 @@ const BASE_BAND = atlasBand(0, 0, HEIGHT, MOODS.length + 1);
 const EYE_BAND = atlasBand(BASE_BAND.end, 20, 43, EYE_TILE_COUNT);
 const BROW_BAND = atlasBand(EYE_BAND.end, 2, 27, BROW_TILE_COUNT);
 const MOUTH_BAND = atlasBand(BROW_BAND.end, 52, 26, CLOSED_MOUTH + 1, 32, 54, 8);
+const EXPRESSION_BAND = atlasBand(MOUTH_BAND.end, 0, HEIGHT, MOODS.length);
 const ATLAS_WIDTH = COLUMNS * STRIDE;
-const ATLAS_HEIGHT = THREE.MathUtils.ceilPowerOfTwo(MOUTH_BAND.end);
+const ATLAS_HEIGHT = THREE.MathUtils.ceilPowerOfTwo(EXPRESSION_BAND.end);
 const FACE_RECT = new THREE.Vector4(FACE_X, FACE_Y, FACE_WIDTH, FACE_HEIGHT).divideScalar(SOURCE_SIZE);
 const DETAIL_DISTANCE_SQ = 12 * 12;
 const DARK = '#141110';
@@ -286,12 +287,16 @@ function faceAtlas(map: THREE.Texture): THREE.CanvasTexture | null {
     ctx.restore();
   };
   MOODS.forEach((mood, index) => {
-    write(BASE_BAND, index, () => {
-      ctx.drawImage(patch, 0, 0);
+    const drawExpression = () => {
       drawBrows(ctx, mood);
       drawEyes(ctx, mood, 0);
       drawMouth(ctx, mood, 0);
+    };
+    write(BASE_BAND, index, () => {
+      ctx.drawImage(patch, 0, 0);
+      drawExpression();
     });
+    write(EXPRESSION_BAND, index, drawExpression);
     write(BROW_BAND, index, () => drawBrows(ctx, mood));
     write(MOUTH_BAND, index, () => drawMouth(ctx, mood, 0));
     if (mood === 'asleep') return;
@@ -403,8 +408,14 @@ vec2 baseDy = (faceDyPx * baseGradScale) / faceAtlasSize;
 vec2 detailDx = (faceDxPx * detailGradScale) / faceAtlasSize;
 vec2 detailDy = (faceDyPx * detailGradScale) / faceAtlasSize;
 if (all(greaterThanEqual(faceUv, vec2(0.0))) && all(lessThanEqual(faceUv, vec2(1.0)))) {
+  #ifdef CHARACTER_CLOTHING_OVERLAY
+  if (vCharacterFaceFrame.w < ${(SKIN_TILE - 0.5).toFixed(1)})
+    diffuseColor.rgb = blendCharacterFace(diffuseColor.rgb,
+      sampleCharacterFace(facePixel, baseDx, baseDy, vCharacterFaceFrame.w, ${band(EXPRESSION_BAND)}, ${COLUMNS}.0));
+  #else
   diffuseColor.rgb = blendCharacterFace(diffuseColor.rgb,
     sampleCharacterFace(facePixel, baseDx, baseDy, vCharacterFaceFrame.w, ${band(BASE_BAND)}, ${COLUMNS}.0));
+  #endif
   if (vCharacterFaceFrame.w > ${(SKIN_TILE - 0.5).toFixed(1)}) {
     float songMotion = floor((vCharacterFaceFrame.y + 0.5) / ${BROW_TILE_COUNT}.0);
     float brow = floor(vCharacterFaceFrame.y - songMotion * ${BROW_TILE_COUNT}.0 + 0.5);
