@@ -1,4 +1,4 @@
-"""Encode 24 kHz mono int16 PCM from stdin with LAME (40 kb/s)."""
+"""Encode 24 kHz mono int16 PCM from stdin with LAME (optional kb/s, default 40)."""
 import ctypes as c
 from ctypes.util import find_library
 import os
@@ -28,7 +28,7 @@ def encode(pcm):
         raise RuntimeError("LAME initialization failed")
     try:
         config = dict(in_samplerate=24000, out_samplerate=24000, num_channels=1, mode=3,
-                      VBR=3, VBR_mean_bitrate_kbps=40, quality=2, bWriteVbrTag=1)
+                      VBR=3, VBR_mean_bitrate_kbps=int(sys.argv[2]) if len(sys.argv) > 2 else 40, quality=2, bWriteVbrTag=1)
         for option, value in config.items():
             setter = getattr(lame, "lame_set_" + option)
             setter.argtypes = [c.c_void_p, c.c_int]

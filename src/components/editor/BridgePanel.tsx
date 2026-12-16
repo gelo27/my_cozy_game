@@ -1,8 +1,9 @@
 import { Crosshair, Plus, Trash2 } from 'lucide-react';
+import { useSyncExternalStore } from 'react';
 import { Vector3 } from 'three';
 import { CHARACTER_CONFIG } from '../../config/constants';
 import type { GameEngine } from '../../engine/GameEngine';
-import { BRIDGE_RANGES, MAX_BRIDGES, MAX_BRIDGE_SPAN, MAX_BRIDGE_SUPPORTS, MIN_BRIDGE_SPAN, PIER_PLATFORM_DEFAULTS, PIER_PLATFORM_RANGES, PIER_WIDTH_RANGE, bridgeMaxSlope, bridgeSpan } from '../../world/BridgeTypes';
+import { BRIDGE_RANGES, MAX_BRIDGES, MAX_BRIDGE_SPAN, MAX_BRIDGE_SUPPORTS, PIER_PLATFORM_DEFAULTS, PIER_PLATFORM_RANGES, PIER_WIDTH_RANGE, bridgeMaxSlope, bridgeMinSpan, bridgeSpan } from '../../world/BridgeTypes';
 import { chip, NumberField, Section, Slider } from './EditorWidgets';
 
 const metres = (value: number) => `${value.toFixed(2)} м`;
@@ -12,18 +13,30 @@ const fields = [
   ['thickness', 'Товщина настилу'],
   ['railHeight', 'Висота перил'],
 ] as const;
+const placementHints = {
+  slope: 'Ухил завеликий. Відведи курсор далі від початку.',
+  overlap: 'Тут уже є настил. Вибери інший напрямок або край.',
+  bounds: 'Вибери місце в межах світу.',
+  angle: 'Звідси пандус не поміститься. Посунь кінець уздовж краю або вибери інший край.',
+};
 
 export function BridgePanel({ engine }: { engine: GameEngine }) {
   const editor = engine.world!.editor;
   const tool = editor.bridges;
+  useSyncExternalStore(tool.subscribe, tool.getRevision);
   const draft = tool.draft;
+  const spanHint = `Вибери кінець на відстані ${bridgeMinSpan(draft.kind)}–${MAX_BRIDGE_SPAN} м.`;
   const isPier = tool.isPier;
+  const isRamp = tool.isRamp;
+  const straight = isPier || isRamp;
   const platform = draft.platform;
   const list = tool.list;
+  const hasPier = list.some((item) => item.kind === 'pier');
   const definition = tool.definition;
   const slope = definition ? bridgeMaxSlope(definition) : null;
   const maxSlope = CHARACTER_CONFIG.MAX_WALKABLE_SLOPE_DEG;
   const selected = list.find(({ id }) => id === tool.selected);
+  const working = !!selected || !!tool.picking || tool.edited;
   const focus = () => {
     const { a, b } = definition ?? selected!;
     editor.focusOn(new Vector3((a.x + b.x) / 2, (a.y + b.y) / 2 + draft.rise, (a.z + b.z) / 2));
@@ -31,17 +44,22 @@ export function BridgePanel({ engine }: { engine: GameEngine }) {
 
   return (
     <>
-      <Section title="Мости й причали">
+      <Section title="Мости, причали й пандуси">
         <div className="flex flex-wrap gap-1">
-          <button type="button" className={chip(!isPier && !tool.selected && !draft.a)} onClick={() => tool.start()}>
-            <Plus size={13} /> Новий міст
-          </button>
-          <button type="button" className={chip(isPier && !tool.selected && !draft.a)} onClick={() => tool.start('pier')}>
+          <button type="button" className={chip(isPier && tool.quickBuild)} onClick={() => tool.start('pier')}>
             <Plus size={13} /> Новий причал
           </button>
-          {list.some((item) => item.kind === 'pier') && list.length < MAX_BRIDGES && (
+          <button type="button" className={`${chip(isRamp && tool.quickBuild)} disabled:opacity-40`}
+            disabled={!hasPier || list.length >= MAX_BRIDGES} title={hasPier ? undefined : 'Спочатку збудуй причал'}
+            onClick={() => tool.start('ramp')}>
+            <Plus size={13} /> Додати пандус
+          </button>
+          <button type="button" className={chip(!straight && !!tool.picking && !tool.selected)} onClick={() => tool.start()}>
+            <Plus size={13} /> Новий міст
+          </button>
+          {hasPier && list.length < MAX_BRIDGES && (
             <>
-              <button type="button" className={chip(tool.extending)} onClick={() => tool.startExtension()}>
+              <button type="button" className={chip(isPier && tool.extending)} onClick={() => tool.startExtension()}>
                 <Plus size={13} /> Продовжити від краю
               </button>
               <button type="button" className={chip(false)} onClick={() => tool.startExtension(true)}>
@@ -55,25 +73,36 @@ export function BridgePanel({ engine }: { engine: GameEngine }) {
             </button>
           )}
         </div>
-        {list.length > 0 && (
-          <select aria-label="Збудовані мости й причали" value={tool.selected ?? ''} onChange={(event) => tool.select(event.target.value || null)}
+        {list.length > 0 && <Section title="Список споруд" defaultOpen={false}>
+          <select aria-label="Збудовані мости, причали й пандуси" value={tool.selected ?? ''} onChange={(event) => tool.select(event.target.value || null)}
             className="w-full rounded border border-white/10 bg-zinc-900 px-2 py-1.5 text-zinc-100">
-            <option value="">Мости й причали ({list.length})</option>
+            <option value="">Мости, причали й пандуси ({list.length})</option>
             {list.map(({ id, a, b, kind }, index) => (
-              <option key={id} value={id}>{kind === 'pier' ? 'Причал' : 'Міст'} {index + 1} · {metres(bridgeSpan(a, b))}</option>
+              <option key={id} value={id}>{kind === 'ramp' ? 'Пандус' : kind === 'pier' ? 'Причал' : 'Міст'} {index + 1} · {metres(bridgeSpan(a, b))}</option>
             ))}
           </select>
-        )}
-        <p className="text-zinc-400" role="status">
-          {tool.atLimit ? 'Досягнуто ліміту мостів і причалів для цього світу.'
+        </Section>}
+        <p className={tool.aimIssue ? 'text-amber-300' : 'text-zinc-400'} role="status">
+          {tool.atLimit ? 'Досягнуто ліміту мостів, причалів і пандусів для цього світу.'
+            : tool.aimIssue ? (tool.aimIssue === 'span' ? spanHint : placementHints[tool.aimIssue])
+            : tool.quickBuild && tool.picking === 'a' ? (isRamp ? 'Клацни край причалу, звідки почнеться пандус.' : 'Клацни на воді або на березі, щоб почати причал.')
+            : tool.quickBuild && tool.picking === 'b' ? (isRamp ? 'Наведи на берег або край іншого причалу. Клацни, щоб збудувати пандус.' : 'Наведи на воду й клацни, щоб збудувати причал.')
             : tool.extending && tool.picking === 'a' ? 'Наведи на край готового причалу й клацни, коли з’явиться мітка.'
+            : isRamp && tool.picking === 'b' ? 'Постав кінець пандуса на березі або на краю іншого причалу.'
             : tool.extending && tool.picking === 'b' ? 'Постав кінець над водою або наведи на протилежний край уздовж проходу, щоб з’єднати настили.'
             : tool.picking === 'a' ? 'Клацни на березі, щоб поставити точку A по центру входу.'
             : tool.picking === 'b' ? (isPier ? 'Наведи курсор на воду й клацни, щоб поставити кінець причалу.' : 'Клацни на іншому березі, щоб поставити точку B.')
             : tool.edited ? 'Перевір попередній перегляд і застосуй зміни.'
-            : 'Вибери точку або зміни параметри настилу.'}
+            : selected ? 'Перетягуй ручки на настилі. Клацни зелений кубик з потрібного боку для перил.'
+            : 'Клацни споруду в сцені, щоб її редагувати.'}
         </p>
-        <div className="grid grid-cols-2 gap-2">
+        {selected && !tool.picking && <div className="flex flex-wrap gap-x-3 text-[10px]">
+          <span className="text-amber-300">Довжина</span>
+          <span className="text-sky-300">Ширина</span>
+          <span className="text-purple-300">Висота</span>
+          <span className="text-green-300">Перила</span>
+        </div>}
+        {working && !tool.quickBuild && <div className="grid grid-cols-2 gap-2">
           {(['a', 'b'] as const).map((end) => {
             const point = draft[end];
             const label = end.toUpperCase();
@@ -91,21 +120,23 @@ export function BridgePanel({ engine }: { engine: GameEngine }) {
               </div>
             );
           })}
-        </div>
+        </div>}
         {draft.a && draft.b && (
           <div className="flex justify-between text-zinc-400">
             <span>Проліт {metres(tool.span)}</span>
             {slope !== null && <span className={slope > maxSlope ? 'text-amber-300' : undefined}>Ухил до {slope.toFixed(1)}°</span>}
           </div>
         )}
-        {tool.spanInvalid && <p className="text-amber-300">Вибери точки на відстані {MIN_BRIDGE_SPAN}–{MAX_BRIDGE_SPAN} м.</p>}
+        {tool.spanInvalid && <p className="text-amber-300">{spanHint}</p>}
         {tool.overlapping && <p className="text-amber-300">Секція накладається на готовий настил. Зміни ширину або вибери інший край.</p>}
         {slope !== null && slope > maxSlope && (
-          <p className="text-amber-300">Персонаж ковзатиме на ухилі понад {maxSlope}°. {isPier ? 'Зблизь висоти точок або подовж настил.' : 'Зменш підйом або збільш проліт.'}</p>
+          <p className="text-amber-300">{isRamp ? `Подовж пандус, щоб його ухил був не більше ${maxSlope}°.`
+            : `Персонаж ковзатиме на ухилі понад ${maxSlope}°. ${isPier ? 'Зблизь висоти точок або подовж настил.' : 'Зменш підйом або збільш проліт.'}`}</p>
         )}
       </Section>
-      <Section title={isPier ? 'Настил та опори' : 'Форма та перила'}>
-        {!isPier && <label className="flex items-center justify-between gap-2 text-zinc-400">
+      {working && <Section key={String(tool.quickBuild)} title={tool.quickBuild ? 'Налаштування настилу' : straight ? 'Настил та опори' : 'Форма та перила'}
+        defaultOpen={!tool.quickBuild}>
+        {!straight && <label className="flex items-center justify-between gap-2 text-zinc-400">
           Форма дуги
           <select value={draft.shape} onChange={(event) => tool.setSettings({ shape: event.target.value === 'eased' ? 'eased' : 'round' })}
             className="rounded border border-white/10 bg-zinc-900 px-2 py-1 text-zinc-100">
@@ -114,19 +145,20 @@ export function BridgePanel({ engine }: { engine: GameEngine }) {
           </select>
         </label>}
         <label className="flex items-center gap-2 text-zinc-300">
-          <input type="checkbox" checked={draft.railings} onChange={(event) => tool.setSettings({ railings: event.target.checked })}
+          <input type="checkbox" checked={draft.railings && (draft.railSides ? draft.railSides.left && draft.railSides.right : true)}
+            onChange={(event) => tool.setSettings({ railings: event.target.checked, railSides: undefined })}
             className="accent-sky-500" />
           {platform ? 'Перила вздовж проходу' : 'Перила з обох боків'}
         </label>
-        {fields.filter(([key]) => (key !== 'railHeight' || draft.railings) && (key !== 'rise' || !isPier)).map(([key, label]) => (
+        {fields.filter(([key]) => (key !== 'railHeight' || draft.railings) && (key !== 'rise' || !straight)).map(([key, label]) => (
           <Slider key={key} label={label} value={draft[key]} {...(key === 'width' && isPier ? PIER_WIDTH_RANGE : BRIDGE_RANGES[key])} fmt={metres}
             onChange={(value) => tool.setSettings({ [key]: value })} />
         ))}
         <Slider label="Пари опор під настилом" value={draft.supportCount ?? 0} min={0} max={MAX_BRIDGE_SUPPORTS} step={1}
           fmt={(count) => count ? String(count) : 'Без опор'} onChange={(supportCount) => tool.setSettings({ supportCount })} />
-      </Section>
-      {isPier && (
-        <Section title="Кінець причалу">
+      </Section>}
+      {working && isPier && (
+        <Section title="Кінець причалу" key={`platform-${tool.quickBuild}`} defaultOpen={!tool.quickBuild}>
           <label className="flex items-center gap-2 text-zinc-300">
             <input type="checkbox" checked={!!platform} className="accent-sky-500"
               onChange={(event) => tool.setSettings({ platform: event.target.checked ? PIER_PLATFORM_DEFAULTS : undefined })} />
@@ -141,13 +173,13 @@ export function BridgePanel({ engine }: { engine: GameEngine }) {
         </Section>
       )}
       <div className="flex flex-wrap gap-1">
-        <button type="button" disabled={!tool.canApply} className={`${chip(tool.canApply)} disabled:opacity-40`}
+        {working && !tool.quickBuild && <button type="button" disabled={!tool.canApply} className={`${chip(tool.canApply)} disabled:opacity-40`}
           onClick={() => tool.apply()}>
-          {selected ? 'Застосувати' : tool.extending ? 'Збудувати секцію' : isPier ? 'Збудувати причал' : 'Збудувати міст'}
-        </button>
+          {selected ? 'Застосувати' : tool.extending ? 'Збудувати секцію' : 'Збудувати міст'}
+        </button>}
         {(tool.edited || (selected && tool.picking)) && (
-          <button type="button" className={chip(false)} onClick={() => tool.select(tool.selected)}>
-            Скинути зміни
+          <button type="button" className={chip(false)} onClick={() => tool.quickBuild ? tool.start(draft.kind) : tool.select(tool.selected)}>
+            {tool.quickBuild ? 'Почати заново' : 'Скинути зміни'}
           </button>
         )}
         {selected && (

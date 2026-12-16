@@ -1,10 +1,52 @@
-import type { Segment } from './physical/phonetics/ukrainian';
+import type { ParsedSong, Segment } from './physical/phonetics/ukrainian';
 
 export type SingingExpression = 'gentle' | 'lift' | 'sustain';
 
 export interface SingingPose {
   browLift: number;
   eyeClose: number;
+  sway: number;
+  nod: number;
+  open: number;
+}
+
+interface Gesture {
+  time: number;
+  sway: number;
+  open: number;
+}
+
+// Group fast syllables into one weight shift. Keep rests and tempo changes on the score clock.
+export function singingGestures(song: ParsedSong, start: number): Gesture[] {
+  const gentle = song.style === 'lullaby';
+  const strength = gentle ? 0.55 : song.style === 'dance' ? 1 : 0.84;
+  const gestures: Gesture[] = [{ time: start, sway: 0, open: 0 }];
+  let side = 1;
+  let time = start;
+  let next = start;
+  for (const note of song.notes) {
+    if (note.midi === undefined) {
+      if (note.duration >= 0.4) gestures.push({ time: time + 0.32, sway: 0, open: 0 });
+    } else if (time >= next) {
+      const held = Math.min(1, note.duration / 0.85);
+      gestures.push({
+        time: time + 0.22,
+        sway: side * strength,
+        open: strength * (0.22 + 0.52 * held + (note.midi >= 72 ? 0.18 : 0)),
+      });
+      side *= -1;
+      next = time + (gentle ? 0.62 : 0.38);
+    }
+    time += note.duration;
+  }
+  while (gestures.length > 1 && gestures.at(-1)!.time > time - 0.22) gestures.pop();
+  gestures.push({ time, sway: 0, open: 0 });
+  return gestures;
+}
+
+export interface SingingTrack {
+  face: readonly SingingExpressionCue[];
+  gestures: readonly Gesture[];
 }
 
 export interface SingingExpressionCue {
@@ -49,9 +91,10 @@ export function singingExpressions(segments: readonly Segment[]): SingingExpress
 }
 
 /** Sample the gestures with an eased attack and release, using elapsed audio time. */
-export function singingPoseAt(cues: readonly SingingExpressionCue[], timeAt: () => number): () => SingingPose {
+export function singingPoseAt({ face: cues, gestures }: SingingTrack, timeAt: () => number): () => SingingPose {
   let cursor = 0;
-  const pose = { browLift: 0, eyeClose: 0 };
+  let gesture = 0;
+  const pose = { browLift: 0, eyeClose: 0, sway: 0, nod: 0, open: 0 };
   return () => {
     const time = timeAt();
     while (cursor < cues.length && cues[cursor].end <= time) cursor++;
@@ -61,6 +104,15 @@ export function singingPoseAt(cues: readonly SingingExpressionCue[], timeAt: () 
     const amount = progress * progress * (3 - 2 * progress);
     pose.browLift = cue?.expression === 'lift' ? amount : 0;
     pose.eyeClose = cue?.expression === 'sustain' ? amount : 0;
+    while (gesture + 1 < gestures.length && gestures[gesture + 1].time <= time) gesture++;
+    const a = gestures[gesture], b = gestures[gesture + 1];
+    // Stay still through instrumental breaks until just before the next sung note.
+    const from = b && !a.sway ? Math.max(a.time, b.time - 0.32) : a.time;
+    const phase = b ? Math.max(0, (time - from) / (b.time - from)) : 0;
+    const blend = phase * phase * (3 - 2 * phase);
+    pose.sway = a.sway + ((b?.sway ?? 0) - a.sway) * blend;
+    pose.open = a.open + ((b?.open ?? 0) - a.open) * blend;
+    pose.nod = Math.sin(Math.PI * phase) ** 2 * Math.abs(b?.sway ?? 0);
     return pose;
   };
 }

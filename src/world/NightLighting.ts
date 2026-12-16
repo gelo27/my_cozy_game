@@ -100,6 +100,8 @@ export const nightLightUniforms = {
   uFakeLightGrid: { value: fakeGridTexture },
   /** Slots lit everywhere regardless of the grid (the player lantern), as a bit mask. */
   uFakeLightAlways: { value: 0 },
+  /** Street lamp slots that can backlight curtains through glazing. */
+  uFakeLightWindowSources: { value: 0 },
   /** Slots whose light is baked on the ground (GroundLight): the ground skips them, as a bit mask. */
   uFakeLightBaked: { value: 0 },
   uFakeLightBuildingBake: { value: 0 },
@@ -189,6 +191,9 @@ const LIGHT_DECL = `
       uniform vec4 uFakeLightBoxMin[MAX_FAKE_LIGHTS];
       uniform vec3 uFakeLightBoxMax[MAX_FAKE_LIGHTS];
       uniform int uFakeLightMode; // 0 legacy, 1 wrap, 2 wrap + room box
+      #ifdef FAKE_LIGHT_WINDOW
+      uniform int uFakeLightWindowSources;
+      #endif
       #ifdef GARLAND_FACADE
       uniform int uFakeLightBuildingBake;
       uniform bool uBuildingNightBakeReady;
@@ -204,7 +209,11 @@ const LIGHT_DECL = `
       #endif
       // p = view-space position, n = view-space unit normal, outdoor = share of the lights without
       // a room (street lamps, campfires) reaching this pixel (less inside houses)
-      vec3 fakeNightLight(vec3 p, vec3 n, float outdoor) {
+      vec3 fakeNightLight(vec3 p, vec3 n, float outdoor
+      #ifdef FAKE_LIGHT_WINDOW
+        , vec4 windowPlane
+      #endif
+      ) {
         vec3 sum = vec3(0.0);
         // World position for the light grid and the room boxes: the view matrix is rigid, so its
         // inverse rotation is the transpose (once per pixel, not per light)
@@ -224,13 +233,31 @@ const LIGHT_DECL = `
         for (int i = 0; i < MAX_FAKE_LIGHTS; i++) {
           if (i >= uFakeLightCount) break;
           if (((mask >> uint(i)) & 1u) == 0u) continue;
+          #ifdef FAKE_LIGHT_WINDOW
+          bool throughWindow = uFakeLightBoxMin[i].w <= 0.5;
+          if (throughWindow && (outdoor <= 0.001 || ((uint(uFakeLightWindowSources) >> uint(i)) & 1u) == 0u)) continue;
+          #endif
           vec3 toLight = uFakeLightPos[i].xyz - p;
           float r = uFakeLightPos[i].w;
           float d2 = dot(toLight, toLight);
           if (d2 >= r * r) continue; // out of range: skip the rest
           float att = 1.0 - d2 / (r * r);
           att *= att;
-          if (uFakeLightMode == 2 && uFakeLightBoxMin[i].w > 0.5) {
+          #ifdef FAKE_LIGHT_WINDOW
+          if (throughWindow) {
+            // A street lamp must be beyond the outside wall face. Fade grazing light
+            // and use the same feathered glass silhouette as the daytime backlight.
+            float along = dot(windowPlane.xyz, toLight);
+            float side = smoothstep(0.0, 0.25, along - windowPlane.w);
+            float angle = smoothstep(0.05, 0.5, along * inversesqrt(max(d2, 1e-4)));
+            sum += uFakeLightColor[i] * (att * outdoor * side * angle * 0.48);
+            continue;
+          }
+          const bool clipToRoom = true;
+          #else
+          bool clipToRoom = uFakeLightMode == 2 && uFakeLightBoxMin[i].w > 0.5;
+          #endif
+          if (clipToRoom) {
             // Outside the room box (past the walls' inner faces) the light fades out within 12 cm,
             // less than a wall is thick; pixels fully outside skip the shading below
             vec3 o = max(max(uFakeLightBoxMin[i].xyz - wp, wp - uFakeLightBoxMax[i]), 0.0);
@@ -267,8 +294,9 @@ const LIGHT_DECL = `
  * `perVertex` evaluates the lights per vertex instead of per pixel: only for dense meshes
  * (the 1 m terrain) and, on phones, overdrawn foliage, where it looks the same and costs a fraction.
  * `twoSided` (per-vertex only) lights both sides of double-sided foliage.
+ * `windowBacklight` clips room lights to their volumes and transmits street lamps through the vertex aperture.
  */
-export function injectNightLights(shader: PatchableShader, opts: { perVertex?: boolean; twoSided?: boolean; ground?: boolean; playerShadow?: boolean } = {}): void {
+export function injectNightLights(shader: PatchableShader, opts: { perVertex?: boolean; twoSided?: boolean; ground?: boolean; playerShadow?: boolean; windowBacklight?: boolean } = {}): void {
   if (shader.fragmentShader.includes('uFakeLightCount') || shader.vertexShader.includes('uFakeLightCount')) return;
   if (!shader.fragmentShader.includes('#include <opaque_fragment>') || !shader.vertexShader.includes('#include <project_vertex>')) return;
 
@@ -283,13 +311,19 @@ export function injectNightLights(shader: PatchableShader, opts: { perVertex?: b
   if (!opts.perVertex) injectInteriorShade(shader);
 
   if (opts.perVertex) {
+    const windowDecl = opts.windowBacklight ? `
+#define FAKE_LIGHT_WINDOW
+attribute vec2 windowLightMask;
+attribute vec3 windowLightNormal;` : '';
+    const windowArgs = opts.windowBacklight
+      ? 'windowLightMask.x, vec4(normalize(normalMatrix * windowLightNormal), windowLightMask.y)' : '1.0';
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `#include <common>
-varying vec3 vNightLight;${opts.twoSided ? '\n#define FAKE_LIGHT_TWO_SIDED' : ''}${groundDef}${LIGHT_DECL}`)
+varying vec3 vNightLight;${opts.twoSided ? '\n#define FAKE_LIGHT_TWO_SIDED' : ''}${groundDef}${windowDecl}${LIGHT_DECL}`)
       .replace(
         '#include <project_vertex>',
         `#include <project_vertex>
-      vNightLight = FAKE_LIGHT_ON ? fakeNightLight(mvPosition.xyz, normalize(transformedNormal), 1.0) : vec3(0.0);`
+      vNightLight = FAKE_LIGHT_ON ? fakeNightLight(mvPosition.xyz, normalize(transformedNormal), ${windowArgs}) : vec3(0.0);`
       );
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', '#include <common>\nvarying vec3 vNightLight;')
@@ -750,8 +784,10 @@ export class NightLighting {
     let n = 0;
     let baked = 0;
     let buildingBake = 0;
+    let windowSources = 0;
     const v = this.viewPos;
     for (const { s, w, dayWeight } of this.slots) {
+      if (s.facade) windowSources |= 1 << n;
       if (s.baked && this.ground) baked |= 1 << n;
       if (s.pineGarland) this.props.pineGarlands.sampleLight(s.pineGarland, s.color);
       else if (s.garlandGroup !== undefined || s.facade) buildingBake |= 1 << n;
@@ -777,6 +813,7 @@ export class NightLighting {
     u.uFakeLightCount.value = n;
     u.uFakeLightBaked.value = baked;
     u.uFakeLightBuildingBake.value = buildingBake;
+    u.uFakeLightWindowSources.value = windowSources;
     // The player lantern (after the prop slots) lights wherever the player goes: not in the grid
     u.uFakeLightAlways.value = n > this.slots.length ? 1 << this.slots.length : 0;
     this.updateGrid();

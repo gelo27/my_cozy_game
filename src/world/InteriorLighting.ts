@@ -222,7 +222,7 @@ interface StoreyMap {
   data: Uint16Array;
   maxY: number;
   cells: number;
-  /** Kept after the bake for re-summing the light when a door opens or closes */
+  /** Kept after the bake for re-summing the light when an opening is covered or uncovered */
   comp: Compose | null;
   rooms: InteriorRoom[];
   /** Exterior texels that borrow darkness from a room texel for filtering. */
@@ -243,10 +243,10 @@ interface Opening {
   range: number;
   /** Light for the opening's size; times `openFactor` */
   base: number;
-  /** A swing door: its share changes with open / closed. Null for windows and doorways. */
+  /** A swing door or a window can change how much of its light field reaches the room. */
   door: BuiltPiece | null;
-  /** Door state the light was last composed with */
-  wasOpen: boolean;
+  window: BuiltPiece | null;
+  lastFactor: number;
   /** Share of light for windows and doorways */
   fixed: number;
   /** Light per cell (before `base`) in the box i0, j0 (local cells), bw x bh */
@@ -268,7 +268,7 @@ const DOOR_GLASS: Partial<Record<BuildingPieceType, number>> = {
 const DOOR_OPEN_LIGHT = 0.9;
 
 const openFactor = (o: Opening): number => {
-  if (!o.door) return o.fixed;
+  if (!o.door) return o.fixed * (o.window?.curtainTransmission ?? 1);
   return o.door.isOpen ? DOOR_OPEN_LIGHT : (DOOR_GLASS[o.door.type] ?? 0);
 };
 
@@ -281,9 +281,9 @@ function composeDarkness(cp: Compose): Float32Array {
   const NN = W * H;
   const light = new Float32Array(NN);
   for (const o of openings) {
-    o.wasOpen = !!o.door?.isOpen;
+    o.lastFactor = openFactor(o);
     const f = o.field;
-    const w = o.base * openFactor(o);
+    const w = o.base * o.lastFactor;
     if (!f || w <= 0) continue;
     for (let bj = 0; bj < o.bh; bj++) {
       const row = (bj + o.j0) * W + o.i0;
@@ -344,7 +344,7 @@ function composeDarkness(cp: Compose): Float32Array {
   return tmp;
 }
 
-/** What a house's darkness is made of, kept so a door opening or closing only re-sums the light. */
+/** What a house's darkness is made of, kept so moving curtains or doors only re-sums the light. */
 interface Compose {
   W: number;
   H: number;
@@ -528,7 +528,7 @@ export class InteriorLighting {
     this.stats.frameMs = performance.now() - t0;
 
     this.dropStale();
-    this.checkDoors();
+    this.checkOpenings();
     if (this.dirtyTexture) {
       this.dirtyTexture = false;
       this.texture.needsUpdate = true;
@@ -705,15 +705,15 @@ export class InteriorLighting {
   }
 
   /**
-   * An outside door opened or closed: re-sum that house's light from the kept parts and copy only
+   * A window covering or outside door moved: re-sum that house's light from the kept parts and copy only
    * the darkness channel again (no new bake). A handful of booleans per frame when nothing changed.
    */
-  private checkDoors(): void {
+  private checkOpenings(): void {
     // Kept houses too, so one coming back into view is not copied in with the old light
     for (const cl of this.clusters.values()) {
       let changed = false;
       for (const { comp, data, edgeSources } of cl.layers ?? []) {
-        if (!comp?.openings.some((o) => o.door && !!o.door.isOpen !== o.wasOpen)) continue;
+        if (!comp?.openings.some((o) => openFactor(o) !== o.lastFactor)) continue;
         const k = composeDarkness(comp);
         const toHalf = THREE.DataUtils.toHalfFloat;
         for (let c = 0; c < k.length; c++) data[c * 4] = k[c] > 0 ? toHalf(k[c]) : 0;
@@ -1173,7 +1173,8 @@ export class InteriorLighting {
         range: 2.5 + width * 1.6 + height * 0.4,
         base: Math.min(1.4, 0.55 + (width * height) / 4),
         door: door ? p : null,
-        wasOpen: !!p.isOpen,
+        window: win ? p : null,
+        lastFactor: 0,
         fixed: doorway ? 1 : 0.75,
         i0: 0,
         j0: 0,
@@ -1185,7 +1186,7 @@ export class InteriorLighting {
 
     // Light reaches a cell along the shortest path through the rooms (a chamfer distance transform
     // from the opening, walls stop it), so it falls off around corners and through inner doors.
-    // Each opening keeps its own field: opening or closing a door only re-sums them (compose)
+    // Each opening keeps its own field: moving a curtain or door only re-sums them (compose)
     const D = CELL, DD = CELL * Math.SQRT2;
     for (const o of openings) {
       const i0 = Math.max(0, Math.floor((o.cx - o.range - ox) / CELL));

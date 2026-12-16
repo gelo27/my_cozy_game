@@ -41,6 +41,7 @@ import {
 } from 'lucide-react';
 import { BuildingPieceType, BuildingTelemetry, DormerAction, HouseRoofKind, PieceCategory } from '../building/types/BuildingTypes';
 import { DORMER_STYLES } from '../building/RoofDormers';
+import { CURTAIN_STYLES, type CurtainStyle } from '../building/CurtainSettings';
 import { STARTER_BLUEPRINT_ID } from '../building/BuildingBlueprint';
 import { BUILDING_PIECES } from '../building/config/BuildingPiecesConfig';
 import buildingAtlasUrl from '../building/building-previews.png?url';
@@ -82,6 +83,8 @@ interface BuildingHUDProps {
   onSetRoofStyle?: (style: RoofStyle) => void;
   onSetRoofAtticFinish?: (finish: string) => void;
   onToggleGableWindowTool?: () => void;
+  onSetCurtainStyle: (id: string, style?: CurtainStyle) => void;
+  onToggleCurtain: (id: string) => void;
   /** Picks the whole-house roof tool: the next wall clicked gets that roof over its house */
   onSelectHouseRoofTool?: (kind: HouseRoofKind) => void;
   /** Dormer panel of the selected roof */
@@ -565,11 +568,13 @@ export const BuildingHUD: React.FC<BuildingHUDProps> = ({
   onSetRoofStyle,
   onSetRoofAtticFinish,
   onToggleGableWindowTool,
+  onSetCurtainStyle,
+  onToggleCurtain,
   onSelectHouseRoofTool,
   onDormerAction,
 }) => {
   const lang = useLang();
-  const { selectedPieceType, snappingEnabled, isValidPlacement, aimingAtPieceId } = telemetry;
+  const { selectedPieceType, snappingEnabled, isValidPlacement, aimingAtPieceId, selectedWindowId, selectedWindowCurtain } = telemetry;
   const [activeCategory, setActiveCategory] = useState<PieceCategory | 'ALL' | 'BLUEPRINTS'>('ALL');
   const [open, setOpen] = useState(true);
   const roofStyle = telemetry.currentRoofStyle ?? DEFAULT_ROOF_STYLE;
@@ -622,6 +627,24 @@ export const BuildingHUD: React.FC<BuildingHUDProps> = ({
           onSave={onSaveSelectedBlueprint}
           onCancel={onCancelBlueprintTool}
         />
+      )}
+      {selectedWindowId && !inHand && !blueprintSelectionStage && (
+        <ShelfSection>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className={sectionTitle}>{t('curtain.title')}</span>
+            <Chip active={!selectedWindowCurtain} onClick={() => onSetCurtainStyle(selectedWindowId)}>{t('curtain.none')}</Chip>
+            {CURTAIN_STYLES.map(style => (
+              <Chip key={style} active={selectedWindowCurtain?.style === style} onClick={() => onSetCurtainStyle(selectedWindowId, style)}>
+                {t(`curtain.${style}`)}
+              </Chip>
+            ))}
+            {selectedWindowCurtain && (
+              <Chip onClick={() => onToggleCurtain(selectedWindowId)}>
+                {t(selectedWindowCurtain.open ? 'curtain.close' : 'curtain.open')}
+              </Chip>
+            )}
+          </div>
+        </ShelfSection>
       )}
       {showRoofStyles && onSetRoofStyle && (
         <ShelfSection>

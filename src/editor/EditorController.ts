@@ -277,6 +277,8 @@ export class EditorController {
     dom.addEventListener('pointerdown', this.onPointerDown);
     dom.addEventListener('pointerdown', this.onRouteTestPointerDown, true);
     window.addEventListener('pointerup', this.onPointerUp);
+    window.addEventListener('pointercancel', this.onBridgePointerCancel);
+    window.addEventListener('blur', this.onBridgePointerCancel);
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
@@ -292,6 +294,8 @@ export class EditorController {
     this.dom.removeEventListener('pointerdown', this.onPointerDown);
     this.dom.removeEventListener('pointerdown', this.onRouteTestPointerDown, true);
     window.removeEventListener('pointerup', this.onPointerUp);
+    window.removeEventListener('pointercancel', this.onBridgePointerCancel);
+    window.removeEventListener('blur', this.onBridgePointerCancel);
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
@@ -612,6 +616,27 @@ export class EditorController {
 
   // ---------------------------------------------------------------- input
 
+  private bridgePointer: number | null = null;
+
+  private bridgeCursor(e: PointerEvent): THREE.Vector2 | null {
+    const rect = this.dom.getBoundingClientRect();
+    return rect.width && rect.height
+      ? new THREE.Vector2((e.clientX - rect.left) / rect.width * 2 - 1, 1 - (e.clientY - rect.top) / rect.height * 2)
+      : null;
+  }
+
+  private pickBridge(raycaster: THREE.Raycaster): ReturnType<BridgeEditTool['pickScene']> {
+    const ray = raycaster.ray;
+    const ground = this.terrain.raycast(ray, 300, this.hit);
+    return this.bridges.pickScene(raycaster, ground ? ray.origin.distanceTo(this.hit) + 0.05 : 300);
+  }
+
+  private onBridgePointerCancel = (): void => {
+    if (this.bridgePointer === null) return;
+    this.bridgePointer = null;
+    this.bridges.finishResize(false);
+  };
+
   private onRouteTestPointerDown = (e: PointerEvent): void => {
     const routeTest = this.npcRouteTest;
     if (!this.active || !routeTest?.picking || e.button !== 0) return;
@@ -634,12 +659,22 @@ export class EditorController {
     if (e.button !== 0 || this.gizmo.dragging || (this.gizmo.axis && this.state.tool === 'select')) return;
     const { tool } = this.state;
     if (tool === 'bridge') {
-      if (!this.bridges.picking) return;
-      const rect = this.dom.getBoundingClientRect();
-      if (!rect.width || !rect.height) return;
-      const cursor = new THREE.Vector2((e.clientX - rect.left) / rect.width * 2 - 1, 1 - (e.clientY - rect.top) / rect.height * 2);
-      const hit = this.bridgePlacementHit(cursor);
-      if (hit) this.bridges.pointerDown(hit);
+      const cursor = this.bridgeCursor(e);
+      if (!cursor || this.bridgePointer !== null) return;
+      if (this.bridges.picking) {
+        const hit = this.bridgePlacementHit(cursor);
+        if (hit) this.bridges.place(hit);
+        return;
+      }
+      this.raycaster.setFromCamera(cursor, this.camera);
+      const edit = this.bridges.beginSceneEdit(this.raycaster, cursor, this.camera);
+      if (edit === 'drag') {
+        this.bridgePointer = e.pointerId;
+        if (e.isTrusted) this.dom.setPointerCapture(e.pointerId);
+      } else if (!edit) {
+        const hit = this.pickBridge(this.raycaster);
+        if (hit && hit.id !== this.bridges.selected) this.bridges.select(hit.id);
+      }
     } else if (tool === 'cave') {
       this.raycaster.setFromCamera(this.input.mouseNDC, this.camera);
       this.caves.pointerDown(this.raycaster, this.input.mouseNDC);
@@ -655,6 +690,12 @@ export class EditorController {
       if (!rect.width || !rect.height) return;
       const cursor = new THREE.Vector2((e.clientX - rect.left) / rect.width * 2 - 1, 1 - (e.clientY - rect.top) / rect.height * 2);
       this.raycaster.setFromCamera(cursor, this.camera);
+      const bridge = !e.shiftKey && this.pickBridge(this.raycaster);
+      if (bridge && bridge.distance <= (this.props.pick(this.raycaster)?.distance ?? Infinity)) {
+        this.set('tool', 'bridge');
+        this.bridges.select(bridge.id);
+        return;
+      }
       if (this.scenePicking) {
         this.scenePicking(this.raycaster, e.shiftKey);
         return;
@@ -692,6 +733,10 @@ export class EditorController {
   };
 
   private onPointerUp = (e: PointerEvent): void => {
+    if (e.pointerId === this.bridgePointer && e.button === 0) {
+      this.bridgePointer = null;
+      this.bridges.finishResize(true);
+    }
     if (e.button === 2) this.looking = false;
     if (e.button === 0 && this.stroking) {
       this.stroking = false;
@@ -700,6 +745,11 @@ export class EditorController {
   };
 
   private onPointerMove = (e: PointerEvent): void => {
+    if (this.active && e.pointerId === this.bridgePointer) {
+      const cursor = this.bridgeCursor(e);
+      if (cursor) this.bridges.resize(cursor, this.camera.aspect);
+      return;
+    }
     if (!this.active || !this.looking) return;
     this.yaw -= e.movementX * 0.004;
     this.pitch = THREE.MathUtils.clamp(this.pitch - e.movementY * 0.004, -1.5, 1.5);
@@ -730,7 +780,8 @@ export class EditorController {
     } else if (this.state.tool === 'river' && !e.ctrlKey && this.rivers.keyDown(e)) {
       // handled by the river tool
     } else if (this.state.tool === 'bridge' && e.code === 'Escape') {
-      this.bridges.cancel();
+      if (this.bridgePointer !== null) this.onBridgePointerCancel();
+      else this.bridges.cancel();
     } else if (this.state.tool === 'bridge' && (e.code === 'Delete' || e.code === 'Backspace')) {
       this.bridges.deleteSelected();
     } else if (this.state.tool === 'cave' && (e.code === 'Delete' || e.code === 'Backspace')) {
@@ -777,7 +828,7 @@ export class EditorController {
     const { tool } = this.state;
     if (tool === 'bridge') {
       const aiming = !!this.bridges.picking && !this.looking;
-      this.bridges.update(aiming ? this.bridgePlacementHit(this.input.mouseNDC) : null);
+      this.bridges.update(aiming ? this.bridgePlacementHit(this.input.mouseNDC) : null, this.camera);
       this.sceneHover?.(null);
       this.updateCursor(false);
       this.updateGhost(false);
@@ -820,14 +871,17 @@ export class EditorController {
     if (this.bridges.isPier) {
       if (this.bridges.picking === 'b') {
         if (!this.castOntoWater()) return null;
-      } else if (this.hasHit && this.hit.y < riverWorld.waterLevelAt(this.hit.x, this.hit.z)) {
-        return null;
+      } else if (!this.bridges.extending && this.castOntoWater()) {
+        return this.terrain.isInside(this.hit.x, this.hit.z) ? { water: this.hit } : null;
       }
     }
     if (!this.hasHit) return null;
-    const hit = this.bridges.extending ? this.bridges.projectExtension(this.hit) : this.hit;
+    const hit = this.bridges.extending && !this.bridges.isRamp ? this.bridges.projectExtension(this.hit) : this.hit;
     if (!hit || !this.terrain.isInside(hit.x, hit.z)) return null;
-    if (this.bridges.extending) {
+    if (this.bridges.isRamp) {
+      hit.y = this.terrain.getHeight(hit.x, hit.z);
+      if (hit.y < riverWorld.waterLevelAt(hit.x, hit.z)) return null;
+    } else if (this.bridges.extending) {
       hit.y = riverWorld.waterLevelAt(hit.x, hit.z);
       if (this.terrain.getHeight(hit.x, hit.z) >= hit.y) return null;
     }

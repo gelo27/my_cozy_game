@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { BuildingSceneExportData } from '../building/types/BuildingTypes';
+import { BuildingPieceType, BuildingSceneExportData, isWindowPiece } from '../building/types/BuildingTypes';
+import { isCurtainSettings } from '../building/CurtainSettings';
 import { TerrainSaveData } from './TerrainSystem';
 import { PropSaveData, MILLSTONE_SPOT, FOREST_VERSION } from './PropSystem';
 import { PetSaveData } from '../gameplay/PetSystem';
@@ -186,6 +187,7 @@ function isSavedPiece(value: unknown): boolean {
   if (value.rotation !== undefined && !isNumberTuple(value.rotation, 3)) return false;
   if (value.health !== undefined && !isFiniteNumber(value.health)) return false;
   if (value.isOpen !== undefined && typeof value.isOpen !== 'boolean') return false;
+  if (value.curtain !== undefined && (!isWindowPiece(value.type as BuildingPieceType) || !isCurtainSettings(value.curtain))) return false;
   if (value.roofConfig !== undefined && !isRecord(value.roofConfig)) return false;
   if (value.roofStyle !== undefined && typeof value.roofStyle !== 'string') return false;
   if (value.roofAtticFinish !== undefined && typeof value.roofAtticFinish !== 'string') return false;

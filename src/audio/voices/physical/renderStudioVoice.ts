@@ -1,22 +1,36 @@
 import type { NpcSpeechLanguage } from '../../../config/userSettings';
+import { versions, singWords, vocalCaption } from './SongTranslations';
 import { NPC_SONGS, type NpcSongId } from '../npcSongs';
 import { chyiaTinScore, mixChyiaTin, lyrics as tinLyrics } from './ChyiaTin';
 import { kysheniaScore, mixKyshenia, lyrics as kysheniaLyrics } from './Kyshenia';
+import { shapeLionCall } from './LionTrio';
+import { shapeOiia } from './Oiia';
+import { danceTrio } from './DanceTrios';
+import { classicTrio } from './ClassicTrios';
+import { birthdayLyrics, birthdayScore, pamPamScore, lyrics as pamLyrics } from './PamPam';
 import { planUtterance, registerInfo, type UtterancePlan } from './articulatory/planner';
 import type { DialogueDelivery } from '../DialogueProsody';
+import type { CharacterVoice } from '../CharacterVoice';
 import type { SpeechProsody } from './articulatory/SpeechProsody';
 import { CHOIR_SONGS, choirScore, type IntentKey, type ParsedSong } from './phonetics/ukrainian';
 import { speechVisemes, type VisemeCue } from '../SpeechViseme';
-import { singingExpressions, type SingingExpressionCue } from '../SingingExpression';
+import { singingExpressions, singingGestures, type SingingTrack } from '../SingingExpression';
 
 // Speech graph adapted from PhysicalSpeechEngine in the Acoustic Speech Synthesis Studio export.
-function createGlottalWave(ctx: OfflineAudioContext): PeriodicWave {
-  const N = 1024, H = 96, Tp = 0.42, Tn = 0.14;
+function createGlottalWave(ctx: OfflineAudioContext, openQuotient?: number): PeriodicWave {
+  const N = 1024, H = 96;
+  // Round the closing edge more for softer speakers, retaining enough high
+  // harmonics to excite the upper formants even at high fundamental pitches.
+  const softness = openQuotient === undefined ? 0 : Math.max(0.08, Math.min(0.36, 0.22 + (openQuotient - 0.58) * 1.4));
+  const Tp = 0.42, Tn = 0.14 + softness * 0.08;
   const flow = new Float32Array(N);
   for (let n = 0; n < N; n++) {
     const x = n / N;
     if (x < Tp) flow[n] = 0.5 * (1 - Math.cos((Math.PI * x) / Tp));
-    else if (x < Tp + Tn) flow[n] = Math.cos(((Math.PI / 2) * (x - Tp)) / Tn);
+    else if (x < Tp + Tn) {
+      const closing = Math.cos(((Math.PI / 2) * (x - Tp)) / Tn);
+      flow[n] = closing * (1 - softness + softness * closing);
+    }
     else flow[n] = 0;
   }
   const d = new Float32Array(N);
@@ -45,8 +59,44 @@ function createNoiseBuffer(ctx: OfflineAudioContext): AudioBuffer {
   return buf;
 }
 
-function scheduleVoice(ctx: OfflineAudioContext, destination: AudioNode, plan: UtterancePlan, timbre: number, chipmunk: boolean): void {
+// Whistling replaces the rounded vowel on the same breath. Retain the mouth
+// animation and let the singer switch back to normal phonation for the verse.
+function scheduleWhistle(ctx: OfflineAudioContext, out: AudioNode, plan: UtterancePlan) {
+  const { curves, cr } = plan;
+  const whistle = ctx.createOscillator();
+  const volume = ctx.createGain();
+  volume.gain.value = 0;
+  whistle.connect(volume).connect(out);
+  let prevEnd = -1, prevHz = 0;
+  for (const seg of plan.segs) {
+    if (seg.key !== 'у' || seg.songMidi === undefined) continue;
+    const { t0, t1 } = seg;
+    const hz = 1760 * 2 ** ((seg.songMidi - 69) / 12);
+    const connected = t0 - prevEnd < 0.015;
+    const glide = Math.min(0.044, (t1 - t0) * 0.2);
+    whistle.frequency.setValueAtTime(connected ? prevHz : hz * 0.969, t0);
+    whistle.frequency.exponentialRampToValueAtTime(hz, t0 + glide);
+    for (let t = t0 + 0.17; t < t1 - 0.04; t += 0.04) {
+      whistle.frequency.linearRampToValueAtTime(hz * (1 + 0.005 * Math.sin(31 * (t - t0))), t);
+    }
+    volume.gain.setValueAtTime(0, t0);
+    volume.gain.linearRampToValueAtTime(0.245, t0 + glide);
+    volume.gain.linearRampToValueAtTime(0.19, t1 - glide);
+    volume.gain.linearRampToValueAtTime(0, t1);
+    for (let i = Math.ceil(t0 * cr); i < t1 * cr; i++) {
+      curves.av[i] = 0;
+      curves.ah[i] *= 0.3;
+    }
+    prevEnd = t1;
+    prevHz = hz;
+  }
+  whistle.start();
+  whistle.stop(plan.total);
+}
+
+function scheduleVoice(ctx: OfflineAudioContext, destination: AudioNode, plan: UtterancePlan, timbre: number, chipmunk: boolean, oqBase = 0.58): void {
   const { curves: c, cr, N } = plan;
+  const englishSpeech = plan.lang === 'en' && !plan.isSong;
   const automation: Array<[AudioParam, Float32Array]> = [];
   const scale = (arr: Float32Array, k: number) => {
     const o = new Float32Array(arr.length);
@@ -71,7 +121,7 @@ function scheduleVoice(ctx: OfflineAudioContext, destination: AudioNode, plan: U
 
   // Sources: glottal pulse + noise
   const osc = ctx.createOscillator();
-  osc.setPeriodicWave(createGlottalWave(ctx));
+  osc.setPeriodicWave(createGlottalWave(ctx, englishSpeech ? oqBase : undefined));
   curve(osc.frequency, c.f0);
 
   const noise = ctx.createBufferSource();
@@ -108,6 +158,16 @@ function scheduleVoice(ctx: OfflineAudioContext, destination: AudioNode, plan: U
   );
   const F = [peak(4, 18), peak(7, 17), peak(9, 13), peak(10, 9)];
   const formantFreqs = [c.f1, c.f2, c.f3, c.f4];
+  if (englishSpeech) {
+    // In /r/ and r-colored vowels F3 approaches F2. The cascaded filters
+    // otherwise amplify the same harmonics twice during that transition.
+    const gain = new Float32Array(N);
+    for (let k = 0; k < N; k++) {
+      const distance = (c.f3[k] - c.f2[k]) / (BW[1] + BW[2]);
+      gain[k] = 13 - 4.5 * Math.exp(-distance * distance * 2);
+    }
+    curve(F[2].gain, gain);
+  }
   F.forEach((f, i) => {
     const fr = formantFreqs[i];
     const q = new Float32Array(fr.length);
@@ -167,40 +227,81 @@ export interface LyricCue {
   readonly text: string;
 }
 
+export interface BackingPerformance {
+  delay: number;
+  visemes: readonly VisemeCue[];
+  expression: SingingTrack;
+}
+
 export interface RenderedStudioVoice {
+  readonly backingParts?: BackingPerformance[];
+  readonly speechEnd?: number;
   readonly buffer: AudioBuffer;
   readonly visemes: readonly VisemeCue[];
-  readonly songExpressions?: readonly SingingExpressionCue[];
+  readonly songExpressions?: SingingTrack;
   readonly lyrics?: readonly LyricCue[];
 }
 
 function studioArrangement(id: NpcSongId) {
   switch (id) {
+    case 'uk_lion':
+    case 'uk_lonely':
+    case 'uk_korobeiniki':
+    case 'uk_happy':
+    case 'uk_hampster':
+    case 'uk_ieva':
+    case 'uk_axel':
+    case 'uk_blue':
+    case 'uk_dragostea': return danceTrio(id);
+    case 'uk_shchedryk':
+    case 'uk_oiia':
+    case 'uk_entertainer':
+    case 'uk_turkish':
+    case 'uk_cancan': return classicTrio(id);
+    case 'uk_birthday': return { song: birthdayScore(), lines: birthdayLyrics,
+      backing: [birthdayScore(1), birthdayScore(2)] };
+    case 'uk_pam': return { song: pamPamScore(), lines: pamLyrics,
+      backing: [pamPamScore(1), pamPamScore(2)] };
     case 'uk_tin': return { song: chyiaTinScore(), mix: mixChyiaTin, lines: tinLyrics };
     case 'uk_kyshenia': return { song: kysheniaScore(), mix: mixKyshenia, lines: kysheniaLyrics };
-    default: return { song: choirScore(CHOIR_SONGS[id], 'lead') };
+    default: {
+      const song = choirScore(CHOIR_SONGS[id], 'lead');
+      return { song, lines: song.text.replace(/\u0301/g, '').replace(/(лучше) е/gi, '$1е').split('\n') };
+    }
   }
 }
 
-export function renderStudioSong(id: NpcSongId): Promise<RenderedStudioVoice | null> {
-  const arrangement = studioArrangement(id);
-  return renderStudioVoice(arrangement.song.text, NPC_SONGS[id].lang, true, arrangement);
+export function localizedArrangement(id: NpcSongId, language: NpcSpeechLanguage) {
+  const base = studioArrangement(id);
+  const translation = versions[id]?.[language];
+  if (translation) return { ...base, ...singWords(base.song, translation, language), lang: language };
+  // Wordless scores use Ukrainian phoneme spelling, including for shaped calls.
+  const lang = NPC_SONGS[id].lang;
+  return { ...base, lang, lines: lang === language ? base.lines : base.lines.map(line => vocalCaption(line, language)) };
+}
+
+export function renderStudioSong(id: NpcSongId, language: NpcSpeechLanguage = NPC_SONGS[id].lang): Promise<RenderedStudioVoice | null> {
+  const arrangement = localizedArrangement(id, language);
+  return renderStudioVoice(arrangement.song.text, arrangement.lang, true, arrangement);
 }
 
 export async function renderStudioVoice(
   text: string, lang: NpcSpeechLanguage, chipmunk: boolean,
-  { song, intent, intonation, prosody, dialogue, mix, lines }: {
+  { song, intent, intonation, prosody, dialogue, character = dialogue?.character, mix, lines, backing }: {
+    character?: CharacterVoice;
+    backing?: ParsedSong[];
     song?: ParsedSong; intent?: IntentKey; intonation?: number; prosody?: SpeechProsody; dialogue?: DialogueDelivery;
     mix?: (ctx: OfflineAudioContext, vocal: AudioNode, output: AudioNode, start: number) => void;
     lines?: readonly string[];
   } = {},
 ): Promise<RenderedStudioVoice | null> {
-  const basePitch = (chipmunk ? 278 : 154) * 2 ** ((dialogue?.pitch ?? 0) / 12);
-  const timbre = chipmunk ? 1.24 : 1;
+  const basePitch = (chipmunk ? 278 : 154) * 2 ** ((dialogue?.pitch ?? character?.pitch ?? 0) / 12);
+  const timbre = (chipmunk ? 1.24 : 1) * (character?.resonance ?? 1);
   const plan = planUtterance(text, {
-    basePitch, timbre, speed: dialogue?.speed ?? 1, expressiveness: chipmunk ? 1.35 : 1, robotMode: false, chipmunkMode: chipmunk,
-    oqBase: 0.58, breathiness: 1, nasalBias: 0,
-  }, { lang, song, intent: dialogue?.intent ?? intent, intonation: dialogue?.intonation ?? intonation, prosody, dialogue });
+    basePitch, timbre, speed: dialogue?.speed ?? character?.pace ?? 1, expressiveness: chipmunk ? 1.35 : 1, robotMode: false, chipmunkMode: chipmunk,
+    oqBase: character?.oqBase ?? 0.58, breathiness: character?.breathiness ?? 1, nasalBias: 0,
+  }, { lang, song, intent: dialogue?.intent ?? intent,
+    intonation: (dialogue?.intonation ?? intonation ?? 1) * (character?.expression ?? 1), prosody, dialogue });
   if (plan.empty) return null;
 
   const sampleRate = 24000;
@@ -218,16 +319,50 @@ export async function renderStudioVoice(
   presence.type = 'peaking';
   presence.frequency.value = 3000;
   presence.Q.value = 0.9;
-  presence.gain.value = 2;
+  presence.gain.value = backing ? -1.5 : 2;
   const limiter = ctx.createWaveShaper();
   limiter.curve = Float32Array.from({ length: 2048 }, (_, i) => Math.tanh((i / 2047 * 2 - 1) * 1.5) / 1.5);
   limiter.oversample = '2x';
   highPass.connect(warm).connect(presence);
   if (mix) mix(ctx, presence, limiter, plan.segs[0].t0);
-  else presence.connect(limiter);
+  else if (backing) {
+    // Leave headroom before the nonlinear stage and soften stacked plosive bursts.
+    const trim = ctx.createGain();
+    trim.gain.value = 0.55;
+    const soften = ctx.createBiquadFilter();
+    soften.type = 'lowpass';
+    soften.frequency.value = 5500;
+    soften.Q.value = -3;
+    presence.connect(trim).connect(soften).connect(limiter);
+  } else presence.connect(limiter);
   limiter.connect(ctx.destination);
 
-  scheduleVoice(ctx, highPass, plan, timbre, chipmunk);
+  if (song?.style === 'lion') shapeLionCall(plan);
+  if (song?.style === 'oiia') shapeOiia(plan);
+  if (song?.style === 'whistled') scheduleWhistle(ctx, highPass, plan);
+  scheduleVoice(ctx, highPass, plan, timbre, chipmunk, character?.oqBase);
+  const backingParts: BackingPerformance[] = [];
+  backing?.forEach((part, i) => {
+    const tone = timbre * (i === 0 ? 0.97 : 0.93);
+    const harmony = planUtterance(part.text, {
+      basePitch: basePitch * (i === 0 ? 0.94 : 0.82), timbre: tone, speed: 1, expressiveness: 0.9,
+      robotMode: false, chipmunkMode: chipmunk, oqBase: 0.61, breathiness: 1, nasalBias: 0,
+    }, { lang, song: part });
+    if (harmony.empty) return;
+    if (part.style === 'oiia') shapeOiia(harmony);
+    const level = ctx.createGain();
+    level.gain.value = i === 0 ? 0.72 : 0.64;
+    // Slightly separate the consonants without moving the lead or its visemes.
+    const offset = ctx.createDelay(0.03);
+    offset.delayTime.value = i === 0 ? 0.009 : 0.017;
+    backingParts.push({
+      delay: offset.delayTime.value,
+      visemes: speechVisemes(harmony.segs),
+      expression: { face: singingExpressions(harmony.segs), gestures: singingGestures(part, harmony.segs[0].t0) },
+    });
+    level.connect(offset).connect(highPass);
+    scheduleVoice(ctx, level, harmony, tone, chipmunk);
+  });
   // Each sung line is separated by a rest. Use the actual phoneme clock for captions.
   const cues: LyricCue[] = [];
   if (lines) {
@@ -240,8 +375,16 @@ export async function renderStudioVoice(
         start = undefined;
       }
     }
+    if (start !== undefined) cues.push({ start, end: plan.segs.at(-1)!.t1, text: lines[cues.length] });
   }
   const buffer = await ctx.startRendering();
-  return { buffer, visemes: speechVisemes(plan.segs), songExpressions: song ? singingExpressions(plan.segs) : undefined,
+  const last = plan.segs.at(-1);
+  return { buffer, speechEnd: last?.type === 'pause' ? last.t0 : last?.t1,
+    backingParts: backing ? backingParts : undefined,
+    visemes: speechVisemes(plan.segs),
+    songExpressions: song ? {
+      face: singingExpressions(plan.segs),
+      gestures: singingGestures(song, plan.segs[0].t0),
+    } : undefined,
     lyrics: lines ? cues : undefined };
 }

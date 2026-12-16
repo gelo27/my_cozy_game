@@ -6,7 +6,7 @@ import type { SavedPieceData } from './types/BuildingTypes';
 export const STARTER_BLUEPRINT_ID = 'starter-cabin';
 const STORAGE_PREFIX = 'cozy.house-blueprints.v1.';
 
-export interface BlueprintPart extends Pick<SavedPieceData, 'type' | 'roofConfig' | 'roofStyle' | 'roofAtticFinish'> {
+export interface BlueprintPart extends Pick<SavedPieceData, 'type' | 'roofConfig' | 'roofStyle' | 'roofAtticFinish' | 'curtain'> {
   id?: string;
   position: Vector3;
   rotation: Quaternion;
@@ -27,8 +27,8 @@ export interface SavedBlueprint extends BlueprintDraft {
 }
 
 export function blueprintParts(blueprint: SavedBlueprint): BlueprintPart[] {
-  return blueprint.pieces.map(({ id, type, position, quaternion, roofConfig, roofStyle, roofAtticFinish }) => ({
-    id, type, roofConfig, roofStyle, roofAtticFinish,
+  return blueprint.pieces.map(({ id, type, position, quaternion, roofConfig, roofStyle, roofAtticFinish, curtain }) => ({
+    id, type, roofConfig, roofStyle, roofAtticFinish, curtain,
     position: new Vector3(...position),
     rotation: new Quaternion(...quaternion).normalize(),
   }));

@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { PierRailGaps } from './PierEdges';
-import { bridgeHeight, bridgeSegments, bridgeSpan, type BridgeDef } from './BridgeTypes';
+import { bridgeHeight, bridgeSegments, bridgeSpan, rampOffsets, type BridgeDef } from './BridgeTypes';
 
 type Vertex = [x: number, y: number, z: number];
 type Ring = [Vertex, Vertex, Vertex, Vertex];
@@ -31,8 +31,10 @@ export function sampleBridgeSupports(bridge: BridgeDef, groundHeight: (x: number
     for (const dx of [-halfWidth, halfWidth]) {
       for (const dz of [-halfDepth, halfDepth]) {
         const cornerX = x + dx, cornerZ = z + dz;
-        lowest = Math.min(lowest, groundHeight(a.x + cornerX * alongZ + cornerZ * alongX,
-          a.z - cornerX * alongX + cornerZ * alongZ));
+        const offset = rampOffsets(bridge.rampEnds, cornerZ / span, cornerX);
+        const warpedZ = cornerZ + offset.skew;
+        lowest = Math.min(lowest, groundHeight(a.x + cornerX * alongZ + warpedZ * alongX,
+          a.z - cornerX * alongX + warpedZ * alongZ) - offset.crossfall);
       }
     }
     return lowest - a.y - 0.15; // Sink the piles slightly into the bed on uneven ground.
@@ -105,7 +107,8 @@ class WoodBuffers {
     this.beam([ring(left, right, top, bottom, z0), ring(left, right, top, bottom, z1)], [z0, z1]);
   }
 
-  public geometry(): THREE.BufferGeometry {
+  public geometry(warp?: (positions: number[]) => void): THREE.BufferGeometry {
+    warp?.(this.positions);
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', new THREE.Float32BufferAttribute(this.positions, 3));
     geometry.setAttribute('color', new THREE.Float32BufferAttribute(this.colors, 3));
@@ -163,7 +166,7 @@ export function buildBridge(
 ) {
   const span = bridgeSpan(bridge.a, bridge.b);
   const detailed = lod === 0;
-  const fullSegments = bridge.kind === 'pier' ? 1 : bridgeSegments(span);
+  const fullSegments = bridge.kind === undefined ? bridgeSegments(span) : 1;
   // Bound the error of the curved profile to about 4 cm, using the steeper eased curve.
   const coarseSegments = Math.max(1, Math.ceil(Math.PI * Math.sqrt(bridge.rise / 0.16)));
   const segments = detailed ? fullSegments : Math.min(fullSegments, coarseSegments);
@@ -214,7 +217,7 @@ export function buildBridge(
     if (detailed) {
       wood.beam(profile(x - postHalf * 1.18, x + postHalf * 1.18, -thickness * 0.55, -thickness - 0.12), distance);
     }
-    if (!bridge.railings) continue;
+    if (!bridge.railings || (bridge.railSides && !bridge.railSides[side === -1 ? 'left' : 'right'])) continue;
     const gaps = railGaps?.[side === -1 ? 0 : 1] ?? [];
     const runs: [number, number][] = [];
     let cursor = 0;
@@ -302,9 +305,17 @@ export function buildBridge(
     }
   }
 
+  const warp = bridge.rampEnds ? (positions: number[]) => {
+    for (let i = 0; i < positions.length; i += 3) {
+      const offset = rampOffsets(bridge.rampEnds, positions[i + 2] / span, positions[i]);
+      positions[i + 1] += offset.crossfall;
+      positions[i + 2] += offset.skew;
+    }
+  } : undefined;
+  warp?.(collisionVertices);
   return {
     origin, yaw,
-    geometry: wood.geometry(),
+    geometry: wood.geometry(warp),
     collisionVertices,
     collisionIndices,
   };

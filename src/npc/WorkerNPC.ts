@@ -401,6 +401,51 @@ export class WorkerNPC extends NPCAgent {
   /** The player has the job menu open for this worker: it stops and waits. */
   public talking = false;
   public singing: NpcSongId | null = null;
+  private songSpot: THREE.Vector3 | null = null;
+
+  public get canJoinSong(): boolean {
+    // A player-requested performance can pause ordinary work, deliveries and rest.
+    // Unlike an unsolicited visit, it doesn't require an idle, empty-handed worker.
+    return !this.asleep && this.activity !== 'toBed' && !this.talking && !this.singing &&
+      !this.isSwimming && !this.fishingTrip;
+  }
+
+  public joinSong(song: NpcSongId, spot: THREE.Vector3, origin: THREE.Vector3, back: THREE.Vector3): void {
+    // Preserve trips in progress. Release work already underway at a specific
+    // location so it cannot finish remotely from the stage after the song.
+    if (!this.target && this.busy) {
+      this.endErrand();
+      this.dropTask();
+    }
+    this.clearPath();
+    // Keep each singer on their side of the lead if the ideal spot is inside a prop.
+    const side = spot.clone().sub(origin).addScaledVector(back, -1.15).normalize();
+    const valid = (p: Point) => {
+      const dx = p.x - origin.x, dz = p.z - origin.z;
+      return Math.abs(p.y - origin.y) < 0.9 && dx * side.x + dz * side.z > 0.75 &&
+        dx * back.x + dz * back.z > 0.25 && this.lineClear(origin, p);
+    };
+    const floor = this.nav.snap(spot.x, spot.z, spot.y);
+    const position = floor && valid(floor) ? floor : this.nav.nearestWalkable(spot, 3, valid);
+    if (position) spot.set(position.x, position.y, position.z);
+    this.songSpot = spot;
+    this.singing = song;
+    this.carryMesh.visible = false;
+  }
+
+  public get inSongPosition(): boolean {
+    return !!this.songSpot && !this.isSwimming && this.grounded &&
+      this.getFeet(WorkerNPC._p).distanceToSquared(this.songSpot) <= 0.42 ** 2;
+  }
+
+  public leaveSong(): void {
+    if (this.songSpot) {
+      this.clearPath();
+      this.showCarry();
+    }
+    this.songSpot = null;
+    this.singing = null;
+  }
   private dialogueFocus: WorkerNPC | null = null;
   private playerVisit: THREE.Vector3 | null = null;
 
@@ -448,6 +493,12 @@ export class WorkerNPC extends NPCAgent {
 
     // While talking or singing, face the player and wait to make new plans.
     if ((this.talking || this.singing) && this.activity !== 'sleep') {
+      if (this.songSpot && !this.inSongPosition) {
+        this.updateTag(player);
+        const locked = this.model.isActionLocked();
+        this.drive(dt, locked ? null : this.songSpot, locked ? 0 : 4.5, player);
+        return;
+      }
       this.model.faceAnimation.setLookTarget(player, 0.53);
       this.updateTag(player);
       this.drive(dt, null, 0, player, this.model.isActionLocked() ? null : player);

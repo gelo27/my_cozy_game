@@ -1517,6 +1517,12 @@ function enInterjectionSegments(letters: string[], tk: RawToken, allowContextual
 }
 
 const EN_SONG_PRON: Record<string, string[]> = {
+  'smile': ['s', 'm', '*ay', 'l'],
+  'prance': ['p', 'r', '*ae', 'n', 's'],
+  'slipped': ['s', 'l', '*ih', 'p', 't'],
+  'reached': ['r', '*iy', 'ch', 't'],
+  'planned': ['p', 'l', '*ae', 'n', 'd'],
+  'whole': ['hh', '*ow', 'l'],
   'to': ['t', 'uw'],
   'a': ['ah'],
   'an': ['ae', 'n'],
@@ -1641,6 +1647,40 @@ function enWordToSegments(tk: RawToken, nextWordStartVowel: boolean | undefined,
   out[0].wordInitial = true;
   out[out.length - 1].wordFinal = true;
   return out;
+}
+
+// Apply weak forms after dialogue focus and breath boundaries are known.
+// Keep segment identities so focus, source offsets and mouth cues stay aligned.
+const weakForms = new Set(['can', 'at', 'as', 'am', 'was', 'from', 'than', 'them', 'does', 'but']);
+const strongForms = new Map([['to', 'uw'], ['of', 'ah'], ['and', 'ae'], ['an', 'ae'], ['a', 'ey']]);
+
+export function connectEnglishSpeech(segs: Segment[]) {
+  for (const [i, s] of segs.entries()) {
+    const word = s.w;
+    if (word?.lang !== 'en' || word.reaction) continue;
+    if (s.isVowel) {
+      const prominent = s.isStressed || s.isFocus || s.isFinalVowel;
+      const key = prominent && s.key === 'ax' ? strongForms.get(word.text)
+        : !prominent && word.isFunc && weakForms.has(word.text) ? 'ax' : undefined;
+      if (key) {
+        const spec = EN_PHONEMES[key];
+        Object.assign(s, spec, { key, char: key, dur0: spec.dur, areas: spec.areas.slice() });
+        // /æ/ lengthening before a voiced consonant doesn't carry over to schwa.
+        if (key === 'ax') s.durMul = 1;
+      }
+    }
+    if (s.wordFinal && segs[i + 1]?.type === 'gap') {
+      const next = segs[i + 2];
+      if (next?.w?.lang !== 'en' || next.w.reaction) continue;
+      // One closure across adjacent stops, especially in "want to" and "good day".
+      if (s.c === 'P' && next.c === 'P' && s.key !== 'dx') {
+        const same = s.key === next.key;
+        s.ah = 0;
+        s.af = (s.af ?? 0) * (same ? 0 : 0.32);
+        s.durMul *= same ? 0.48 : 0.76;
+      }
+    }
+  }
 }
 
 export function enTextToSegments(rawText: string, options: { isSong?: boolean } = {}): Segment[] {

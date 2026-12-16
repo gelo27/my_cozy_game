@@ -105,6 +105,58 @@ test('a local dialogue starts a real two-worker break and records both completed
   }
 });
 
+test('two real workers leave a break and a delivery route to run behind the singer', async () => {
+  const { SongGroup } = await server.ssrLoadModule('/src/npc/SongGroup.ts');
+  const physics = new PhysicsWorld();
+  await physics.init();
+  const scene = new Scene();
+  physics.world.createCollider(physics.rapier.ColliderDesc.cuboid(25, 0.1, 25).setTranslation(0, -0.1, 0));
+  // A prop occupies the left singer's ideal position.
+  physics.world.createCollider(physics.rapier.ColliderDesc.cuboid(0.32, 1, 0.32).setTranslation(-1.15, 1, -1.15));
+  physics.world.step();
+  const nav = new GridNavigator(physics, () => 0, {
+    cell: 0.5, radius: 0.28, height: 1.5, maxStepUp: 0.45, maxDrop: 1.2,
+    minFloorY: () => -1, doors: () => [],
+  });
+  const player = new Vector3(0, 0.75, 2);
+  const crew = new WorkerManager(physics, scene, nav, null, () => [], () => 0, null, new Vector3());
+  const hour = worldSettings.timeOfDay;
+  try {
+    worldSettings.timeOfDay = 12;
+    const lead = crew.spawn(new Vector3());
+    const left = crew.spawn(new Vector3(-6, 0, 2));
+    const right = crew.spawn(new Vector3(16, 0, 3));
+    crew.update(1 / 30, player);
+    left.restBreak = 8;
+    right.restoreCarry([{ itemId: 'wood', amount: 2 }]);
+    right.errand = 'deliver';
+    right.target = new Vector3(9, 0, 0);
+    const group = new SongGroup(lead, 'uk_ieva');
+    const ready = group.gather(crew.workers, player);
+    assert.equal(left.singing, 'uk_ieva');
+    assert.equal(right.singing, 'uk_ieva');
+    for (let frame = 0; frame < 210; frame++) {
+      crew.update(1 / 30, player);
+      group.update(1 / 30);
+    }
+    const voices = await ready;
+    assert.ok(voices[0] === left && voices[1] === right,
+      'actual positions ' + [left, right].map(w => w.getFeet().toArray()).join(' / '));
+    assert.ok(left.getFeet().x < 0 && right.getFeet().x > 0);
+    assert.ok(voices.every(w => w.getFeet().z < 0));
+    assert.ok(left.getFeet().distanceTo(new Vector3(-1.15, 0, -1.15)) > 0.5);
+    group.stop();
+    assert.equal(left.restBreak, 8);
+    assert.equal(right.errand, 'deliver');
+    assert.equal(right.carry[0].amount, 2);
+    assert.ok(crew.workers.every(w => !w.singing));
+  } finally {
+    worldSettings.timeOfDay = hour;
+    for (const worker of [...crew.workers]) crew.remove(worker, false);
+    physics.dispose();
+  }
+});
+
 test('a real worker walks to the visible player, speaks at conversation distance and releases navigation', async () => {
   const physics = new PhysicsWorld();
   await physics.init();

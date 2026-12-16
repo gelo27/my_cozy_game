@@ -288,6 +288,8 @@ export default function App() {
                         onSetRoofStyle={building.setRoofStyle}
                         onSetRoofAtticFinish={building.setRoofAtticFinish}
                         onToggleGableWindowTool={building.toggleGableWindowTool}
+                        onSetCurtainStyle={building.setCurtainStyle}
+                        onToggleCurtain={building.toggleCurtain}
                         onSelectHouseRoofTool={building.selectHouseRoofTool}
                         onDormerAction={building.dormerAction}
                       />

@@ -1353,6 +1353,42 @@ export class CharacterModel {
     if (this.isRiding) this.applyRidingPose();
     if (state.isSkating || this.skates || state.skateSpin !== undefined) this.updateSkatingPose(dt, state);
     else if (this.restingOnGround || this.groundRestWeight > 0) this.updateGroundRestPose(dt, state, bakedPoseInterval !== 0);
+    if (this.rig && bakedPoseInterval !== 0 && !this.isRiding && !state.isSkating && !this.groundRestWeight &&
+        state.isGrounded && !state.isMoving && !state.isSwimming && !state.isClimbing && !this.oneShot) {
+      this.updateSingingPose(dt);
+    } else {
+      this.songWeight = 0;
+    }
+  }
+
+  private songWeight = 0;
+  private songSway = 0;
+  private songOpen = 0;
+  private songPitch = 0;
+
+  private updateSingingPose(dt: number): void {
+    const pose = this.faceAnimation.singingPose();
+    if (pose) {
+      this.songWeight = 1;
+      this.songSway = pose.sway;
+      this.songOpen = pose.open + 0.22 * pose.eyeClose + 0.12 * pose.browLift;
+      this.songPitch = 0.115 * pose.nod - 0.17 * pose.eyeClose - 0.09 * pose.browLift;
+    } else {
+      if (!this.songWeight) return;
+      this.songWeight *= Math.exp(-14 * dt);
+      if (this.songWeight < 0.005) this.songWeight = 0;
+    }
+    const sway = this.songSway * this.songWeight;
+    const open = this.songOpen * this.songWeight;
+    const pitch = this.songPitch * this.songWeight;
+    const root = this.group.getWorldQuaternion(CharacterModel._rootQ);
+    this.poseLimb('body', root, 0.32 * pitch, 0.105 * sway, -0.09 * sway);
+    // Both legs are children of the torso. Counter its rotation to keep the stance stable.
+    this.poseLimb('leg_1_right', root, -0.32 * pitch, -0.105 * sway, 0.09 * sway);
+    this.poseLimb('leg_1_left', root, -0.32 * pitch, -0.105 * sway, 0.09 * sway);
+    this.poseLimb('head_1', root, pitch, -0.085 * sway, 0.045 * sway);
+    this.poseLimb('arm_1_right', root, -0.72 * open - 0.28 * sway, 0, 0.68 * open + 0.14 * sway);
+    this.poseLimb('arm_1_left', root, -0.72 * open + 0.28 * sway, 0, -0.68 * open + 0.14 * sway);
   }
 
   /** Fires onFootstep each time the playing gait clip passes one of its foot-plant moments. */

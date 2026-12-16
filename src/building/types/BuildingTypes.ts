@@ -136,6 +136,7 @@ export interface BuildingPieceDef {
 
 import type { ProceduralRoofConfig, RoofStyle } from '../ProceduralRoofSystem';
 import type { DormerStyle } from '../RoofDormers';
+import type { CurtainSettings } from '../CurtainSettings';
 
 export interface BuiltPiece {
   id: string;
@@ -146,6 +147,9 @@ export interface BuiltPiece {
   meshGroup: THREE.Group;
   /** Runtime lamp light reaching the glazing, shared by both render LODs. */
   windowGlowLevel?: number;
+  curtain?: CurtainSettings;
+  /** Runtime daylight passing through the window as the covering moves. */
+  curtainTransmission?: number;
   /** Both sides of the opening are enclosed. Computed from the room layout. */
   glassSheltered?: boolean;
   staticBody: RAPIER.RigidBody;
@@ -450,6 +454,8 @@ export interface BuildingTelemetry {
   placementReason?: string | null;
   totalPiecesBuilt: number;
   aimingAtPieceId: string | null;
+  selectedWindowId?: string;
+  selectedWindowCurtain?: CurtainSettings;
   unconfirmedWallsCount?: number;
   unconfirmedFloorsCount?: number;
   unconfirmedFoundationsCount?: number;
@@ -514,6 +520,7 @@ export interface SavedPieceData {
   rotation?: [number, number, number];
   health?: number;
   isOpen?: boolean;
+  curtain?: CurtainSettings;
   roofConfig?: ProceduralRoofConfig;
   roofStyle?: RoofStyle;
   roofAtticFinish?: string;

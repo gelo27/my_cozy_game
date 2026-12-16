@@ -6,7 +6,8 @@ import { uiScreens } from '../../ui/UiScreens';
 import { cutawayRayStart } from '../../building/BuildCutaway';
 import { IAbility, CharacterContext } from './IAbility';
 import { DORMER_HEIGHT, DORMER_WIDTH, type DormerStyle } from '../../building/RoofDormers';
-import { BuildingPieceType, BuildingTelemetry, BuiltPiece, DormerAction, HouseRoofKind, SnapResult, isSwingDoorPiece, isProceduralRoofPiece, isGlassRoofPiece, isSolidWallPiece } from '../../building/types/BuildingTypes';
+import { BuildingPieceType, BuildingTelemetry, BuiltPiece, DormerAction, HouseRoofKind, SnapResult, isSwingDoorPiece, isProceduralRoofPiece, isGlassRoofPiece, isSolidWallPiece, isWindowPiece } from '../../building/types/BuildingTypes';
+import type { CurtainStyle } from '../../building/CurtainSettings';
 import { isOutlineTile } from '../../building/FloorOutlineWalls';
 import type { OutlineFillKind } from '../../building/OutlineFill';
 import { RoofStyle } from '../../building/ProceduralRoofSystem';
@@ -966,6 +967,7 @@ export class BuildAbility implements IAbility {
       : null;
 
     const selectedRoof = this.getSelectedShingleRoof();
+    const selectedWindow = this.getSelectedWindow();
     const reason = this.blueprintSelection ? this.blueprintSelection.reason
       : this.activeBlueprintId ? this.blueprintPreview?.placement.reason : this.currentSnapResult?.validationReason;
     return {
@@ -984,6 +986,8 @@ export class BuildAbility implements IAbility {
       placementReason: reason ? t(reason as TKey) : null,
       totalPiecesBuilt: this.buildingManager ? this.buildingManager.getPieceCount() : 0,
       aimingAtPieceId: this.aimedPieceId,
+      selectedWindowId: selectedWindow?.id,
+      selectedWindowCurtain: selectedWindow?.curtain,
       unconfirmedWallsCount: this.buildingManager ? this.buildingManager.getUnconfirmedWallCount() : 0,
       unconfirmedFloorsCount: this.buildingManager ? this.buildingManager.getUnconfirmedFloorCount() : 0,
       unconfirmedFoundationsCount: this.buildingManager ? this.buildingManager.getUnconfirmedFoundationCount() : 0,
@@ -1016,6 +1020,25 @@ export class BuildAbility implements IAbility {
   private getSelectedShingleRoof(): BuiltPiece | null {
     const piece = this.pieceSelectionSystem?.getSelectedPiece();
     return piece && isProceduralRoofPiece(piece.type) && !isGlassRoofPiece(piece.type) ? piece : null;
+  }
+
+  private getSelectedWindow(): BuiltPiece | null {
+    const selected = this.pieceSelectionSystem?.getSelectedPiece();
+    return selected && isWindowPiece(selected.type) ? this.buildingManager?.getPiece(selected.id) ?? null : null;
+  }
+
+  public setCurtainStyle(id: string, style?: CurtainStyle): void {
+    const piece = this.getSelectedWindow();
+    if (!this.isBuildModeActive || !this.canBuildHere() || piece?.id !== id) return;
+    if (this.buildingManager?.setWindowCurtain(id, style ? { style, open: piece.curtain?.open ?? false } : undefined)) {
+      audioEngine.playBuildSelect();
+    }
+  }
+
+  public toggleCurtain(id: string): void {
+    if (this.isBuildModeActive && this.canBuildHere() && this.getSelectedWindow()?.id === id) {
+      this.buildingManager?.toggleWindowCurtain(id);
+    }
   }
 
   public toggleGableWindowTool(): void {

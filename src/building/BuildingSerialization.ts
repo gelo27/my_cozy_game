@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { BuildingManager } from './BuildingManager';
-import { BuildingPieceType, BuildingSceneExportData, BuiltPiece, SavedPieceData, isSwingDoorPiece } from './types/BuildingTypes';
+import { BuildingPieceType, BuildingSceneExportData, BuiltPiece, SavedPieceData, isSwingDoorPiece, isWindowPiece } from './types/BuildingTypes';
+import { isCurtainSettings } from './CurtainSettings';
 import { isProceduralRoofPiece } from './config/BuildingPiecesConfig';
 import { MODULE_SIZE } from './config/BuildingConstants';
 import { stairFlight, stairRailing } from './config/StairDimensions';
@@ -74,6 +75,7 @@ export function exportBuildingScene(
     if (piece.isOpen !== undefined) {
       saved.isOpen = piece.isOpen;
     }
+    if (piece.curtain) saved.curtain = { ...piece.curtain };
 
     if (piece.roofConfig) {
       saved.roofConfig = { ...piece.roofConfig };
@@ -223,6 +225,8 @@ export function parseBuildingSceneJson(jsonContent: string | object): BuildingSc
       quaternion: quat,
       health: typeof p.health === 'number' ? p.health : undefined,
       isOpen: typeof p.isOpen === 'boolean' ? p.isOpen : undefined,
+      curtain: isWindowPiece(p.type) && isCurtainSettings(p.curtain)
+        ? { style: p.curtain.style, open: p.curtain.open } : undefined,
       roofConfig: p.roofConfig && typeof p.roofConfig === 'object' ? sanitizeRoofConfig(p.roofConfig) : undefined,
       roofStyle: typeof p.roofStyle === 'string' ? normalizeRoofStyle(p.roofStyle) : undefined,
       roofAtticFinish: typeof p.roofAtticFinish === 'string' ? normalizeRoofAtticFinish(p.roofAtticFinish) : undefined,
@@ -326,6 +330,7 @@ export function importBuildingScene(
       if (pieceData.isOpen && isSwingDoorPiece(piece.type)) {
         buildingManager.toggleDoor(piece.id);
       }
+      if (pieceData.curtain) buildingManager.setWindowCurtain(piece.id, pieceData.curtain);
     }
 
     buildingManager.setNextPieceId(maxIdNum);

@@ -39,6 +39,7 @@ import { NpcAnimationView } from '../npc/NpcAnimationView';
 import { MAX_WORKERS, WORKER_HIRE_COST, WorkerManager } from '../npc/WorkerManager';
 import { CROP_DEFINITIONS, CROP_TYPES } from '../farming/types/FarmingTypes';
 import { DISH_ORDER, WorkerNPC } from '../npc/WorkerNPC';
+import { SongGroup } from '../npc/SongGroup';
 import type { WorkerRole } from '../npc/TaskBoard';
 import { FarmStorage, STORAGE_CHEST } from '../npc/FarmStorage';
 import { t, dataName, getLang } from '../i18n/i18n';
@@ -86,7 +87,7 @@ function clockLabel(hour: number): string {
 export interface GameplayPrompt {
   text: string;
   key: string;
-  action: 'fish' | 'pet' | 'cook' | 'shop' | 'storage' | 'npc' | 'worker' | 'explore' | 'mill' | 'sleep' | 'flowers' | 'door';
+  action: 'fish' | 'pet' | 'cook' | 'shop' | 'storage' | 'npc' | 'worker' | 'explore' | 'mill' | 'sleep' | 'flowers' | 'door' | 'curtain';
   secondary?: { text: string; key: string; action: 'treat' };
 }
 
@@ -135,6 +136,7 @@ const FAINT_RAGDOLL_MS = 2800;
 export class GameplayManager {
   private readonly npcAnimationView = new NpcAnimationView();
   public readonly npcVoice = new NpcVoice();
+  private songGroup?: SongGroup;
   public readonly dialogue = new DialogueEngine({
     when: () => this.workers ? tomorrowRest(worldSettings.day) : undefined,
     available: (worker) => this.workers !== null && !this.workers.agreements.pendingFor(worker.slot),
@@ -517,6 +519,7 @@ export class GameplayManager {
     this.npcAudioDriving = isDriving;
     this.npcVoice.updateListener(pos);
     this.workers?.update(dt, pos, animationView);
+    this.songGroup?.update(dt);
     if (this.panel === 'workerDialogue' && !this.workerInDialogueRange(this.menuWorker, pos)) this.openPanel(null);
     const canHear = this.canHearAmbientNpc && !document.hidden;
     const inEarshot = (worker: WorkerNPC) => worker.cognitiveLod !== 'far' &&
@@ -717,6 +720,15 @@ export class GameplayManager {
     const ex = this.explore?.prompt;
     if (ex) consider({ text: ex.text, key: 'E', action: 'explore' }, ex.pos ?? null);
 
+    const curtainedWindow = this.character.buildAbility?.buildingManager?.getNearbyCurtain(pos, facing);
+    if (curtainedWindow?.curtain) {
+      const { style, open } = curtainedWindow.curtain;
+      const key = style === 'blinds'
+        ? (open ? 'curtain.playCloseBlinds' : 'curtain.playOpenBlinds')
+        : (open ? 'curtain.playClose' : 'curtain.playOpen');
+      consider({ text: t(key), key: 'E', action: 'curtain' }, curtainedWindow.position);
+    }
+
     // A bed: sleep through the night (once a night, evenings and early mornings only)
     this.bedInReach = this.findBedNear(pos, BED_REACH);
     if (this.bedInReach) {
@@ -859,6 +871,10 @@ export class GameplayManager {
       this.trySleep();
     } else if (action === 'flowers') {
       this.pickFlowers(pos);
+    } else if (action === 'curtain') {
+      const manager = this.character.buildAbility?.buildingManager;
+      const curtainedWindow = manager?.getNearbyCurtain(pos, this.character.getFacingDirection());
+      if (curtainedWindow && manager?.toggleWindowCurtain(curtainedWindow.id)) this.promptTimer = 0;
     } else if (action === 'door') {
       // The touch button (the E key reaches the door through BuildAbility)
       const bm = this.character.buildAbility?.buildingManager;
@@ -1123,12 +1139,14 @@ export class GameplayManager {
     const worker = this.menuWorker;
     if (!worker || this.workers?.byId(worker.id) !== worker || worker.asleep) return;
     this.openPanel(null);
-    if (worker.singing) this.npcVoice.stopSong();
+    if (worker.singing || song) this.npcVoice.stopSong();
     if (!song) return;
-    worker.singing = song;
+    const group = this.songGroup = new SongGroup(worker, song);
+    const lineup = group.gather(this.workers.workers, this.playerPosition);
     void this.npcVoice.sing(worker, worker.model.group.position, song, () => {
-      worker.singing = null;
-    }).then((started) => {
+      group.stop();
+      this.songGroup = undefined;
+    }, lineup).then((started) => {
       if (!started) this.onNotify(t('workers.songUnavailable'), 'info');
     });
   }

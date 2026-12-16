@@ -1845,6 +1845,7 @@ export const SONG_DELIVERY: Record<string, { consonant: number; attack: number; 
 };
 
 export interface SongNote {
+  accent?: number;
   midi?: number;
   from?: number;
   to?: number;
@@ -1905,7 +1906,7 @@ export function parseSong(score: string, bpm: number, transpose: 'auto' | number
       (Object.hasOwn(IOTATED_VOWELS, vowels[0]) && vowels.slice(1).every(v => v === IOTATED_VOWELS[vowels[0]]))
     );
     const validSyllable = isLatinSyllable ? latinClusters >= 1 && latinClusters <= 2 : (cyrValid && singleSustainedCyrVowel);
-    if (!validSyllable || (join && (!text || text.endsWith('\n')))) {
+    if ((!validSyllable && spelling !== 'ммм') || (join && (!text || text.endsWith('\n')))) {
       throw Error('Рядок ' + (i + 1) + ' має містити один склад.');
     }
     if (!pitch) throw Error('Вкажіть ноту від C3 до B4 у рядку ' + (i + 1) + '.');

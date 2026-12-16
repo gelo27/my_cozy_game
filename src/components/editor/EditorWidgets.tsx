@@ -4,9 +4,14 @@ export const btn = 'flex items-center justify-center rounded-lg transition-color
 export const chip = (on: boolean) =>
   `${btn} gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold ${on ? 'bg-sky-500 text-white' : 'bg-white/5 text-zinc-300 hover:bg-white/10'}`;
 
-export const Section: React.FC<{ title: string; children: React.ReactNode; right?: React.ReactNode }> = ({ title, children, right }) => {
+export const Section: React.FC<{ title: string; children: React.ReactNode; right?: React.ReactNode; defaultOpen?: boolean }> = ({
+  title, children, right, defaultOpen = true,
+}) => {
   const [open, setOpen] = useState(() => {
-    try { return localStorage.getItem(`editor.section.${title}`) !== '0'; } catch { return true; }
+    try {
+      const stored = localStorage.getItem(`editor.section.${title}`);
+      return stored === null ? defaultOpen : stored !== '0';
+    } catch { return defaultOpen; }
   });
   useEffect(() => {
     const reveal = (event: Event) => {

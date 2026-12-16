@@ -1,5 +1,5 @@
 import { Vector3, type Ray } from 'three';
-import { bridgeSpan, MIN_BRIDGE_SPAN, MAX_BRIDGE_SPAN, type BridgeDef } from './BridgeTypes';
+import { bridgeSpan, BRIDGE_RANGES, MIN_BRIDGE_SPAN, MAX_BRIDGE_SPAN, rampOffsets, type BridgeDef, type RampEnd } from './BridgeTypes';
 
 export interface PierEdge {
   start: Vector3;
@@ -10,6 +10,8 @@ export interface PierEdge {
 export interface PierAnchor {
   point: Vector3;
   outward: Vector3;
+  maxWidth?: number;
+  grade?: number;
 }
 
 export type PierRailGaps = [left: [number, number][], right: [number, number][]];
@@ -26,9 +28,13 @@ export function pierEdges(def: BridgeDef): PierEdge[] {
     [-half - platform.overhang, span + platform.depth], [half + platform.overhang, span + platform.depth],
     [half + platform.overhang, span], [half, span], [half, 0],
   ] : [[-half, 0], [-half, span], [half, span], [half, 0]];
-  const points = outline.map(([x, z]) => new Vector3(
-    a.x + x * dz + z * dx, a.y + Math.min(z / span, 1) * (b.y - a.y), a.z - x * dx + z * dz,
-  ));
+  const points = outline.map(([x, z]) => {
+    const t = Math.min(z / span, 1);
+    const offset = rampOffsets(def.rampEnds, t, x);
+    const along = z + offset.skew;
+    return new Vector3(a.x + x * dz + along * dx, a.y + t * (b.y - a.y) + offset.crossfall,
+      a.z - x * dx + along * dz);
+  });
   return points.map((start, i) => {
     const end = points[(i + 1) % points.length];
     const outward = new Vector3(start.z - end.z, 0, end.x - start.x).normalize();
@@ -36,11 +42,11 @@ export function pierEdges(def: BridgeDef): PierEdge[] {
   });
 }
 
-export function pickPierAnchor(ray: Ray, edges: readonly PierEdge[], width: number, from?: PierAnchor): PierAnchor | null {
+export function pickPierAnchor(ray: Ray, edges: readonly PierEdge[], width: number, from?: PierAnchor, fitRamp = false): PierAnchor | null {
   const onEdge = new Vector3();
   const onRay = new Vector3();
   const along = new Vector3();
-  let best = 0.65 ** 2;
+  let best = (fitRamp ? 1.1 : 0.65) ** 2;
   let result: PierAnchor | null = null;
   for (const edge of edges) {
     const { start, end, outward } = edge;
@@ -49,6 +55,7 @@ export function pickPierAnchor(ray: Ray, edges: readonly PierEdge[], width: numb
     if (distance > best || onRay.distanceToSquared(ray.origin) > 300 ** 2) continue;
     along.subVectors(end, start);
     const length = Math.hypot(along.x, along.z);
+    if (fitRamp && length < BRIDGE_RANGES.width.min) continue;
     const inset = Math.min(0.5, width / (2 * length));
     let t: number;
     if (from) {
@@ -64,9 +71,21 @@ export function pickPierAnchor(ray: Ray, edges: readonly PierEdge[], width: numb
       t = Math.max(inset, Math.min(1 - inset, fraction));
     }
     result = { point: start.clone().addScaledVector(along, t), outward };
+    if (fitRamp) {
+      result.maxWidth = 2 * length * Math.min(t, 1 - t);
+      result.grade = along.y / length;
+    }
     best = distance;
   }
   return result;
+}
+
+export function rampEndAt(anchor: PierAnchor, dx: number, dz: number, end: 'a' | 'b'): RampEnd | null {
+  const normal = anchor.outward;
+  const facing = normal.x * dx + normal.z * dz;
+  if ((end === 'a' ? facing : -facing) <= 0.05) return null;
+  // The tangent runs along the selected edge. Project it onto the ramp's local axes.
+  return { skew: (normal.z * dx - normal.x * dz) / facing, crossfall: (anchor.grade ?? 0) / facing };
 }
 
 export function pierRailGaps(def: BridgeDef, neighbors: readonly PierEdge[]): PierRailGaps {
@@ -93,42 +112,29 @@ export function pierRailGaps(def: BridgeDef, neighbors: readonly PierEdge[]): Pi
   return [gaps(edges[0]), gaps(edges[edges.length - 2])];
 }
 
-interface DeckFootprint {
-  center: Vector3;
-  right: Vector3;
-  forward: Vector3;
-  halfWidth: number;
-  halfLength: number;
+function pierFootprints(def: BridgeDef): Vector3[][] {
+  const points = pierEdges(def).map(({ start }) => start);
+  if (!def.platform) return [points];
+  return [[points[0], points[1], points[6], points[7]], [points[2], points[3], points[4], points[5]]];
 }
 
-function pierFootprints(def: BridgeDef): DeckFootprint[] {
-  const { a, b, width, platform } = def;
-  const length = bridgeSpan(a, b);
-  const forward = new Vector3((b.x - a.x) / length, 0, (b.z - a.z) / length);
-  const right = new Vector3(forward.z, 0, -forward.x);
-  const rectangles = [{
-    center: new Vector3((a.x + b.x) / 2, 0, (a.z + b.z) / 2),
-    right, forward, halfWidth: width / 2, halfLength: length / 2,
-  }];
-  if (platform) {
-    rectangles.push({
-      center: new Vector3(b.x, 0, b.z).addScaledVector(forward, platform.depth / 2),
-      right, forward, halfWidth: width / 2 + platform.overhang, halfLength: platform.depth / 2,
-    });
+function footprintsOverlap(a: Vector3[], b: Vector3[]): boolean {
+  for (const deck of [a, b]) for (let i = 0; i < deck.length; i++) {
+    const p = deck[i], q = deck[(i + 1) % deck.length];
+    const dx = p.z - q.z, dz = q.x - p.x;
+    const project = (v: Vector3) => dx * v.x + dz * v.z;
+    const ours = a.map(project), theirs = b.map(project);
+    const tolerance = 0.025 * Math.hypot(dx, dz);
+    if (Math.max(...ours) <= Math.min(...theirs) + tolerance || Math.max(...theirs) <= Math.min(...ours) + tolerance) return false;
   }
-  return rectangles;
+  return true;
 }
 
 export function pierOverlaps(def: BridgeDef, other: BridgeDef): boolean {
-  const bottom = (pier: BridgeDef) => Math.min(pier.a.y, pier.b.y) - pier.thickness;
-  const top = (pier: BridgeDef) => Math.max(pier.a.y, pier.b.y);
-  if (bottom(def) >= top(other) || bottom(other) >= top(def)) return false;
+  const ours = pierFootprints(def);
   const theirs = pierFootprints(other);
-  const radius = (deck: DeckFootprint, axis: Vector3) =>
-    deck.halfWidth * Math.abs(deck.right.dot(axis)) + deck.halfLength * Math.abs(deck.forward.dot(axis));
-  return pierFootprints(def).some((ours) => theirs.some((deck) => {
-    const difference = deck.center.clone().sub(ours.center);
-    return [ours.right, ours.forward, deck.right, deck.forward].every((axis) =>
-      Math.abs(difference.dot(axis)) < radius(ours, axis) + radius(deck, axis) - 0.025);
-  }));
+  const aHeight = ours.flat().map((p) => p.y), bHeight = theirs.flat().map((p) => p.y);
+  if (Math.min(...aHeight) - def.thickness >= Math.max(...bHeight) ||
+      Math.min(...bHeight) - other.thickness >= Math.max(...aHeight)) return false;
+  return ours.some((a) => theirs.some((b) => footprintsOverlap(a, b)));
 }

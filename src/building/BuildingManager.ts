@@ -7,6 +7,7 @@ import {
   BuildingPieceType,
   BuiltPiece,
   isDoorPiece,
+  isWindowPiece,
   isWindowOrDoorPiece,
   isSolidWallPiece,
   getWallHalfWidth,
@@ -55,6 +56,8 @@ import { ARCH_DOOR_HINGE_X, doorwayClearance } from './OpeningContour';
 import { getArchedDoorFrame, getArchedDoorPanelCollider } from './config/meshes/OpeningGeometry';
 import { WallPaintingSystem, WallCellHitInfo, PaintChangeScope } from './WallPaintingSystem';
 import { computeFlippedWalls, isWindowFrameFlipped } from './WallSides';
+import { WindowCurtains } from './WindowCurtains';
+import { isCurtainSettings, type CurtainSettings } from './CurtainSettings';
 import { setWallPieceFlipped } from './config/DefaultWallMaterials';
 import { isFurniturePiece } from './furniture/FurnitureCatalog';
 import { exportBuildingScene, importBuildingScene, downloadBuildingSceneAsJson } from './BuildingSerialization';
@@ -138,6 +141,8 @@ export class BuildingManager {
   public roofMapRevision = 0;
   /** Door open/close only changes colliders around that door, so navigation forgets just those cells. */
   public onDoorToggled: ((piece: BuiltPiece) => void) | null = null;
+  /** A curtain edit only changes saved decoration, so it does not bump the collision revision. */
+  public onCurtainsChanged: (() => void) | null = null;
   public onNavigationChanged: ((bounds: THREE.Box3) => void) | null = null;
   private readonly roofBoundsBeforePreview = new WeakMap<BuiltPiece, THREE.Box3>();
   public group: THREE.Group;
@@ -155,6 +160,8 @@ export class BuildingManager {
   // flushPendingRegeneration() (called from the game loop) does the actual rebuild.
   /** `revision` the outer/inner wall sides were last worked out for */
   private wallSidesRevision = -1;
+  private flippedWalls = new Set<string>();
+  private readonly curtains = new WindowCurtains();
   /** Shingle style new roofs get */
   public defaultRoofStyle: RoofStyle = DEFAULT_ROOF_STYLE;
   public defaultRoofAtticFinish = DEFAULT_ROOF_ATTIC_FINISH;
@@ -236,7 +243,7 @@ export class BuildingManager {
   }
 
   /** Rebuilds the baked chunks marked dirty since the last call. Cheap no-op when nothing changed. */
-  public flushPendingRegeneration(): void {
+  public flushPendingRegeneration(playerPosition?: THREE.Vector3, frameTime?: number): void {
     this.updateWallSides();
     if (this.houseLodRevision !== this.revision || this.houseLodRoofRevision !== this.roofMapRevision) {
       this.houseLodRevision = this.revision;
@@ -252,8 +259,10 @@ export class BuildingManager {
       this.greenhouseBatch.rebuild(this.pieces.values(), (id) => this.liveGreenhouseIds.has(id));
     }
     const now = performance.now();
-    const dt = this.lastFlushAt ? Math.min(0.25, (now - this.lastFlushAt) / 1000) : 0;
+    const dt = frameTime ?? (this.lastFlushAt ? Math.min(0.25, (now - this.lastFlushAt) / 1000) : 0);
     this.lastFlushAt = now;
+    this.curtains.update(dt, (piece, live) => this.staticBatch.setLive(piece, live), playerPosition,
+      (center, radius) => this.getPiecesNear(center, radius), userSettings.graphicsQuality === 'performance' ? 1 : 2);
     this.staticBatch.flush(dt, this.pieces);
     this.syncAttachedPieces();
   }
@@ -463,6 +472,7 @@ export class BuildingManager {
     this.wallSidesRevision = this.revision;
     const pieces = this.getAllPieces();
     const flipped = computeFlippedWalls(pieces, (c, r) => this.getPiecesNear(c, r));
+    this.flippedWalls = flipped;
     const changed = this.wallPaintingSystem.setFlippedWalls(flipped);
     if (changed.length) this.houseLod.invalidateShells(changed);
     for (const id of changed) {
@@ -474,10 +484,12 @@ export class BuildingManager {
     const turnedWindows: string[] = [];
     for (const piece of pieces) {
       const frame = piece.meshGroup.getObjectByName(RECTANGULAR_WINDOW_FRAME);
-      if (!frame) continue;
+      if (!frame && !piece.curtain) continue;
       const wallCandidates = this.getPiecesNear(piece.position, 5);
-      const yaw = isWindowFrameFlipped(piece, wallCandidates, flipped) ? Math.PI : 0;
-      if (frame.rotation.y === yaw) continue;
+      const isFlipped = isWindowFrameFlipped(piece, wallCandidates, flipped);
+      if (piece.curtain && this.curtains.setSide(piece, isFlipped)) this.staticBatch.markPiece(piece);
+      const yaw = isFlipped ? Math.PI : 0;
+      if (!frame || frame.rotation.y === yaw) continue;
       frame.rotation.y = yaw;
       frame.updateMatrix();
       frame.updateMatrixWorld(true);
@@ -487,6 +499,62 @@ export class BuildingManager {
     if (turnedWindows.length) this.houseLod.invalidateShells(turnedWindows);
   }
 
+  public setWindowCurtain(id: string, settings?: CurtainSettings): boolean {
+    const piece = this.pieces.get(id);
+    if (!piece || !isWindowPiece(piece.type) || (settings && !isCurtainSettings(settings))) return false;
+    const previous = piece.curtain;
+    if (previous?.style === settings?.style && previous?.open === settings?.open) return false;
+
+    this.curtains.remove(piece);
+    this.staticBatch.setLive(piece, false);
+    piece.curtain = settings && { ...settings };
+    if (piece.curtain) {
+      this.curtains.attach(piece, piece.curtain);
+      this.curtains.setSide(piece, isWindowFrameFlipped(piece, this.getPiecesNear(piece.position, 5), this.flippedWalls));
+    }
+    this.staticBatch.markPiece(piece);
+    this.onCurtainsChanged?.();
+    return true;
+  }
+
+  public toggleWindowCurtain(id: string): boolean {
+    const piece = this.pieces.get(id);
+    if (!piece?.curtain) return false;
+    const open = !piece.curtain.open;
+    if (!this.curtains.animate(piece, open)) return false;
+    piece.curtain = { ...piece.curtain, open };
+    this.staticBatch.setLive(piece, true);
+    this.onCurtainsChanged?.();
+    return true;
+  }
+
+  /** Curtains can be reached from the room side of the window the player is facing. */
+  public getNearbyCurtain(position: THREE.Vector3, facing: THREE.Vector3): BuiltPiece | null {
+    if (!this.curtains.size) return null;
+    let nearest: BuiltPiece | null = null;
+    let distance = 2.15;
+    const offset = new THREE.Vector3();
+    const normal = new THREE.Vector3();
+    const eye = position.clone().add(new THREE.Vector3(0, 0.55, 0));
+    for (const piece of this.getPiecesNear(position, 3.5)) {
+      if (!piece.curtain) continue;
+      offset.subVectors(eye, piece.position);
+      const range = Math.hypot(offset.x, offset.z);
+      if (range >= distance || Math.abs(offset.y) > getWallHalfHeight(piece.type) + 0.25) continue;
+      if (-(offset.x * facing.x + offset.z * facing.z) < range * 0.32) continue;
+      normal.set(0, 0, 1).applyQuaternion(piece.quaternion);
+      if (offset.dot(normal) * (this.curtains.isFlipped(piece) ? 1 : -1) < 0.15) continue;
+      const rayLength = offset.length();
+      // Stop at the inner trim, before the window's own collider.
+      const sightDistance = rayLength - 0.30;
+      if (sightDistance > 0 && this.physics.castRay(eye, offset.multiplyScalar(-1 / rayLength), sightDistance, true,
+        undefined, this.physics.packCollisionGroups(COLLISION_GROUPS.ENVIRONMENT, COLLISION_GROUPS.ENVIRONMENT))) continue;
+      nearest = piece;
+      distance = range;
+    }
+    return nearest;
+  }
+
   /**
    * Copies style / wallpapers from sourcePieceId to targetPieceId and regenerates wall visuals.
    */
@@ -494,6 +562,9 @@ export class BuildingManager {
     const sourcePiece = this.pieces.get(sourcePieceId);
     const targetPiece = this.pieces.get(targetPieceId);
     if (!sourcePiece || !targetPiece) return false;
+    if (isWindowPiece(sourcePiece.type) && isWindowPiece(targetPiece.type)) {
+      this.setWindowCurtain(targetPieceId, sourcePiece.curtain);
+    }
 
     if (sourcePiece.roofConfig && targetPiece.roofConfig) {
       if (sourcePiece.roofConfig.overhang !== undefined) {
@@ -1711,6 +1782,7 @@ export class BuildingManager {
     const piece = this.pieces.get(id);
     if (!piece) return false;
 
+    this.curtains.remove(piece);
     this.continuousWallSystem.unregisterPiece(piece);
 
     // 1. Remove from physics
@@ -2152,6 +2224,7 @@ export class BuildingManager {
         if (part.roofConfig) this.updateRoofConfig(piece.id, structuredClone(part.roofConfig));
         if (part.roofStyle) this.setRoofStyle(piece.id, part.roofStyle);
         if (part.roofAtticFinish) this.setRoofAtticFinish(piece.id, part.roofAtticFinish);
+        if (part.curtain) this.setWindowCurtain(piece.id, part.curtain);
       }
       if (placed.length === transforms.length) {
         if (wallPainting) this.wallPaintingSystem.applyBlueprintPaint(wallPainting, ids);
@@ -2324,6 +2397,7 @@ export class BuildingManager {
     this.continuousWallSystem.dispose();
     this.greenhouseBatch.dispose();
     this.staticBatch.dispose();
+    this.curtains.dispose();
     this.houseLod.dispose();
     if (this.group.parent) {
       this.group.parent.remove(this.group);

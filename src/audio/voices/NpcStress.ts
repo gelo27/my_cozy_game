@@ -3,6 +3,7 @@ import NPC_PHRASES from './phrases.json';
 import { getNpcDelivery, UK_CHIPMUNK_PROSODY, type NpcDelivery } from './NpcDelivery';
 import { STRESS_MARK, stripStress, ukrainianLines } from './npc-stress.mjs';
 import type { RenderedStudioVoice } from './physical/renderStudioVoice';
+import type { CharacterVoice } from './CharacterVoice';
 
 export type NpcPhrase = keyof typeof NPC_PHRASES;
 const STORAGE_KEY = 'farm-npc-stress';
@@ -44,20 +45,22 @@ const cache = new Map<string, NpcDelivery & { text: string; audio: Promise<Rende
 
 export function loadSynthesizedVoice(
   phrase: NpcPhrase, language: NpcSpeechLanguage, style: NpcVoiceStyle, text: string,
+  character?: CharacterVoice,
 ): Promise<RenderedStudioVoice | null> {
-  const key = `${style}:${language}:${phrase}`;
+  const key = `${style}:${language}:${phrase}` + (character ? JSON.stringify(character) : '');
   const delivery = getNpcDelivery(phrase, language);
   const cached = cache.get(key);
   if (cached?.text === text && cached.intent === delivery.intent && cached.intonation === delivery.intonation) return cached.audio;
   const chipmunk = style === 'chipmunk';
   const prosody = chipmunk && language === 'uk' ? UK_CHIPMUNK_PROSODY[phrase] : undefined;
   const audio = import('./physical/renderStudioVoice')
-    .then(({ renderStudioVoice }) => renderStudioVoice(text, language, chipmunk, { ...delivery, prosody }))
+    .then(({ renderStudioVoice }) => renderStudioVoice(text, language, chipmunk, { ...delivery, prosody, character }))
     .catch(() => null)
     .then((buffer) => {
       if (!buffer && cache.get(key)?.audio === audio) cache.delete(key);
       return buffer;
     });
   cache.set(key, { text, ...delivery, audio });
+  if (cache.size > 96) cache.delete(cache.keys().next().value!);
   return audio;
 }

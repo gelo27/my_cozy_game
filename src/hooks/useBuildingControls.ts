@@ -2,6 +2,7 @@ import { t } from '../i18n/i18n';
 import { BuildingPieceType, BuildingTelemetry, HouseRoofKind, DormerAction } from '../building/types/BuildingTypes';
 import { PaintingToolMode } from '../building/WallPaintingSystem';
 import { RoofStyle } from '../building/ProceduralRoofSystem';
+import type { CurtainStyle } from '../building/CurtainSettings';
 import { GameEngine } from '../engine/GameEngine';
 import { AddLog } from './useConsoleLog';
 import { ShowToast } from './useToast';
@@ -99,6 +100,8 @@ export function useBuildingControls(
     setRoofStyle: (style: RoofStyle) => withBuild(build => build.setRoofStyle(style)),
     setRoofAtticFinish: (finish: string) => withBuild(build => build.setRoofAtticFinish(finish)),
     toggleGableWindowTool: () => withBuild(build => build.toggleGableWindowTool()),
+    setCurtainStyle: (id: string, style?: CurtainStyle) => withBuild(build => build.setCurtainStyle(id, style)),
+    toggleCurtain: (id: string) => withBuild(build => build.toggleCurtain(id)),
 
     fillOutline: () =>
       withBuild(build => {

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Sparkles, Droplet, Wheat, Sprout, Axe, Pickaxe, Coffee, MessageCircle, Music2, Square, Zap, Utensils, X } from 'lucide-react';
-import { NPC_SONGS, type NpcSongId } from '../../audio/voices/npcSongs';
+import { NPC_SONGS, songTitle, type NpcSongId } from '../../audio/voices/npcSongs';
+import { getNpcSpeechLanguage } from '../../audio/NpcVoice';
 import { GameplayManager } from '../../gameplay/GameplayManager';
 import { WORKER_ROLES, WorkerRole } from '../../npc/TaskBoard';
 import { t, useLang } from '../../i18n/i18n';
@@ -28,6 +29,12 @@ const ROLE_LABEL: Record<WorkerRole, TKey> = {
 /** The menu closes when the player walks this far from where it was opened (m). */
 const CLOSE_DIST = 3;
 const OPTIONS = [...WORKER_ROLES, 'sing'] as const;
+const SONG_KEYS = "1234567890-=[];,./\\'";
+const PUNCTUATION: Record<string, string> = {
+  Quote: "'",
+  Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']',
+  Semicolon: ';', Comma: ',', Period: '.', Slash: '/', Backslash: '\\',
+};
 const SONG_IDS = Object.keys(NPC_SONGS) as NpcSongId[];
 const N = OPTIONS.length;
 const STEP = (Math.PI * 2) / N;
@@ -60,6 +67,17 @@ export const WorkerRadialMenu: React.FC<{ gameplay: GameplayManager }> = ({ game
   const ringRef = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<number | null>(null);
   const [showSongs, setShowSongs] = useState(false);
+  const [candidate, setCandidate] = useState<NpcSongId | null>(null);
+  useEffect(() => {
+    if (!showSongs) return;
+    const playback = import('../../audio/voices/SongPlayback').catch(() => null);
+    if (!candidate) return;
+    // Avoid fetching every row as the pointer moves down the list.
+    const timer = window.setTimeout(() => {
+      void playback.then(module => module?.prepareSong(candidate, getNpcSpeechLanguage()));
+    }, 100);
+    return () => window.clearTimeout(timer);
+  }, [showSongs, candidate]);
   const pressed = useRef(false);
 
   const read = (): Snap | null => {
@@ -68,7 +86,7 @@ export const WorkerRadialMenu: React.FC<{ gameplay: GameplayManager }> = ({ game
     if (!w || !crew) return null;
     return {
       name: w.name, role: w.role, energy: Math.round(w.energy), food: Math.round(w.food),
-      doing: w.singing ? t('workers.singing', { song: NPC_SONGS[w.singing].title }) : crew.doingText(w),
+      doing: w.singing ? t('workers.singing', { song: songTitle(w.singing, getNpcSpeechLanguage()) }) : crew.doingText(w),
       singing: w.singing !== null,
       asleep: w.asleep,
     };
@@ -107,7 +125,8 @@ export const WorkerRadialMenu: React.FC<{ gameplay: GameplayManager }> = ({ game
   // The hotbar leaves the number keys alone while a panel is open.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const n = Number(e.key);
+      const key = PUNCTUATION[e.code] ?? e.key;
+      const n = showSongs ? SONG_KEYS.indexOf(key) + 1 : Number(e.key);
       const count = showSongs ? SONG_IDS.length : N;
       if (Number.isInteger(n) && n >= 1 && n <= count && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
@@ -167,19 +186,23 @@ export const WorkerRadialMenu: React.FC<{ gameplay: GameplayManager }> = ({ game
         onClick={(e) => { if (e.target === e.currentTarget) close(); }}
         onContextMenu={(e) => { e.preventDefault(); close(); }}
       >
-        <section aria-label={t('workers.chooseSong')} className="w-[min(86vw,300px)] rounded-2xl border-2 border-[#e9dcc3] bg-[#fffaf0] p-4 text-[#4a3b2a] shadow-xl">
+        <section aria-label={t('workers.chooseSong')} className="max-h-[90dvh] w-[min(86vw,320px)] overflow-y-auto rounded-2xl border-2 border-[#e9dcc3] bg-[#fffaf0] p-4 text-[#4a3b2a] shadow-xl">
           <h2 className="mb-3 text-center text-sm font-extrabold">{t('workers.chooseSong')}</h2>
           <div className="space-y-2">
             {SONG_IDS.map((id, index) => (
               <button
                 key={id}
                 type="button"
+                onPointerEnter={event => { if (event.pointerType === 'mouse') setCandidate(id); }}
+                onPointerLeave={() => setCandidate(null)}
+                onFocus={() => setCandidate(id)}
+                onBlur={() => setCandidate(null)}
                 onClick={() => gameplay.setWorkerSong(id)}
                 className="flex min-h-11 w-full items-center gap-2 rounded-xl border border-[#e9dcc3] px-3 text-left text-sm font-bold hover:bg-[#e8d4ad]"
               >
                 <Music2 className="h-4 w-4 shrink-0" />
-                <span className="flex-1" lang={NPC_SONGS[id].lang}>{NPC_SONGS[id].title}</span>
-                <kbd className="hidden text-xs text-[#8a7556] [@media(hover:hover)]:block">{index + 1}</kbd>
+                <span className="flex-1" lang={getNpcSpeechLanguage()}>{songTitle(id, getNpcSpeechLanguage())}</span>
+                <kbd className="hidden text-xs text-[#8a7556] [@media(hover:hover)]:block">{SONG_KEYS[index]}</kbd>
               </button>
             ))}
           </div>

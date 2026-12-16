@@ -10,6 +10,7 @@ import { RiverPanel } from './RiverPanel';
 import { BridgePanel } from './BridgePanel';
 import { MusicPanel } from './MusicPanel';
 import { NpcVoicePanel } from './NpcVoicePanel';
+import { CharacterVoicePanel } from './CharacterVoicePanel';
 import { CavePanel } from './CavePanel';
 import { ScenePanel } from './ScenePanel';
 import { RenderPanel } from './RenderPanel';
@@ -138,7 +139,7 @@ export const EditorUI: React.FC<EditorUIProps> = (props) => {
       ['atmo', 'Час доби'], ['atmo', 'Пора року'], ['atmo', 'Погода'], ['atmo', 'Полярне сяйво'], ['atmo', 'Нічні джерела світла'],
       ['atmo', 'Голоси птахів'], ['atmo', 'Вода'], ['water', 'Параметри хвиль'], ['veg', 'Трава'],
       ['veg', 'Дерева'], ['scene', 'Швидкі перевірки'], ['scene', 'Ієрархія сцени'], ['save', 'Пресети середовища'],
-      ['render', 'Колір та експозиція'], ['debug', 'Продуктивність'], ['debug', 'Сценарії перевірки'],
+      ['render', 'Колір та експозиція'], ['debug', 'Продуктивність'], ['debug', 'Сценарії перевірки'], ['debug', 'Голоси NPC'],
     ].map(([tabId, label]) => ({ key: `section:${tabId}:${label}`, label, icon: Search })),
   ];
   const selectNav = (key: string) => {
@@ -262,7 +263,10 @@ export const EditorUI: React.FC<EditorUIProps> = (props) => {
           }} />
         </React.Suspense>}
         {tab === 'music' && <MusicPanel />}
-        {tab === 'voice' && <NpcVoicePanel voice={world.gameplay.npcVoice} />}
+        {tab === 'voice' && <>
+          <CharacterVoicePanel gameplay={world.gameplay} />
+          <NpcVoicePanel voice={world.gameplay.npcVoice} />
+        </>}
         {tab === 'save' && <SavePanel engine={engine} notify={props.notify} />}
         {tab === 'debug' && <DebugTab {...props} />}
       </div>
@@ -2215,6 +2219,7 @@ const DebugTab: React.FC<EditorUIProps> = ({ engine, stats, isWireframe, onToggl
         </div>}
       </Section>
       {w.npcRouteTester && <NpcRoutePanel tester={w.npcRouteTester} />}
+      <CharacterVoicePanel gameplay={w.gameplay} />
       {w.gameplay.workers && <NpcCognitionPanel manager={w.gameplay.workers} />}
       <Section title="NPC Dialogue">
         <div className="text-[11px] text-zinc-400">Активні групи {w.gameplay.dialogue.crewCount} · учасники {w.gameplay.dialogue.crewMembers}</div>

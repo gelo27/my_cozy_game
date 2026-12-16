@@ -15,7 +15,7 @@ import { garlandFacadeBase, garlandFacadeMaterial } from './GarlandFacadeLight';
 
 /** Chunk edge length, m (same grid as the baked walls, so a house usually sits in few chunks) */
 const CHUNK = 16;
-/** Furniture, chandeliers and lamps are not drawn beyond this distance (m) from the chunk */
+/** Interior details are not drawn beyond this distance (m) from the chunk */
 export const INTERIOR_DRAW_DISTANCE = 45;
 /** A "live" piece (being dragged / previewed) rejoins the batch after this long without changes, s */
 const LIVE_TIMEOUT = 1.2;
@@ -225,10 +225,11 @@ export class StaticPieceBatch {
 
     const buckets = new Map<string, Bucket>();
     for (const piece of pieces) {
-      const interior = isFurniturePiece(piece.type);
+      const furniture = isFurniturePiece(piece.type);
       const parent = this.detailOf(piece) ?? this.root;
       piece.meshGroup.updateMatrixWorld(true);
       collectSources(piece.meshGroup, (mesh, material, start, count) => {
+        const interior = furniture || mesh.userData.windowCurtain === true;
         // Plain textured materials share one texture-array material (one draw for all of them)
         const facadeBase = garlandFacadeBase(material);
         const slot = textureArraySlot(facadeBase ?? material);
@@ -366,7 +367,7 @@ function mergeSources(sources: Source[], array: boolean): THREE.BufferGeometry |
         } else if (name === 'position') {
           _v.fromBufferAttribute(attr, vi).applyMatrix4(_m);
           arr.push(_v.x, _v.y, _v.z);
-        } else if (name === 'normal') {
+        } else if (name === 'normal' || name === 'windowLightNormal') {
           _v.fromBufferAttribute(attr, vi).applyMatrix3(_nm).normalize();
           arr.push(_v.x, _v.y, _v.z);
         } else if (name === 'tangent') {

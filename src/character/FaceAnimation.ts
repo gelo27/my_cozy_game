@@ -495,6 +495,10 @@ export class FaceAnimation {
     };
   }
 
+  public singingPose(): SingingPose | undefined {
+    return this.asleep ? undefined : this.speech?.expression?.();
+  }
+
   public frameAt(now: number, detailed: boolean, head?: THREE.Matrix4): THREE.Vector4 {
     const tick = Math.floor(now / (detailed ? 32 : 200));
     if (this.lastTick === tick && this.detailed === detailed) return this.frame;

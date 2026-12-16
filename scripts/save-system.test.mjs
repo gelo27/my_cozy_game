@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { after, before, test } from 'node:test';
-import { Color, ConeGeometry, DataTexture, DataUtils, Group, Matrix4, MeshBasicMaterial, Quaternion, Ray, Scene, Sphere, Vector3 } from 'three';
+import { Color, ConeGeometry, DataTexture, DataUtils, Group, Matrix4, MeshBasicMaterial, PerspectiveCamera, Quaternion, Ray, Raycaster, Scene, Sphere, Vector2, Vector3 } from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { createServer } from 'vite';
 
@@ -939,17 +939,21 @@ test('bridge saves preserve the full recipe and reject duplicate IDs and invalid
   assert.deepEqual(world.bridges.serialize(), []);
 });
 
-test('pier saves round-trip alongside legacy bridges and reject curved pier recipes', (t) => {
+test('pier and ramp saves round-trip alongside legacy bridges and reject invalid recipes', (t) => {
   const { slots, saves, world } = setup(t);
   const bridge = testBridge();
-  const pier = { ...bridge, ...bridgeTypes.PIER_DEFAULTS, id: 'bridge_pier' };
+  const pier = { ...bridge, ...bridgeTypes.PIER_DEFAULTS, id: 'bridge_pier', railings: true, railSides: { left: true, right: false } };
   const platform = { ...pier, id: 'bridge_platform', width: 12, platform: { overhang: 5, depth: 3 } };
-  const structures = [bridge, pier, platform];
+  const ramp = { ...bridge, ...bridgeTypes.RAMP_DEFAULTS, id: 'bridge_ramp', rampEnds: {
+    a: { skew: 0.45, crossfall: 0 }, b: { skew: 0.7, crossfall: -0.08 },
+  } };
+  const structures = [bridge, pier, platform, ramp];
   slots.set('cozyfarm.save.piers', JSON.stringify({ ...starter, bridges: structures }));
   assert.equal(saves.load('piers'), true);
   assert.equal(saves.save('pier-roundtrip'), true);
   assert.deepEqual(JSON.parse(slots.get('cozyfarm.save.pier-roundtrip')).bridges, structures);
-  for (const invalid of [{ ...pier, rise: 1 }, { ...platform, platform: { overhang: 5, depth: 0 } }]) {
+  for (const invalid of [{ ...pier, rise: 1 }, { ...pier, railSides: { left: true } }, { ...platform, platform: { overhang: 5, depth: 0 } },
+    { ...ramp, rise: 1 }, { ...ramp, platform: bridgeTypes.PIER_PLATFORM_DEFAULTS }]) {
     slots.set('cozyfarm.save.bad-pier', JSON.stringify({ ...starter, bridges: [invalid] }));
     assert.equal(saves.load('bad-pier'), false);
     assert.deepEqual(world.bridges.serialize(), structures);
@@ -1010,6 +1014,7 @@ test('bridge editor commits a single change after preview and restores the previ
   };
   const tool = new BridgeEditTool(new Scene(), bridges, noop, (...change) => changes.push(change));
   try {
+    tool.start();
     tool.pointerDown(new Vector3(0, 2, 0));
     assert.equal(tool.picking, 'b');
     tool.pointerDown(new Vector3(0, 2, 0.2));
@@ -1040,7 +1045,7 @@ test('bridge editor commits a single change after preview and restores the previ
   }
 });
 
-test('pier previews the water endpoint, creates one compact collider and supports undo', () => {
+test('pier previews the water endpoint, builds on the second click and supports undo', () => {
   const scene = new Scene();
   const collisions = [];
   const bridges = new BridgeSystem(scene, {
@@ -1056,16 +1061,16 @@ test('pier previews the water endpoint, creates one compact collider and support
   try {
     tool.start('pier');
     tool.setVisible(true);
-    tool.pointerDown(new Vector3(0, 0.1, 0));
+    tool.setSettings({ supportCount: 0 });
+    tool.place({ water: new Vector3(0, 0, 0) });
     const water = new Vector3(0, 0, 64);
     tool.update(water);
-    assert.equal(scene.children[1].children.length, 4);
+    assert.equal(scene.children[1].children.length, 5);
     assert.equal(collisions.length, 0);
     assert.equal(tool.canApply, false);
-    tool.pointerDown(water);
+    tool.place(water);
+    assert.equal(tool.definition.a.y, bridgeTypes.PIER_WATER_CLEARANCE);
     assert.equal(tool.definition.b.y, bridgeTypes.PIER_WATER_CLEARANCE);
-    tool.setSettings({ supportCount: 0 });
-    tool.apply();
     assert.equal(scene.children[0].children.length, 1);
     assert.equal(collisions.length, 1);
     assert.equal(collisions[0].vertices.length, 8 * 3);
@@ -1163,6 +1168,201 @@ test('pier extension snaps between two decks, opens source rails and restores th
     tool.pointerDown(tool.projectExtension(new Vector3(20, 0, 10)));
     assert.equal(tool.overlapping, true);
     assert.equal(tool.canApply, false);
+  } finally {
+    tool.dispose();
+    bridges.dispose();
+  }
+});
+
+test('pier ramp joins a railed pier to the shore with a walkable collider', async () => {
+  await RAPIER.init();
+  const world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
+  const scene = new Scene();
+  const colliders = new Map();
+  const bridges = new BridgeSystem(scene, {
+    rapier: RAPIER,
+    createStaticTrimesh(origin, vertices, indices, groups, flags) {
+      const collider = world.createCollider(RAPIER.ColliderDesc.trimesh(vertices, indices, flags)
+        .setTranslation(origin.x, origin.y, origin.z).setCollisionGroups(groups));
+      colliders.set(origin.x, collider);
+      return { body: collider, collider };
+    },
+    removeRigidBody: (collider) => world.removeCollider(collider, false),
+  }, { revision: 0, getHeight: () => 0 });
+  const changes = [];
+  const tool = new BridgeEditTool(scene, bridges, noop, (...change) => changes.push(change));
+  const pier = {
+    ...bridgeTypes.PIER_DEFAULTS, id: 'bridge_ramp_source', width: 4, railings: true, supportCount: 0,
+    a: { x: 0, y: 4, z: 0 }, b: { x: 0, y: 4, z: 12 },
+  };
+  const aim = (x, z) => new Ray(new Vector3(x, 10, z), new Vector3(0, -1, 0));
+  const acrossRail = new RAPIER.Ray({ x: 0, y: 4.5, z: 6 }, { x: 1, y: 0, z: 0 });
+  try {
+    bridges.set(pier.id, pier);
+    assert.ok(colliders.get(0).castRay(acrossRail, 3, true) > 0);
+    tool.start('ramp');
+    tool.setSettings({ width: 5 });
+    tool.place(tool.pickEdge(aim(0, 0)));
+    assert.equal(tool.draft.width, pier.width, 'the ramp narrows to fit the end of the pier');
+    tool.cancel();
+    tool.start('ramp');
+    tool.setSettings({ width: bridgeTypes.RAMP_DEFAULTS.width });
+    tool.setVisible(true);
+    tool.place(tool.pickEdge(aim(2, 6)));
+    const steep = tool.projectExtension(new Vector3(4, 0, 7));
+    tool.update(steep);
+    assert.equal(tool.aimIssue, 'slope');
+    tool.place(steep);
+    assert.equal(tool.picking, 'b', 'an invalid click leaves the endpoint open');
+    assert.equal(changes.length, 0);
+    tool.place(tool.projectExtension(new Vector3(10, 0, 7)));
+    const ramp = bridges.get(tool.selected);
+    assert.deepEqual(ramp.a, { x: 2, y: 4, z: 6 });
+    assert.deepEqual(ramp.b, { x: 10, y: bridgeTypes.BRIDGE_LANDING_LIFT, z: 6 });
+    const down = new RAPIER.Ray({ x: 6, y: 10, z: 6 }, { x: 0, y: -1, z: 0 });
+    const middle = (ramp.a.y + ramp.b.y) / 2;
+    assert.ok(Math.abs(colliders.get(2).castRay(down, 10, true) - (10 - middle)) < 1e-5);
+    assert.equal(colliders.get(0).castRay(acrossRail, 3, true), -1);
+    tool.beginPick('b');
+    assert.deepEqual(tool.projectExtension(new Vector3(11, 0, 8)).toArray(), [11, 0, 6]);
+    const [, id, before] = changes[0];
+    tool.restore(id, before);
+    assert.equal(bridges.get(id), undefined);
+    assert.ok(colliders.get(0).castRay(acrossRail, 3, true) > 0);
+  } finally {
+    tool.dispose();
+    bridges.dispose();
+    world.free();
+  }
+});
+
+test('ramp snaps to offset, rotated decks and meets both edges across its whole width', async () => {
+  const { pierEdges, pierRailGaps } = await server.ssrLoadModule('/src/world/PierEdges.ts');
+  const scene = new Scene();
+  const bridges = new BridgeSystem(scene, {
+    rapier: { TriMeshFlags: { FIX_INTERNAL_EDGES: 1 } },
+    createStaticTrimesh: () => ({ body: {}, collider: {} }), removeRigidBody: noop,
+  }, { revision: 0, getHeight: () => -4 });
+  const tool = new BridgeEditTool(scene, bridges, noop, noop);
+  const start = {
+    ...bridgeTypes.PIER_DEFAULTS, id: 'bridge_high', width: 4, railings: true, supportCount: 0,
+    a: { x: 0, y: 3, z: 0 }, b: { x: 0, y: 3, z: 12 },
+  };
+  const end = {
+    ...start, id: 'bridge_low', a: { x: 13, y: 1, z: 8 }, b: { x: 19, y: 1.4, z: 18.392304845 },
+  };
+  const from = new Vector3(2, 3, 4);
+  const edge = pierEdges(end)[0];
+  const to = edge.start.clone().lerp(edge.end, 0.5);
+  const aim = ({ x, z }) => new Ray(new Vector3(x, 15, z), new Vector3(0, -1, 0));
+  try {
+    bridges.set(start.id, start);
+    bridges.set(end.id, end);
+    tool.start('ramp');
+    tool.setVisible(true);
+    tool.place(tool.pickEdge(aim(from)));
+    const target = tool.pickEdge(aim(to));
+    assert.ok(target?.point.distanceTo(to) < 1e-8);
+    tool.update(target);
+    assert.equal(tool.aimIssue, null);
+    tool.place(target);
+    const ramp = bridges.get(tool.selected);
+    assert.ok(ramp?.rampEnds?.b, 'the second click builds an angled ramp');
+    const { geometry, yaw, origin, collisionVertices } = buildBridge(ramp, true);
+    const corner = (index) => new Vector3().fromArray(collisionVertices, index * 3)
+      .applyAxisAngle(new Vector3(0, 1, 0), yaw).add(origin);
+    const sourceSide = pierEdges(start)[2];
+    for (const [side, indices] of [[sourceSide, [0, 1]], [edge, [4, 5]]]) {
+      const axis = side.end.clone().sub(side.start).normalize();
+      for (const index of indices) assert.ok(corner(index).sub(side.start).cross(axis).length() < 1e-7);
+    }
+    assert.equal(pierRailGaps(start, pierEdges(ramp))[1].length, 1);
+    assert.equal(pierRailGaps(end, pierEdges(ramp))[0].length, 1);
+    geometry.dispose();
+
+    bridges.set(ramp.id);
+    bridges.set(end.id);
+    const nearby = {
+      ...end, a: { x: 4.7, y: 2.9, z: 0 }, b: { x: 4.7, y: 2.9, z: 12 },
+    };
+    bridges.set(nearby.id, nearby);
+    tool.start('ramp');
+    tool.place(tool.pickEdge(aim({ x: 2, z: 7 })));
+    tool.place(tool.pickEdge(aim({ x: 2.7, z: 7 })));
+    const short = bridges.get(tool.selected);
+    assert.ok(short && Math.abs(bridgeTypes.bridgeSpan(short.a, short.b) - 0.7) < 1e-8);
+  } finally {
+    tool.dispose();
+    bridges.dispose();
+  }
+});
+
+test('pier can be picked, resized and given a railing on either side directly in the scene', () => {
+  const scene = new Scene();
+  const bridges = new BridgeSystem(scene, {
+    rapier: { TriMeshFlags: { FIX_INTERNAL_EDGES: 1 } },
+    createStaticTrimesh: () => ({ body: {}, collider: {} }),
+    removeRigidBody: noop,
+  }, { revision: 0, getHeight: () => -4 });
+  const changes = [];
+  const tool = new BridgeEditTool(scene, bridges, noop, (...change) => changes.push(change));
+  const pier = {
+    ...bridgeTypes.PIER_DEFAULTS, id: 'bridge_scene_pier', supportCount: 0,
+    a: { x: 0, y: 2, z: 0 }, b: { x: 0, y: 2, z: 12 },
+  };
+  const camera = new PerspectiveCamera(55, 1.6, 0.1, 100);
+  camera.position.set(12, 13, 7);
+  camera.lookAt(0, 2, 6);
+  camera.updateMatrixWorld(true);
+  const ray = new Raycaster();
+  const cursorAt = (position) => {
+    const { x, y } = position.clone().project(camera);
+    return new Vector2(x, y);
+  };
+  const pressHandle = (kind) => {
+    tool.update(null, camera);
+    const handle = scene.getObjectByName('BridgeHandles').getObjectByName(kind);
+    const cursor = cursorAt(handle.position);
+    ray.setFromCamera(cursor, camera);
+    return { result: tool.beginSceneEdit(ray, cursor, camera), position: handle.position.clone() };
+  };
+  try {
+    bridges.set(pier.id, pier);
+    ray.setFromCamera(cursorAt(new Vector3(0, 2, 5)), camera);
+    const picked = tool.pickScene(ray, 100);
+    assert.equal(picked?.id, pier.id);
+    assert.equal(tool.pickScene(ray, picked.distance - 0.1), undefined);
+    tool.select(picked.id);
+    tool.setVisible(true);
+    for (const [kind, axis] of [['b', new Vector3(0, 0, 1)], ['width', new Vector3(1, 0, 0)], ['height', new Vector3(0, 1, 0)]]) {
+      const { result, position } = pressHandle(kind);
+      assert.equal(result, 'drag');
+      const before = bridges.get(pier.id);
+      tool.resize(cursorAt(position.add(axis)), camera.aspect);
+      assert.equal(bridges.get(pier.id), before, 'drag only changes the preview');
+      tool.finishResize(true);
+    }
+    const resized = bridges.get(pier.id);
+    assert.equal(resized.b.z, 13);
+    assert.equal(resized.width, pier.width + 2);
+    assert.equal(resized.a.y, 3);
+    assert.equal(resized.b.y, 3);
+    assert.equal(changes.length, 3);
+    const { result, position } = pressHandle('a');
+    assert.equal(result, 'drag');
+    tool.resize(cursorAt(position.add(new Vector3(0, 0, -1))), camera.aspect);
+    tool.finishResize(false);
+    assert.equal(bridges.get(pier.id), resized);
+    assert.equal(pressHandle('left').result, 'rail');
+    assert.deepEqual(bridges.get(pier.id).railSides, { left: true, right: false });
+    const { geometry, collisionVertices } = buildBridge(bridges.get(pier.id), true);
+    const railVertices = collisionVertices.filter((_, i) => i % 3 === 0 && collisionVertices[i + 1] > 0.3);
+    geometry.dispose();
+    assert.ok(railVertices.length > 0 && railVertices.every((x) => x < 0));
+    assert.equal(pressHandle('right').result, 'rail');
+    assert.deepEqual(bridges.get(pier.id).railSides, { left: true, right: true });
+    tool.restore(pier.id, changes.at(-1)[2]);
+    assert.deepEqual(bridges.get(pier.id).railSides, { left: true, right: false });
   } finally {
     tool.dispose();
     bridges.dispose();

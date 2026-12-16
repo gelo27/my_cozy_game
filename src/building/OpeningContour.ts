@@ -1,6 +1,16 @@
 import { Vector2 } from 'three';
 
 export type WindowProfile = 'rect' | 'arch' | 'round';
+export const SPECIAL_WINDOW_BORDER = 0.075;
+
+export function rectangularWindowReveal(width: number, height: number) {
+  return {
+    casing: width <= 1 ? 0.12 : 0.15,
+    revealTop: height / 2 - 0.137,
+    revealBottom: -height / 2 + 0.103,
+    sash: 0.045,
+  };
+}
 
 /** Counterclockwise perimeter in wall-local metres. The frame and the wall use identical chords. */
 export function openingContour(style: WindowProfile, width: number, height: number, inset = 0, archRise = width / 2): Vector2[] {

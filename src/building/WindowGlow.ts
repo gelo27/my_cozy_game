@@ -8,6 +8,7 @@ import type { WindowSpill } from '../world/GroundLight';
 /** Lamp light reaching a pane above which it glows dimly / brightly. */
 const DIM_AT = 0.06;
 const BRIGHT_AT = 0.3;
+const glowLevel = (power: number): number => power >= BRIGHT_AT ? 2 : power >= DIM_AT ? 1 : 0;
 /** A pane belongs to a lamp's room when it lies within this of the room box (the wall's thickness). */
 const BOX_PAD = 0.4;
 /** Warm room light falling out onto the ground: colour, and strength / reach per glow level. */
@@ -36,7 +37,7 @@ interface Lamp {
 /** An opening of a lit room: where it is, which way is out, how lit. */
 interface LitOpening {
   piece: BuiltPiece;
-  level: number;
+  power: number;
   x: number;
   y: number;
   z: number;
@@ -55,8 +56,8 @@ interface LitOpening {
  * Cheap by design: the lamp-to-pane test runs only when something was built, moved or removed
  * (a few lamps times the panes around them), and a pane changes only its material: the lit glass
  * variants differ from the plain one in a uniform, so they share its shader programs and no draw
- * call is added. The night amount itself is one shared uniform (setGlassNight). Doors are polled
- * for open / closed a few times a second (a handful of flags).
+ * call is added. The night amount itself is one shared uniform (setGlassNight). Doors and curtains
+ * are sampled a few times a second using the previously measured lamp power.
  */
 export class WindowGlow {
   /** Statistics for the dev tools. */
@@ -70,8 +71,8 @@ export class WindowGlow {
   /** Piece types whose meshes hold window glass */
   private readonly glazed = new Map<string, boolean>();
   private lit: LitOpening[] = [];
-  /** Open state of the lit doors when the spills were last built */
-  private doorKey = '';
+  /** State of doors and window coverings when the spills were last built. */
+  private openingKey = '';
 
   constructor(private readonly buildings: BuildingManager) {}
 
@@ -87,7 +88,7 @@ export class WindowGlow {
       this.rebuildSpills();
       return;
     }
-    if (this.doorKeyNow() !== this.doorKey) this.rebuildSpills();
+    if (this.openingKeyNow() !== this.openingKey) this.rebuildSpills();
   }
 
   private hasGlass(piece: BuiltPiece): boolean {
@@ -127,7 +128,6 @@ export class WindowGlow {
     const size = new THREE.Vector3();
     const lit: LitOpening[] = [];
     let panes = 0;
-    let litPanes = 0;
     for (const { piece: p, glazed, door } of openings) {
       p.worldBoundingBox!.getCenter(centre);
       let sum = 0;
@@ -145,17 +145,11 @@ export class WindowGlow {
           best = l;
         }
       }
-      const level = sum >= BRIGHT_AT ? 2 : sum >= DIM_AT ? 1 : 0;
-      if (glazed) {
-        panes++;
-        if (level) litPanes++;
-        // Applied every time (cheap, a no-op when right): a rebuilt mesh starts with the plain glass
-        // The building batch draws a copy of the piece's meshes: rebuild its chunk when the glass changed
-        const previous = p.windowGlowLevel ?? 0;
-        if ((level !== previous || level) && this.apply(p, level)) this.buildings.markPieceVisualChanged(p);
-        if (level !== previous) this.buildings.setWindowGlowLevel(p, level);
+      if (glazed) panes++;
+      if (!glowLevel(sum) || !best) {
+        if (glazed) this.setPaneGlow(p, 0);
+        continue;
       }
-      if (!level || !best) continue;
       // Out of the house: across the opening's thin side, away from the lit room's centre
       p.worldBoundingBox!.getSize(size);
       const room = best.box.getCenter(new THREE.Vector3());
@@ -163,27 +157,37 @@ export class WindowGlow {
       let nz = 0;
       if (size.x < size.z) nx = centre.x >= room.x ? 1 : -1;
       else nz = centre.z >= room.z ? 1 : -1;
-      lit.push({ piece: p, level, x: centre.x, y: centre.y, z: centre.z, nx, nz, door, glazed });
+      lit.push({ piece: p, power: sum, x: centre.x, y: centre.y, z: centre.z, nx, nz, door, glazed });
     }
     this.lit = lit;
     this.stats.panes = panes;
-    this.stats.lit = litPanes;
   }
 
-  private doorKeyNow(): string {
+  private openingKeyNow(): string {
     let key = '';
-    for (const o of this.lit) if (o.door) key += o.piece.isOpen ? '1' : '0';
+    for (const { piece, door, glazed } of this.lit) {
+      if (door) key += piece.isOpen ? 'o' : 'c';
+      if (glazed) key += `:${piece.curtainTransmission ?? 1}`;
+    }
     return key;
   }
 
   private rebuildSpills(): void {
-    this.doorKey = this.doorKeyNow();
+    this.openingKey = this.openingKeyNow();
     const spills: WindowSpill[] = [];
+    let litPanes = 0;
     for (const o of this.lit) {
-      // An open door lets the room's light out; a closed one only through its glass
-      const s = o.door && o.piece.isOpen ? DOOR_SPILL : o.glazed ? SPILL[o.level] : null;
+      const through = o.piece.curtainTransmission ?? 1;
+      const level = glowLevel(o.power);
+      if (o.glazed) {
+        const pane = glowLevel(o.power * through);
+        this.setPaneGlow(o.piece, pane);
+        if (pane) litPanes++;
+      }
+      const doorOpen = o.door && o.piece.isOpen;
+      const s = doorOpen ? DOOR_SPILL : o.glazed ? SPILL[level] : null;
       if (!s || s.k <= 0) continue;
-      const k = o.door && o.piece.isOpen ? s.k * (o.level === 2 ? 1 : 0.6) : s.k;
+      const k = s.k * (doorOpen ? (level === 2 ? 1 : 0.6) : through);
       spills.push({
         x: o.x,
         y: o.y,
@@ -196,8 +200,15 @@ export class WindowGlow {
         b: SPILL_COLOR.b * k,
       });
     }
+    this.stats.lit = litPanes;
     this.spills = spills;
     this.spillRevision++;
+  }
+
+  private setPaneGlow(piece: BuiltPiece, level: number): void {
+    const previous = piece.windowGlowLevel ?? 0;
+    if ((level || level !== previous) && this.apply(piece, level)) this.buildings.markPieceVisualChanged(piece);
+    if (level !== previous) this.buildings.setWindowGlowLevel(piece, level);
   }
 
   /** Swaps the pane's glass (near and far twins) to the variant for `level`; true when any changed. */

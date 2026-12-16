@@ -19,6 +19,69 @@ before(async () => {
 });
 after(async () => server?.close());
 
+test('trio gathers behind the lead, releases blocked singers and cancels cleanly', async () => {
+  const { SongGroup } = await server.ssrLoadModule('/src/npc/SongGroup.ts');
+  const worker = x => ({
+    canJoinSong: true, getFeet: () => new Vector3(x, 0, 0),
+    joinSong(song, spot) { this.singing = song; this.spot = spot; },
+    leaveSong() { this.singing = null; },
+  });
+  const [lead, left, right, far, busy] = [0, -2, 3, 8, 1].map(worker);
+  busy.canJoinSong = false;
+  const crew = [lead, busy, far, right, left];
+  const player = new Vector3(0, 1, 2);
+  const group = new SongGroup(lead, 'uk_ieva');
+  const ready = group.gather(crew, player);
+  assert.ok(left.spot.x < 0 && right.spot.x > 0 && left.spot.z < 0 && right.spot.z < 0);
+  assert.ok(!busy.singing && !far.singing);
+  right.inSongPosition = true;
+  group.update(1);
+  assert.ok(left.singing);
+  group.update(4);
+  assert.deepEqual(await ready, [null, right]);
+  assert.ok(!left.singing);
+  group.stop();
+  assert.ok(!lead.singing && !right.singing);
+  const next = new SongGroup(lead, 'uk_ieva');
+  const waiting = next.gather(crew, player);
+  next.stop();
+  assert.deepEqual(await waiting, []);
+  assert.ok(crew.every(w => !w.singing));
+  left.inSongPosition = true;
+  const full = new SongGroup(lead, 'uk_ieva');
+  const together = full.gather(crew, player);
+  full.update(0.016);
+  assert.deepEqual(await together, [left, right]);
+  full.stop();
+});
+
+test('singers follow note timing, group fast syllables and settle during rests', async () => {
+  const { singingGestures, singingPoseAt } = await server.ssrLoadModule('/src/audio/voices/SingingExpression.ts');
+  const notes = [
+    { midi: 65, duration: 0.2 }, { midi: 66, duration: 0.3 },
+    { midi: 72, duration: 1 }, { duration: 3 }, { midi: 64, duration: 0.8 },
+  ];
+  const gestures = singingGestures({ notes }, 0.5);
+  let time = 0;
+  const sample = singingPoseAt({ face: [], gestures }, () => time);
+  assert.equal(sample().sway, 0);
+  time = 0.72;
+  const first = { ...sample() };
+  assert.ok(first.sway > 0);
+  time = 0.97;
+  assert.ok(sample().nod > 0.8);
+  time = 1.22;
+  assert.ok(sample().sway < 0 && sample().open > first.open);
+  time = 4;
+  assert.equal(sample().open, 0);
+  assert.equal(sample().sway, 0);
+  time = 5.22;
+  assert.ok(sample().sway > 0);
+  time = 6;
+  assert.equal(sample().sway, 0);
+  assert.equal(sample().open, 0);
+});
+
 for (const [id, file, score] of [
   ['uk_tin', 'ChyiaTin', 'chyiaTinScore'],
   ['uk_kyshenia', 'Kyshenia', 'kysheniaScore'],
@@ -43,6 +106,83 @@ for (const [id, file, score] of [
   assert.ok(plan.curves.f0.every(Number.isFinite));
 });
 
+test('Pam pam staggers three voices and sustains closed-mouth humming in time', async () => {
+  const { pamPamScore, lyrics } = await server.ssrLoadModule('/src/audio/voices/physical/PamPam.ts');
+  const { planUtterance } = await server.ssrLoadModule('/src/audio/voices/physical/articulatory/planner.ts');
+  const lead = pamPamScore();
+  const pulse = 30 / 92;
+  const duration = lead.notes.reduce((seconds, note) => seconds + note.duration, 0);
+  assert.ok(duration > 60 && duration < 65);
+  assert.deepEqual(pamPamScore().text.split('\n'), lyrics.map(line => line.toLowerCase().replaceAll('-', ' ')));
+  for (const part of [0, 1, 2]) {
+    const song = pamPamScore(part);
+    const plan = planUtterance(song.text, { basePitch: 278, timbre: 1.24, speed: 1, expressiveness: 1.35,
+      robotMode: false, chipmunkMode: true, oqBase: 0.58, breathiness: 1, nasalBias: 0 }, { lang: 'uk', song });
+    const first = plan.segs.find(s => s.type !== 'pause');
+    assert.ok(Math.abs(first.t0 - plan.segs[0].t0 - (part * 3 + (part === 1 ? 0.08 : 0)) * pulse) < 0.001);
+    assert.ok(Math.abs(plan.segs.at(-1).t1 - plan.segs[0].t0 - duration) < 0.001);
+    assert.ok(plan.segs.some(s => s.key === 'м' && s.dur >= 2 * pulse));
+    assert.ok(plan.curves.f0.every(Number.isFinite));
+  }
+});
+
+test('Happy Birthday keeps the melody and all three voices aligned', async () => {
+  const { birthdayScore, birthdayLyrics } = await server.ssrLoadModule('/src/audio/voices/physical/PamPam.ts');
+  const lead = birthdayScore();
+  assert.deepEqual(lead.notes.flatMap(n => n.midi ?? []), [
+    58, 58, 60, 58, 63, 62, 58, 58, 60, 58, 65, 63,
+    58, 58, 70, 67, 63, 62, 60, 68, 68, 67, 63, 65, 63,
+  ]);
+  assert.deepEqual(birthdayLyrics.map(line => line.split('-').length), [6, 6, 7, 6]);
+  const seconds = song => song.notes.reduce((total, n) => total + n.duration, 0);
+  for (const part of [1, 2]) {
+    const harmony = birthdayScore(part);
+    assert.ok(Math.abs(seconds(harmony) - seconds(lead)) < 0.001);
+    assert.match(harmony.text, /ммм/);
+  }
+});
+
+for (const [id, opening] of [
+  ['uk_entertainer', [62, 64, 60, 57, 59, 55]],
+  ['uk_turkish', [57, 55, 54, 55, 58]],
+  ['uk_cancan', [58, 58, 60, 63, 62, 60]],
+  ['uk_shchedryk', [65, 64, 65, 62]],
+  ['uk_oiia', [61, 63, 63, 63]],
+]) test(id + ' keeps its theme and three chipmunk parts in time', async () => {
+  const { classicTrio } = await server.ssrLoadModule('/src/audio/voices/physical/ClassicTrios.ts');
+  const { planUtterance } = await server.ssrLoadModule('/src/audio/voices/physical/articulatory/planner.ts');
+  const { song, backing, lines } = classicTrio(id);
+  assert.deepEqual(song.notes.slice(0, opening.length).map(n => n.midi), opening);
+  assert.equal(lines.length, song.text.split('\n').length);
+  const seconds = song.notes.reduce((sum, n) => sum + n.duration, 0);
+  for (const part of [song, ...backing]) {
+    const allowed = id === 'uk_oiia' ? ['о', 'і', 'а', 'пам', 'ммм'] : ['пам', 'ммм'];
+    assert.ok(part.text.split(/\s+/).every(t => allowed.includes(t)));
+    const plan = planUtterance(part.text, { basePitch: 278, timbre: 1.24, speed: 1, expressiveness: 1.35,
+      robotMode: false, chipmunkMode: true, oqBase: 0.58, breathiness: 1, nasalBias: 0 }, { lang: 'uk', song: part });
+    assert.ok(Math.abs(plan.segs.at(-1).t1 - plan.segs[0].t0 - seconds) < 0.001);
+    assert.ok(plan.curves.f0.every(Number.isFinite));
+  }
+});
+
+test('OIIA fits twelve distinct vowel attacks into the 1.6 second reference bar', async () => {
+  const { oiiaTrio, shapeOiia } = await server.ssrLoadModule('/src/audio/voices/physical/Oiia.ts');
+  const { planUtterance } = await server.ssrLoadModule('/src/audio/voices/physical/articulatory/planner.ts');
+  const { song } = oiiaTrio();
+  const plan = planUtterance(song.text, { basePitch: 278, timbre: 1.24, speed: 1, expressiveness: 1.35,
+    robotMode: false, chipmunkMode: true, oqBase: 0.58, breathiness: 1, nasalBias: 0 }, { lang: 'uk', song });
+  shapeOiia(plan);
+  const start = plan.segs[0].t0;
+  const at = ms => Math.round((start + ms / 1000) * plan.cr);
+  const onsets = plan.segs.filter(s => s.isVowel && s.t0 < start + 1.6);
+  assert.deepEqual(onsets.map(s => Math.round(1000 * (s.t0 - start))),
+    [0, 200, 300, 400, 600, 700, 800, 900, 1000, 1100, 1200, 1400]);
+  for (const ms of [200, 300, 900, 1000, 1100]) {
+    assert.ok(plan.curves.av[at(ms + 20)] > 0.5);
+    assert.equal(plan.curves.av[at(ms + 90)], 0);
+  }
+});
+
 test('dialogue delivery follows the question, speaker and phrase boundaries', async () => {
   const { DialogueProsody } = await server.ssrLoadModule('/src/audio/voices/DialogueProsody.ts');
   const { planUtterance } = await server.ssrLoadModule('/src/audio/voices/physical/articulatory/planner.ts');
@@ -63,6 +203,17 @@ test('dialogue delivery follows the question, speaker and phrase boundaries', as
   }
   assert.equal(answer('Коли зустрінемося?'), 'завтра');
   assert.equal(answer('О котрій зустрінемося?'), 'десятій');
+  const basket = 'Я віднесу кошик.';
+  const focusFor = previous => render(basket, speech.prepare(act, basket, previous)).find(s => s.isFocus)?.w.text;
+  assert.equal(focusFor('Хто віднесе кошик?'), 'я');
+  assert.equal(focusFor('Що ти віднесеш?'), 'кошик');
+  assert.equal(focusFor('Ти точно віднесеш кошик?'), 'віднесу');
+  const reply = intent => speech.prepare({ ...act, intent }, 'Добре.', 'Зробимо перерву?');
+  assert.ok(reply(Intent.Doubt).responseDelay > reply(Intent.Agree).responseDelay);
+  const two = 'Гаразд, а де зустрінемось?';
+  const parts = render(two, speech.prepare(act, two));
+  assert.equal(parts.filter(s => s.isFocus).length, 2);
+  assert.equal(parts.find(s => s.w?.text === 'де').phrase.wh, true);
   const delivery = speech.prepare(act, line);
   assert.notEqual(delivery.pitch, speech.prepare({ ...act, speaker: 3 }, line).pitch);
   assert.notEqual(delivery.speed, speech.prepare({ ...act, id: 3 }, line).speed);
@@ -83,6 +234,47 @@ test('dialogue delivery follows the question, speaker and phrase boundaries', as
   const english = 'Would you like an apple?';
   const offer = speech.prepare({ ...act, intent: Intent.OfferApple }, english);
   assert.equal(render(english, offer, 'en').find(s => s.isFocus)?.w.text, 'apple');
+});
+
+test('English dialogue carries pitch movement on the audible part of the final syllable', async () => {
+  const { DialogueProsody } = await server.ssrLoadModule('/src/audio/voices/DialogueProsody.ts');
+  const { planUtterance } = await server.ssrLoadModule('/src/audio/voices/physical/articulatory/planner.ts');
+  function movement(text, intent) {
+    const dialogue = new DialogueProsody().prepare({ conversation: 1, id: 2, speaker: 1, replyTo: 1, intent, style: 'plain' }, text);
+    const plan = planUtterance(text, { basePitch: 278, timbre: 1.24, speed: dialogue.speed, expressiveness: 1.35,
+      robotMode: false, chipmunkMode: true, oqBase: 0.58, breathiness: 1, nasalBias: 0 },
+      { lang: 'en', dialogue, intent: dialogue.intent, intonation: dialogue.intonation });
+    const vowel = plan.segs.find(s => s.isFinalVowel);
+    const sample = (curve, fraction) => curve[Math.round((vowel.t0 + vowel.dur * fraction) * plan.cr)];
+    const { f0, tilt } = plan.curves;
+    assert.ok(sample(tilt, 0.38) > sample(tilt, 0.86));
+    return 12 * Math.log2(sample(f0, 0.9) / sample(f0, 0.38));
+  }
+  assert.ok(movement('Can you wait?', Intent.Clarify) > 1);
+  assert.ok(movement('I can wait.', Intent.Answer) < -1);
+  assert.ok(movement('Why wait?', Intent.Clarify) < -1);
+});
+
+test('English speech links words while preserving focus and phrase boundaries', async () => {
+  const { planUtterance } = await server.ssrLoadModule('/src/audio/voices/physical/articulatory/planner.ts');
+  const options = { basePitch: 210, timbre: 1, speed: 1, expressiveness: 1,
+    robotMode: false, chipmunkMode: false, oqBase: 0.58, breathiness: 1, nasalBias: 0 };
+  function plan(text, robotMode = false) {
+    const result = planUtterance(text, { ...options, robotMode }, { lang: 'en' });
+    for (const curve of Object.values(result.curves)) assert.ok(curve.every(Number.isFinite));
+    return result.segs;
+  }
+  const can = parts => parts.find(s => s.w?.text === 'can' && s.isVowel);
+  assert.equal(can(plan('I can wait.')).key, 'ax');
+  assert.equal(can(plan('I **can** wait.')).key, 'ae');
+  assert.equal(can(plan('I can.')).key, 'ae');
+  assert.equal(can(plan('I can wait.', true)).key, 'ae');
+  const stop = text => plan(text).find(s => s.w?.text === 'want' && s.wordFinal);
+  assert.equal(stop('I want to go.').af, 0);
+  assert.ok(stop('I want, to go.').af > 0);
+  const linked = plan('Got it.');
+  assert.ok(linked.some(s => s.key === 'dx'));
+  assert.ok(linked.find(s => s.type === 'gap').dur < 0.005);
 });
 
 test('Ukrainian dialogue stresses the correct vowel after phonetic conversion', async () => {
@@ -311,13 +503,74 @@ test('deterministic semantic trace is independent of whether there is a presente
   assert.deepEqual(foreground.memory, background.memory);
 });
 
-test('all registered dialogue intents render a nonempty bilingual frame', () => {
+test('all 30 workers keep individual chipmunk voices across turns and respond to traits', async () => {
+  const { DialogueProsody } = await server.ssrLoadModule('/src/audio/voices/DialogueProsody.ts');
+  const speech = new DialogueProsody();
+  const profiles = new Set();
+  const registers = { masculine: [], feminine: [] };
+  const { ukNameGender } = await server.ssrLoadModule('/src/npc/dialogue/UkrainianMorphology.ts');
+  for (let speaker = 1; speaker <= 30; speaker++) {
+    const voice = new CognitiveCore(speaker - 1).speechProfile;
+    const act = { speaker, voice, conversation: speaker, id: 1, replyTo: 0, intent: Intent.Greeting, style: 'warm' };
+    const first = speech.prepare(act, 'Привіт!');
+    const next = speech.prepare({ ...act, id: 2, intent: Intent.Doubt }, 'Справді?');
+    assert.deepEqual(first.character, next.character);
+    const gender = ukNameGender(t(`worker.name${speaker - 1}`, undefined, 'uk'));
+    registers[gender].push(first.character);
+    assert.ok(Math.abs(first.character.pitch) < 5.1);
+    assert.ok(Math.abs(first.character.resonance - 1) < 0.131);
+    profiles.add(JSON.stringify(first.character));
+    const other = speech.prepare({ ...act, voice: { ...voice, humor: 1 - voice.humor } }, 'Привіт!');
+    assert.notEqual(first.character.resonance, other.character.resonance);
+  }
+  assert.equal(profiles.size, 30);
+  assert.equal(registers.masculine.length, 15);
+  assert.equal(registers.feminine.length, 15);
+  for (const low of registers.masculine) for (const high of registers.feminine) {
+    assert.ok(high.pitch - low.pitch > 2);
+    assert.ok(high.resonance - low.resonance > 0.04);
+  }
+});
+
+test('editor voice adjustments apply to one worker and reset to their own automatic profile', async () => {
+  const { characterVoice, setVoiceSettings, voiceDefaults } = await server.ssrLoadModule('/src/audio/voices/CharacterVoice.ts');
+  const { DialogueProsody } = await server.ssrLoadModule('/src/audio/voices/DialogueProsody.ts');
+  const speech = new DialogueProsody();
+  const act = { speaker: 1, conversation: 1, id: 1, replyTo: 0, intent: Intent.Greeting, style: 'warm' };
+  const before = characterVoice(1), other = characterVoice(2);
+  try {
+    setVoiceSettings(1, { profile: 'feminine', pitch: 1, resonance: 2, pace: 5, softness: 10, expression: 20 });
+    const edited = speech.prepare(act, 'Привіт!').character;
+    assert.deepEqual(edited, characterVoice(1));
+    assert.ok(edited.pitch > before.pitch + 6 && edited.resonance > before.resonance);
+    assert.ok(edited.pace > before.pace && edited.oqBase > before.oqBase);
+    assert.equal(edited.expression, 1.2);
+    assert.deepEqual(characterVoice(2), other);
+  } finally { setVoiceSettings(1, voiceDefaults); }
+  assert.deepEqual(characterVoice(1), before);
+});
+
+test('all registered dialogue intents produce finite bilingual speech curves', async () => {
+  const { DialogueProsody } = await server.ssrLoadModule('/src/audio/voices/DialogueProsody.ts');
+  const { planUtterance } = await server.ssrLoadModule('/src/audio/voices/physical/articulatory/planner.ts');
+  const speech = new DialogueProsody();
   const intents = Object.values(Intent).filter((value) => typeof value === 'number');
   assert.equal(intents.length, 68);
   for (const intent of intents) {
     const act = { version: 1, conversation: 1, id: 1, replyTo: 0, speaker: 1, listener: 2,
       intent, topic: Topic.Work, style: 'warm', evidence: { actor: 3, detail: 1, minute: 0, source: 1, confidence: 255 } };
-    for (const lang of ['uk', 'en']) assert.ok(dialogueText(act, lang, () => undefined).trim(), `${Intent[intent]} ${lang}`);
+    for (const lang of ['uk', 'en']) {
+      const label = `${Intent[intent]} ${lang}`;
+      const text = dialogueText(act, lang, () => undefined);
+      assert.ok(text.trim(), label);
+      const d = speech.prepare(act, text);
+      const plan = planUtterance(lang === 'uk' ? ukSpeechText(text) : text, {
+        basePitch: 278, timbre: 1.24, speed: d.speed, expressiveness: 1.35,
+        robotMode: false, chipmunkMode: true, oqBase: 0.58, breathiness: 1, nasalBias: 0,
+      }, { lang, dialogue: d, intent: d.intent, intonation: d.intonation });
+      assert.ok(plan.total > 0 && plan.curves.f0.every(x => x >= 50 && x <= 600), label);
+      assert.ok(plan.curves.av.every(x => x >= 0 && x <= 1.5) && plan.curves.av.some(x => x > 0), label);
+    }
   }
 });
 
@@ -891,4 +1144,104 @@ test('a fishing companion waits for the player cast, rechecks the bank and times
   assert.equal(third.waitingToFish, null);
   assert.equal(visitor.destination, null);
   assert.equal(trips.length, 1);
+});
+
+for (const [id, notes, seconds] of [
+  ['uk_lion', [64.76, 66.76, 67.76, 59.76], 61.08],
+  ['uk_lonely', [64, 71, 68, 69, 71, 63, 71, 68, 69, 71, 61, 69], 6 * 240 / 56 + 2 * 240 / 54 + 3 * 240 / 58 + 240 / 53 + 240 / 48],
+  ['uk_korobeiniki', [64, 59, 60, 62, 60, 59], 35.747408],
+  ['uk_happy', [71, 68, 66, 68, 62, 63, 66], 24 * 240 / 138],
+  ['uk_hampster', [68, 67, 68, 64, 64, 61, 61, 57, 59], 64.5 * 60 / 136],
+  ['uk_axel', [59, 62, 59, 59, 64, 59, 57], 15 * 240 / 138],
+  ['uk_blue', [64, 65, 57, 62, 65, 67], 69 * 60 / 128],
+  ['uk_dragostea', [67, 66, 67], 16 * 240 / 130],
+  ['uk_ieva', [62, 62, 62, 64, 65, 62, 62, 65], 16 * 240 / 134],
+]) test(id + ' keeps three sung parts and captions in sync', async () => {
+  const { danceTrio } = await server.ssrLoadModule('/src/audio/voices/physical/DanceTrios.ts');
+  const { planUtterance } = await server.ssrLoadModule('/src/audio/voices/physical/articulatory/planner.ts');
+  const { song, backing, lines } = danceTrio(id);
+  assert.deepEqual(song.notes.flatMap(n => n.midi ?? []).slice(0, notes.length), notes);
+  assert.equal(lines.length, song.text.split('\n').length);
+  for (const part of [song, ...backing]) {
+    const plan = planUtterance(part.text, { basePitch: 278, timbre: 1.24, speed: 1, expressiveness: 1.35,
+      robotMode: false, chipmunkMode: true, oqBase: 0.58, breathiness: 1, nasalBias: 0 }, { lang: 'uk', song: part });
+    assert.ok(Math.abs(plan.segs.at(-1).t1 - plan.segs[0].t0 - seconds) < 0.001);
+    assert.ok(plan.curves.f0.every(Number.isFinite));
+  }
+});
+
+test('recognition phrases retain the pickup, syncopation and swung eighths', async () => {
+  const { danceTrio } = await server.ssrLoadModule('/src/audio/voices/physical/DanceTrios.ts');
+  for (const [id, bpm, starts] of [
+
+    ['uk_happy', 138, [0, 2, 3, 4, 4.635, 5, 6, 6.635, 7, 7.635, 8, 8.635, 9]],
+    ['uk_hampster', 136, [0, 0.25, 0.5, 1, 1.5, 2, 2.25, 2.5, 3, 4, 4.25, 4.5]],
+  ]) {
+    const { song } = danceTrio(id);
+    let beat = 0;
+    const actual = [];
+    for (const note of song.notes) {
+      if (note.midi !== undefined) actual.push(Number(beat.toFixed(3)));
+      beat += note.duration * bpm / 60;
+    }
+    assert.deepEqual(actual.slice(0, starts.length), starts, id);
+  }
+});
+test('minor-key Lion opens on one continuous call and brings in the chant after the reprise', async () => {
+  const { lionTrio, shapeLionCall } = await server.ssrLoadModule('/src/audio/voices/physical/LionTrio.ts');
+  const { planUtterance } = await server.ssrLoadModule('/src/audio/voices/physical/articulatory/planner.ts');
+  const { song, backing } = lionTrio();
+  const plan = planUtterance(song.text, { basePitch: 278, timbre: 1.24, speed: 1, expressiveness: 1.35,
+    robotMode: false, chipmunkMode: true, oqBase: 0.58, breathiness: 1, nasalBias: 0 }, { lang: 'uk', song });
+  shapeLionCall(plan);
+  const start = plan.segs[0].t0;
+  assert.ok(plan.segs.find(s => s.isVowel).dur > 3.6);
+  for (const [seconds, hz] of [[0.4, 350], [0.7, 389], [1.1, 407], [1.5, 389], [2.2, 457], [3.6, 343], [6.2, 256]]) {
+    const pitch = plan.curves.f0[Math.round((start + seconds) * plan.cr)];
+    assert.ok(Math.abs(pitch - hz) < 7, seconds + 's: ' + pitch);
+  }
+  const chant = song.notes.slice(16, 21);
+  assert.ok(Math.abs(song.notes.slice(0, 16).reduce((t, n) => t + n.duration, 0) - 15.55) < 0.001);
+  assert.deepEqual(chant.map(n => Math.round(1000 * n.duration)), [93, 224, 157, 225, 191]);
+  const calls = song.notes.slice(16, 96);
+  assert.ok(Math.abs(calls.reduce((sum, n) => sum + n.duration, 0) - 14.08) < 0.001);
+  const syllables = plan.segs.filter(s => s.t0 >= start + 15.549 && s.t0 < start + 16.27);
+  assert.equal(syllables.filter(s => s.key === 'м').length, 1);
+  const tracks = [song, ...backing].map((part, i) => {
+    let t = [0, 0.009, 0.017][i];
+    return part.notes.map(note => {
+      const at = t;
+      t += note.duration;
+      if (i && note.midi !== undefined && at > 15.55 && at < 29.63)
+        assert.match(part.text.slice(note.from, note.to), /^[оеаі]$/i);
+      return { at, end: t, midi: note.midi };
+    });
+  });
+  for (let i = 0; i < calls.length; i += 10) {
+    const time = tracks[0][16 + i].at + 0.22;
+    const pitches = tracks.map(track => track.find(n => n.at <= time && time < n.end)?.midi);
+    assert.ok(pitches.every(Number.isFinite));
+    assert.equal(new Set(pitches).size, 3);
+  }
+});
+
+test('translated lyrics retain the score and sing one vowel per note', async () => {
+  const { localizedArrangement } = await server.ssrLoadModule('/src/audio/voices/physical/renderStudioVoice.ts');
+  const { planUtterance } = await server.ssrLoadModule('/src/audio/voices/physical/articulatory/planner.ts');
+  for (const id of ['uk_tin', 'uk_kyshenia', 'ru_ulybka', 'ru_vagon']) {
+    const score = lang => localizedArrangement(id, lang);
+    const notes = song => song.notes.map(n => [n.midi, n.duration]);
+    const texts = new Set();
+    for (const lang of ['uk', 'en', 'ru']) {
+      const a = score(lang);
+      assert.equal(a.lang, lang);
+      texts.add(a.song.text);
+      assert.deepEqual(notes(a.song), notes(score('uk').song));
+      const plan = planUtterance(a.song.text, { basePitch: 278, timbre: 1.24, speed: 1, expressiveness: 1.35,
+        robotMode: false, chipmunkMode: true, oqBase: 0.58, breathiness: 1, nasalBias: 0 }, { lang, song: a.song });
+      assert.equal(plan.segs.filter(s => s.isVowel).length, a.song.notes.filter(n => n.midi !== undefined).length, id + lang);
+    }
+    assert.equal(texts.size, 3);
+  }
+  assert.match(localizedArrangement('uk_lion', 'en').lines.join(' '), /A-wim-ma-we/);
 });

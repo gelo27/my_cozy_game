@@ -25,6 +25,7 @@ import {
   EN_FUNC_WORDS,
   EN_MIN_DURATION,
   EN_WH_WORDS,
+  connectEnglishSpeech,
   enTextToSegments
 } from '../phonetics/english';
 import type { DialogueDelivery } from '../../DialogueProsody';
@@ -385,12 +386,18 @@ function songSegments(
   let index = 0, noteIndex = 0;
 
   const pushNote = (note: ParsedSong['notes'][number], sounds: Segment[], checkRepeat: boolean) => {
+    // A closed-mouth hum sustains the nasal itself, without inserting a vowel.
+    if (song.text.slice(note.from, note.to) === 'ммм' && sounds[0]?.key === 'м') {
+      segments.push({ ...sounds[0], songMidi: (note.midi ?? 60) + octave, dur: note.duration });
+      noteIndex++;
+      return;
+    }
     const vowel = sounds.find(s => s.isVowel);
     if (!vowel || (checkRepeat && sounds.some(s => s.repeatSrc?.some(source => source >= (note.to ?? 0))))) {
       throw Error('Перевірте поділ у рядку ' + note.line + '. Тримайте африкати та довгі приголосні в одному складі.');
     }
     const midi = (note.midi ?? 60) + octave;
-    if (delivery) vowel.songAccent = delivery.accents[noteIndex % delivery.accents.length];
+    if (delivery) vowel.songAccent = note.accent ?? delivery.accents[noteIndex % delivery.accents.length];
     noteIndex++;
     let consonantTime = 0;
     for (const s of sounds) {
@@ -564,6 +571,11 @@ export function planUtterance(
       if (!word || s.type === 'ph') return;
       const duration = prosodyByWord.get(word)?.pauseAfter;
       if (duration === undefined) return;
+      // A short lead-in to the English focus shouldn't reset pitch or start a new phrase.
+      if (s.type === 'gap' && word.lang === 'en' && !robot && duration < 0.06) {
+        pauseOverrides.set(s, duration * 0.55);
+        return;
+      }
       if (s.type === 'gap' && !ukDialogue) {
         s.type = 'pause';
         s.kind = 'comma';
@@ -606,6 +618,8 @@ export function planUtterance(
     }
   }
 
+  if (!song && !robot) connectEnglishSpeech(segs);
+
   // --- 2. Тривалості ---
   const PAUSE: Record<string, number> = {
     comma: 0.15,
@@ -625,10 +639,19 @@ export function planUtterance(
       if (dialogue && i < segs.length - 1) {
         s.dur = Math.min(0.6, (pauseOverrides.get(s) ?? s.dur) * dialogue.pauseScale);
       }
+      // The next speaker controls the turn gap. Keep only the voice release here.
+      if (dialogue && i === segs.length - 1) s.dur = 0.055;
     } else if (s.type === 'gap') {
       const previousWord = segs[i - 1]?.w;
       const gapScale = previousWord ? prosodyByWord.get(previousWord)?.gapAfter ?? 1 : 1;
       s.dur = pauseOverrides.get(s) ?? (s.func ? 0.009 : chipmunk ? 0.026 : 0.019) * rate * gapScale;
+      const left = segs[i - 1], right = segs[i + 1];
+      if (!robot && previousWord?.lang === 'en' && right?.w?.lang === 'en' &&
+          !previousWord.reaction && !right.w.reaction && !pauseOverrides.has(s) && gapScale <= 1.3) {
+        if (right.isVowel && !left.isVowel) s.dur *= 0.35;
+        else if (left.c === 'P' && right.c === 'P') s.dur *= 0.25;
+        else if (s.func) s.dur *= 0.70;
+      }
     } else {
       let d = (s.dur0 ?? 0.08) * s.durMul;
       const segLang = s.w?.lang ?? resolvedLang;
@@ -660,10 +683,12 @@ export function planUtterance(
         } else {
           d *= s.isStressed || s.isFocus ? 1.15 : (s.w?.isFunc ? 0.72 : 0.90) * (1 - 0.16 * fast);
         }
-        if (s.isFinalVowel) d *= ukDialogue ? (s.isStressed ? 1.12 : 1.06) : s.phraseKind === 'comma' ? 1.16 : 1.28;
+        const enDialogue = segIsEn && dialogue && !robot;
+        if (s.isFinalVowel && enDialogue) d *= s.isStressed ? 1.13 : 1.07;
+        else if (s.isFinalVowel) d *= ukDialogue ? (s.isStressed ? 1.12 : 1.06) : s.phraseKind === 'comma' ? 1.16 : 1.28;
         else if (s.wordFinal && !s.w?.isFunc) d *= 1.05;
         if (chipmunk) d *= 1.06;
-        if (s.isFocus) d *= ukDialogue ? 1.09 : chipmunk ? 1.25 : 1.20;
+        if (s.isFocus) d *= ukDialogue || enDialogue ? 1.09 : chipmunk ? 1.25 : 1.20;
         if (!robot) {
           d *= (s.isStressed || s.isFocus || s.isFinalVowel)
             ? (delivery.vowelDur ?? 1)
@@ -671,6 +696,8 @@ export function planUtterance(
         }
       } else if (s.isTail) {
         d *= 1.09;
+      } else if (segIsEn && !robot && s.w?.isFunc && !s.w.focus && !prosodyByWord.get(s.w)?.focus) {
+        d *= 0.84;
       }
       const vowel = s.isVowel && s.w ? prosodyByWord.get(s.w)?.vowels : undefined;
       if (vowel) {
@@ -847,6 +874,10 @@ export function planUtterance(
       }
       // Keep the question peak on the stressed vowel. Let the following weak syllables settle.
       if (ukDialogue && kind === 'question') rawEnd = yesNo ? (nucleus.isFinalVowel ? 2.1 : -0.45) : -1.65;
+      if (phIsEn && kind === 'question') {
+        if (yesNo) rawEnd = 2.65;
+        else if (dialogue && cStyle === 'confused') rawEnd = -1.4;
+      }
       const end = pitchShift + (rawEnd + delivery.end + (lp === 'last' ? -0.7 : 0)) * range;
       const hasReaction = ph.segs.some(s => Boolean(s.w?.reaction));
 
@@ -876,6 +907,8 @@ export function planUtterance(
         if (nucleus.isFinalVowel && isFallingEnd && !yesNo && cStyle !== 'surprised' && cStyle !== 'confused') {
           nucCrest = Math.min(nucCrest, 0.45);
         }
+        // Leave room for the low-to-high glide within the last voiced syllable.
+        if (phIsEn && kind === 'question') nucCrest = Math.min(nucCrest, yesNo ? 0.37 : 0.46);
         const tNucPeak = nucleus.t0 + nucCrest * nucleus.dur;
         const declAtPeak = decl((tNucPeak - ph.t0) / span);
 
@@ -907,6 +940,7 @@ export function planUtterance(
             else if (cStyle === 'sad') amp = accent * 0.58 * range;
             else amp = accent * range;
             if (ukDialogue) amp *= yesNo ? 0.95 : kind === 'comma' ? 0.58 : 0.76;
+            if (phIsEn && dialogue && !yesNo) amp *= kind === 'comma' ? 0.64 : 0.82;
           } else {
             const lightParticle = Boolean(s.w && (s.w.nSyll ?? 0) <= 1 && LIGHT_PRE_PARTICLES.has(s.w.text));
             const downstep = Math.pow(0.84, preCount++);
@@ -922,7 +956,8 @@ export function planUtterance(
             if (ph.segs[k].type === 'ph') { prevPh = ph.segs[k]; break; }
           }
           const prevVoiced = Boolean(prevPh && prevPh.w === s.w && (prevPh.isVowel || prevPh.c === 'N' || prevPh.c === 'L' || prevPh.c === 'T'));
-          const riseW = Math.max(ukDialogue && primary ? 0.125 : 0.052, (tPeak - s.t0) + (prevVoiced ? 0.032 : 0.014));
+          const minRise = phIsEn ? (primary ? 0.115 : 0.085) : ukDialogue && primary ? 0.125 : 0.052;
+          const riseW = Math.max(minRise, (tPeak - s.t0) + (prevVoiced ? 0.032 : 0.014));
           const fallW = primary
             ? (isRuIk3 && !s.isFinalVowel
                 ? 0.068
@@ -946,7 +981,16 @@ export function planUtterance(
 
         const i0 = Math.max(0, Math.floor(ph.t0 * cr));
         const i1 = Math.min(N - 1, Math.ceil(ph.t1 * cr));
-        const postSpan = Math.max(0.05, ph.t1 - tNucPeak);
+        // Pitch changes over final /s/, /t/, etc. are inaudible.
+        let pitchEnd = ph.t1;
+        if (phIsEn) {
+          for (let j = ph.segs.length - 1; j >= 0; j--) {
+            const tail = ph.segs[j];
+            if (!tail.isTail || tail.c === 'N' || tail.c === 'L' || tail.av) break;
+            pitchEnd = tail.t0;
+          }
+        }
+        const postSpan = Math.max(0.05, pitchEnd - tNucPeak);
         for (let idx = i0; idx <= i1; idx++) {
           const t = idx / cr;
           const p = Math.min(1, Math.max(0, (t - ph.t0) / span));
@@ -1154,10 +1198,16 @@ export function planUtterance(
   for (let i = 1; i < N0; i++) {
     const a = segs[i - 1], b = segs[i];
     let lead = 0.018, trail = 0.016, fade = 0.010;
+    let fadeSpan = Math.min(a.dur, b.dur);
     if (a.type === 'pause' || b.type === 'pause') {
       lead = trail = 0.013; fade = 0.011;
     } else if (a.type === 'gap' || b.type === 'gap') {
-      lead = trail = 0.009; fade = 0.006;
+      const linked = !song && !robot && (a.type === 'gap' ? a : b).dur < 0.012 &&
+        (a.type === 'gap' ? b : a).w?.lang === 'en';
+      lead = trail = linked ? 0.017 : 0.009;
+      fade = linked ? 0.012 : 0.006;
+      // A tiny word gap shouldn't force an almost instantaneous gain change.
+      if (linked) fadeSpan = (a.type === 'gap' ? b : a).dur;
     } else if (a.isVowel && b.isVowel) {
       lead = 0.023; trail = 0.026; fade = 0.016;
     } else if (b.isVowel) {
@@ -1178,7 +1228,7 @@ export function planUtterance(
     lead *= 1 + 0.22 * reg.bass; trail *= 1 + 0.22 * reg.bass;
     before[i] = Math.min(lead * Math.sqrt(rate), 0.43 * a.dur);
     after[i] = Math.min(trail * Math.sqrt(rate), 0.43 * b.dur);
-    amplitude[i] = Math.min(fade, 0.32 * Math.min(a.dur, b.dur));
+    amplitude[i] = Math.min(fade, 0.32 * fadeSpan);
   }
 
   // --- 7. Доріжки параметрів ---
@@ -1372,7 +1422,13 @@ export function planUtterance(
         ? (s.isVowel ? (s.isStressed ? 4350 : 4150) : 4000)
         : (s.isVowel ? (s.isStressed ? 4300 : 3500) : 3800)
       ) * (robot ? 1.3 : 1) * (0.7 + 0.3 * tm) * emotionTilt;
-      if (song && !robot && s.isVowel && beforePause && !s.songRap && dur > 0.18) {
+      if (sIsEn && !song && !robot && s.isVowel && !rx) {
+        // The vowel brightens into stress, then relaxes towards its release.
+        const strong = s.isStressed || s.isFocus;
+        T.tilt.add(aA, tl * 0.91);
+        T.tilt.add(aA + (bA - aA) * 0.38, tl * (strong ? 1.02 : 0.95));
+        T.tilt.add(bA, tl * (s.isFinalVowel ? 0.78 : 0.89));
+      } else if (song && !robot && s.isVowel && beforePause && !s.songRap && dur > 0.18) {
         T.tilt.add(aA, tl);
         T.tilt.add(Math.max(aA, bA - Math.min(0.12, dur * 0.32)), tl);
         T.tilt.add(bA, tl * 0.84);
@@ -1959,6 +2015,7 @@ export function planUtterance(
   const av = T.av.sample(N, cr);
   for (let i = 0; i < N; i++) av[i] *= 1 + shim[i] + fastS[i] * (song ? 0.02 : 0.045) * (0.12 + onset[i]);
   clamp(av, 0, 1.5, 0);
+  if (dialogue && !song) dialogue.shape(phrases, cr, opts.basePitch, f0, av);
   const rawAv = (!song && !robot && (delivery.breathAdd || delivery.voiceScale !== undefined))
     ? av.slice()
     : av;

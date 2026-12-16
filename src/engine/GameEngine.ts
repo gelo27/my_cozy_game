@@ -159,6 +159,7 @@ import { setGlassLight, setGlassNight } from '../scene/GlassMatcap';
 import { updateGlassFrost } from '../scene/GlassFrost';
 import { updateGlassRain } from '../scene/GlassRain';
 import { WindowGlow } from '../building/WindowGlow';
+import { setCurtainDaylight } from '../building/CurtainLighting';
 import { interactionFocus } from '../gameplay/InteractionFocus';
 import { uiScreens } from '../ui/UiScreens';
 import { farmPromptActionable } from '../character/abilities/FarmingAbility';
@@ -1132,6 +1133,7 @@ export class GameEngine {
       this.lastFpsUpdate = performance.now();
       this.animate();
       this.isReady = true;
+      buildingManager.onCurtainsChanged = () => this.scheduleAutosave(250);
       callbacks.onReady();
     } catch (err: any) {
       // Startup may reject because dispose() aborted a pending resource load.
@@ -1361,7 +1363,9 @@ export class GameEngine {
     // Splash drops and the swimmer's rising air bubbles
     character.swimAbility?.waterParticles?.update(dt);
     const buildings = character.buildAbility?.buildingManager;
-    buildings?.flushPendingRegeneration();
+    const curtainCollider = updatesCharacter && !character.isRagdoll && !w.exploration.inCave
+      ? character.getRenderPosition() : undefined;
+    buildings?.flushPendingRegeneration(curtainCollider, dt);
     // Ground under roofs (greenhouses) stays dry: refresh the terrain mask when buildings change
     if (buildings && buildings.revision !== this.shelterRevision) {
       this.shelterRevision = buildings.revision;
@@ -1454,6 +1458,9 @@ export class GameEngine {
     w.nightLighting.setViewportHeight(this.renderer.domElement.height);
     w.lightning.update(dt, tpCamera.camera, this.renderer.domElement.height);
     const lightingPlayerPos = editing ? null : ride ? ride.getPosition() : character.getPosition();
+    const curtainDay = w.exploration.inCave ? 0 : (1 - w.weather.nightFactor) * (1 - w.weather.underwater);
+    setCurtainDaylight(w.weather.sunDir, w.weather.sun.color, w.weather.sun.intensity * curtainDay * 0.44,
+      (0.17 - w.weather.cloudCover * 0.07) * curtainDay);
     w.interiors.update(dt, lightingPlayerPos ?? camPos);
     this.updateRoofGarlands(w, tpCamera.camera, dt);
     this.updatePineGarlands(w, dt);
@@ -1752,7 +1759,7 @@ export class GameEngine {
    */
   private autosavePending = false;
   private autosaveFailed = false;
-  private scheduleAutosave(): void {
+  private scheduleAutosave(timeout = 5000): void {
     if (this.autosavePending || !this.isReady || this.mode !== 'play') return;
     this.autosavePending = true;
     // The HUD badge ("Saving game") listens for this event
@@ -1766,7 +1773,7 @@ export class GameEngine {
       }
       window.dispatchEvent(new Event('autosave-end'));
     };
-    if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(run, { timeout: 5000 });
+    if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(run, { timeout });
     else window.setTimeout(run, 0);
   }
 

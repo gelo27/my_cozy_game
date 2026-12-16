@@ -53,6 +53,19 @@ export class BridgeSystem {
     return this.bridges.get(id)?.def;
   }
 
+  public pick(raycaster: THREE.Raycaster, maxDistance: number): { id: string; distance: number } | undefined {
+    let nearest: { id: string; distance: number } | undefined;
+    for (const [id, { mesh }] of this.bridges) {
+      if (!mesh.visible) continue;
+      mesh.updateWorldMatrix(true, false);
+      const hit = raycaster.intersectObject(mesh, false)[0];
+      if (hit && hit.distance <= maxDistance && (!nearest || hit.distance < nearest.distance)) {
+        nearest = { id, distance: hit.distance };
+      }
+    }
+    return nearest;
+  }
+
   public serialize(): BridgeDef[] {
     return Array.from(this.bridges.values(), ({ def }) => def);
   }
@@ -63,7 +76,7 @@ export class BridgeSystem {
 
   public deserialize(defs: BridgeDef[] = []): void {
     this.pierOutlines.clear();
-    for (const def of defs) if (def.kind === 'pier') this.pierOutlines.set(def.id, pierEdges(def));
+    for (const def of defs) if (def.kind) this.pierOutlines.set(def.id, pierEdges(def));
     const incoming = new Set(defs.map(({ id }) => id));
     for (const [id, bridge] of this.bridges) {
       if (incoming.has(id)) continue;
@@ -88,9 +101,9 @@ export class BridgeSystem {
       this.bridges.delete(id);
       this.releasePlaced(previous);
     }
-    if (def?.kind === 'pier') this.pierOutlines.set(id, pierEdges(def));
+    if (def?.kind) this.pierOutlines.set(id, pierEdges(def));
     else this.pierOutlines.delete(id);
-    if (def?.kind === 'pier' || previous?.def.kind === 'pier') this.refreshRailGaps();
+    if (def?.kind || previous?.def.kind) this.refreshRailGaps();
     this.revision++;
   }
 

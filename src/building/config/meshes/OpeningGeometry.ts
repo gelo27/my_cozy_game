@@ -1,8 +1,8 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { BAY_EAVE_Y, BAY_RIDGE_X, BAY_FOOTPRINT, MODULE_SIZE, WALL_THICKNESS } from '../BuildingConstants';
+import { BAY_EAVE_Y, BAY_RIDGE_X, BAY_FOOTPRINT, BAY_PANE_BOTTOM, BAY_PANE_TOP, MODULE_SIZE, WALL_THICKNESS, WINDOW_STOOL_DEPTH } from '../BuildingConstants';
 import { BUILDING_MATERIALS } from '../BuildingMaterials';
-import { ARCH_DOOR_JAMB, ARCH_DOOR_LEAF_DEPTH, archedDoorContour, doorwayClearance, openingContour } from '../../OpeningContour';
+import { ARCH_DOOR_JAMB, ARCH_DOOR_LEAF_DEPTH, SPECIAL_WINDOW_BORDER, archedDoorContour, doorwayClearance, openingContour, rectangularWindowReveal } from '../../OpeningContour';
 import type { PieceMeshTemplate } from './PieceMeshTemplate';
 import { applyExtrudedWallFaces } from '../DefaultWallMaterials';
 
@@ -21,10 +21,8 @@ export function buildWindowPieceGeometry(width: number, height: number): PieceMe
   const halfWall = WALL_THICKNESS / 2;
   const top = height / 2;
   const bottom = -top;
-  const casing = width <= 1 ? 0.12 : 0.15;
+  const { casing, revealTop, revealBottom, sash } = rectangularWindowReveal(width, height);
   const revealW = width - casing * 2;
-  const revealTop = top - 0.137;
-  const revealBottom = bottom + 0.103;
   const revealH = revealTop - revealBottom;
   const revealY = (revealTop + revealBottom) / 2;
   const stileX = (width + revealW) / 4;
@@ -57,11 +55,10 @@ export function buildWindowPieceGeometry(width: number, height: number): PieceMe
     board(insideCasing, revealH + 0.010, side * insideStileX, revealY + 0.005, -0.109, -halfWall + 0.006);
   }
   board(width - 0.012, insideCasing, 0, revealTop + 0.010 + insideCasing / 2, -0.109, -halfWall + 0.006);
-  board(width + 0.065, 0.035, 0, revealBottom - 0.0175, -0.155, -halfWall + 0.006);
+  board(width + 0.065, 0.035, 0, revealBottom - 0.0175, -WINDOW_STOOL_DEPTH, -halfWall + 0.006);
   board(width - 0.022, 0.061, 0, revealBottom - 0.0655, -0.105, -halfWall + 0.006);
 
   // Recess the sash in the jamb. Its narrow face overlaps the reveal to close the glazing gap.
-  const sash = 0.045;
   const glassW = revealW - 2 * sash;
   const glassH = revealH - 2 * sash;
   for (const side of [-1, 1]) {
@@ -104,8 +101,8 @@ export function buildBayWindowGeometry(): PieceMeshTemplate {
   const frame: THREE.BufferGeometry[] = [sill, sill.clone().translate(0, BAY_EAVE_Y + 0.66, 0)];
   const panes: THREE.BufferGeometry[] = [];
   const corners = BAY_FOOTPRINT.slice(1, 5);
-  const paneBottom = -0.66;
-  const paneTop = BAY_EAVE_Y - 0.09;
+  const paneBottom = BAY_PANE_BOTTOM;
+  const paneTop = BAY_PANE_TOP;
   const paneHeight = paneTop - paneBottom;
   const paneCenter = (paneTop + paneBottom) / 2;
   for (const [x, z] of corners) {
@@ -166,7 +163,7 @@ function normalizeGlassUv(geometry: THREE.BufferGeometry): void {
 /** Clean framed specialty windows: curved frame and glazing are built from matching profiles. */
 export function buildArchedWindowPieceGeometry(width: number, height: number, style: SpecialWindowStyle = 'arch'): PieceMeshTemplate {
   const profile = style === 'singleHung' ? 'rect' : style === 'palladian' ? 'arch' : style;
-  const border = 0.075;
+  const border = SPECIAL_WINDOW_BORDER;
   const depth = WALL_THICKNESS + 0.055;
   const outer = new THREE.Shape(openingContour(profile, width, height));
   const inner = openingContour(profile, width, height, border);
