@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { injectGroundMist } from './NightLighting';
 
 /**
  * Ground lightning strikes during storms: a warning, the bolt, sparks and a scorch mark.
@@ -11,8 +12,7 @@ import * as THREE from 'three';
  *    little. A bright disc lights up the ground around the impact.
  * 3. Sparks burst out in a hemisphere and fall under gravity; a dark scorch mark that follows the
  *    ground slowly fades away.
- * Everything is additive with no depth writes, needs no bloom, and exists only while a strike
- * is alive (a few hundred vertices, rebuilt on the CPU per frame).
+ * The flash and particles are additive and need no bloom. The scorch is alpha-blended.
  */
 
 const WARN = 2.6;
@@ -408,9 +408,25 @@ export class LightningStrikes {
     for (let i = 0; i < p.count; i++) p.setY(i, this.heightAt(x + p.getX(i), z + p.getZ(i)) + 0.04);
     g.translate(x, 0, z);
     const mat = new THREE.ShaderMaterial({
-      uniforms: { uFade: { value: 1 }, uSeed: { value: Math.random() * 100 } },
-      vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      uniforms: {
+        ...THREE.UniformsUtils.clone(THREE.UniformsLib.fog),
+        uFade: { value: 1 },
+        uSeed: { value: Math.random() * 100 },
+      },
+      vertexShader: /* glsl */ `
+        #include <common>
+        #include <fog_pars_vertex>
+        varying vec2 vUv;
+        void main() {
+          vec3 transformed = position;
+          vec4 mvPosition = modelViewMatrix * vec4(transformed, 1.0);
+          vUv = uv;
+          gl_Position = projectionMatrix * mvPosition;
+          #include <fog_vertex>
+        }`,
       fragmentShader: /* glsl */ `
+        #include <common>
+        #include <fog_pars_fragment>
         uniform float uFade;
         uniform float uSeed;
         varying vec2 vUv;
@@ -421,13 +437,16 @@ export class LightningStrikes {
           float rim = 0.36 + 0.06 * sin(ang * 5.0 + uSeed) + 0.04 * sin(ang * 11.0 + uSeed * 2.3);
           float a = 1.0 - smoothstep(rim * 0.55, rim, length(d));
           gl_FragColor = vec4(vec3(0.05, 0.04, 0.035), a * 0.75 * uFade);
+          #include <fog_fragment>
         }`,
+      fog: true,
       transparent: true,
       depthWrite: false,
       polygonOffset: true,
       polygonOffsetFactor: -2,
       polygonOffsetUnits: -2,
     });
+    injectGroundMist(mat);
     const m = new THREE.Mesh(g, mat);
     m.renderOrder = 1;
     return m;

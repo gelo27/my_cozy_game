@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { WORLD_SIZE, worldSettings } from '../world/WorldSettings';
 import { riverWorld } from '../world/rivers/RiverWorld';
-import { rippleSimUniforms, waterRippleSim } from './WaterRippleSim';
+import { RIPPLE_SIM_SAMPLE_GLSL, rippleSimUniforms, useLocalWaterRipples, waterRippleSim } from './WaterRippleSim';
 import { duckweedSim } from './DuckweedSim';
 import { NOISE_TEX_GLSL, noiseTexUniform } from '../world/NoiseTexture';
 
@@ -68,6 +68,99 @@ const sphere = new THREE.Sphere();
 /** The camera whose view the rings are culled against (set once by the engine). */
 export function setRippleCamera(camera: THREE.Camera): void {
   rippleCamera = camera;
+  for (const source of sources) source.t0 = -1e4;
+  rippleNext = 0;
+}
+
+/** Mobile performance mode draws all visible rings with one instanced, depth-tested draw. */
+export class LocalWaterRipples {
+  private readonly center = new THREE.InstancedBufferAttribute(new Float32Array(RIPPLE_COUNT * 4), 4).setUsage(THREE.DynamicDrawUsage);
+  private readonly shape = new THREE.InstancedBufferAttribute(new Float32Array(RIPPLE_COUNT * 4), 4).setUsage(THREE.DynamicDrawUsage);
+  private readonly geometry = new THREE.InstancedBufferGeometry();
+  private readonly mesh: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.ShaderMaterial>;
+
+  constructor(scene: THREE.Scene, color: THREE.IUniform<THREE.Color>) {
+    const quad = new THREE.PlaneGeometry(2, 2);
+    this.geometry.setIndex(quad.index);
+    this.geometry.setAttribute('position', quad.attributes.position);
+    this.geometry.setAttribute('ringCenter', this.center);
+    this.geometry.setAttribute('ringShape', this.shape);
+    this.geometry.instanceCount = 0;
+    const material = new THREE.ShaderMaterial({
+      uniforms: { ...THREE.UniformsUtils.clone(THREE.UniformsLib.fog), ringColor: color },
+      fog: true,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      forceSinglePass: true,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -2,
+      vertexShader: /* glsl */ `
+        #include <fog_pars_vertex>
+        attribute vec4 ringCenter;
+        attribute vec4 ringShape;
+        varying vec2 ringOffset;
+        varying vec4 shape;
+        void main() {
+          float extent = (0.12 + ringCenter.w) * 1.45 + 0.17;
+          ringOffset = position.xy * extent;
+          shape = ringShape;
+          shape.x = 0.12 + ringCenter.w * (1.0 - (1.0 - shape.x) * (1.0 - shape.x));
+          vec4 mvPosition = modelViewMatrix * vec4(ringCenter.xyz + vec3(ringOffset.x, 0.0, ringOffset.y), 1.0);
+          gl_Position = projectionMatrix * mvPosition;
+          #include <fog_vertex>
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        #include <fog_pars_fragment>
+        uniform vec3 ringColor;
+        varying vec2 ringOffset;
+        varying vec4 shape;
+        void main() {
+          float dist = length(ringOffset);
+          vec2 dir = ringOffset / max(dist, 0.001);
+          float r = shape.x * (1.0 - 0.25 * dot(dir, shape.zw));
+          float aa = max(fwidth(dist), 0.003);
+          float width = 0.025 + 0.025 * (1.0 - shape.x / (shape.x + 0.8));
+          float ring = 1.0 - smoothstep(width, width + aa, abs(dist - r));
+          float alpha = ring * shape.y * min(1.0, 2.0 * width / aa);
+          gl_FragColor = vec4(ringColor, alpha);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+          #include <fog_fragment>
+        }
+      `,
+    });
+    this.mesh = new THREE.Mesh(this.geometry, material);
+    this.mesh.name = 'LocalWaterRipples';
+    this.mesh.frustumCulled = false;
+    this.mesh.visible = false;
+    this.mesh.renderOrder = 2;
+    scene.add(this.mesh);
+  }
+
+  public write(index: number, source: RippleSource, age: number, distanceFade: number): void {
+    const p = age / source.life;
+    const fade = THREE.MathUtils.smoothstep(p, 0, 0.08) * (1 - THREE.MathUtils.smoothstep(p, 0.6, 1));
+    this.center.setXYZW(index, source.x, source.y, source.z, source.r);
+    this.shape.setXYZW(index, p, source.s * fade * distanceFade, source.mx, source.mz);
+  }
+
+  public finish(count: number): void {
+    this.geometry.instanceCount = count;
+    this.mesh.visible = count > 0;
+    if (count > 0) {
+      this.center.needsUpdate = true;
+      this.shape.needsUpdate = true;
+    }
+  }
+
+  public dispose(): void {
+    this.mesh.removeFromParent();
+    this.mesh.material.dispose();
+    this.geometry.dispose();
+  }
 }
 
 /**
@@ -121,7 +214,7 @@ export function setWaterLimb(slot: number, x: number, z: number, speed: number, 
  * Per frame (from the sea system): time and the sea level, and the list of rings the shaders
  * loop over: only the live ones, near the camera and inside its view, packed at the front.
  */
-export function updateWaterDetails(dt: number): void {
+export function updateWaterDetails(dt: number, localRipples?: LocalWaterRipples): void {
   const t = (waterDetailUniforms.uWdTime.value += dt);
   waterDetailUniforms.uWdSea.value = worldSettings.waterLevel;
   const cam = rippleCamera;
@@ -132,25 +225,34 @@ export function updateWaterDetails(dt: number): void {
   }
   const A = rippleUniforms.uWdRipA.value;
   const B = rippleUniforms.uWdRipB.value;
-  const maxD2 = RIPPLE_MAX_DIST * RIPPLE_MAX_DIST;
+  const useLocal = localRipples !== undefined && useLocalWaterRipples();
+  const maxDist = useLocal ? 45 : RIPPLE_MAX_DIST;
+  const maxD2 = maxDist * maxDist;
   let n = 0;
   for (let i = 0; i < RIPPLE_COUNT; i++) {
     const src = sources[i];
     const age = t - src.t0;
     if (age <= 0 || age >= src.life) continue;
+    let distanceFade = 1;
     if (cam) {
       const p = cam.position;
       const dx = src.x - p.x, dz = src.z - p.z;
-      if (dx * dx + dz * dz > maxD2) continue;
+      const distance2 = dx * dx + dz * dz;
+      if (distance2 > maxD2) continue;
+      if (useLocal) distanceFade = 1 - THREE.MathUtils.smoothstep(distance2, 30 * 30, maxD2);
       sphere.center.set(src.x, src.y, src.z);
-      sphere.radius = src.r * 1.3;
+      sphere.radius = useLocal ? src.r * 1.45 + 0.35 : src.r * 1.3;
       if (!frustum.intersectsSphere(sphere)) continue;
     }
-    A[n].set(src.x, src.z, src.t0, src.r);
-    B[n].set(src.s, src.life, src.mx, src.mz);
+    if (useLocal) localRipples.write(n, src, age, distanceFade);
+    else {
+      A[n].set(src.x, src.z, src.t0, src.r);
+      B[n].set(src.s, src.life, src.mx, src.mz);
+    }
     n++;
   }
-  rippleUniforms.uWdRipCount.value = n;
+  localRipples?.finish(useLocal ? n : 0);
+  rippleUniforms.uWdRipCount.value = useLocal ? 0 : n;
 }
 
 /**
@@ -172,9 +274,7 @@ uniform float uWdTime;
 uniform vec4 uWdRipA[WD_RIPPLES];
 uniform vec4 uWdRipB[WD_RIPPLES];
 uniform int uWdRipCount;
-uniform sampler2D uWdSim;
-uniform vec4 uWdSimArea;
-uniform vec4 uWdSimLook;
+${RIPPLE_SIM_SAMPLE_GLSL}
 /** Analytic rings. No derivatives inside: may be called in a branch (e.g. a distance early-out). */
 float wdRipples(vec2 xz, float aa) {
   if (uWdRipCount == 0) return 0.0;
@@ -218,16 +318,10 @@ float wdRipples(vec2 xz, float aa) {
 }
 /** Simulated waves at xz: height (h) and slope (g); zero outside the area or with the sim off. */
 void wdSimSample(vec2 xz, out float h, out vec2 g) {
-  h = 0.0;
-  g = vec2(0.0);
-  if (uWdSimArea.w < 0.5) return;
-  vec2 uv = (xz - uWdSimArea.xy) * uWdSimArea.z;
-  vec2 e2 = min(uv, 1.0 - uv);
-  float edge = smoothstep(0.0, 0.15, min(e2.x, e2.y));
-  if (edge <= 0.0) return;
-  vec4 s = textureLod(uWdSim, uv, 0.0);
-  h = s.r * edge;
-  g = s.ba * edge;
+  float fade;
+  vec4 s = wdRippleField(xz, fade);
+  h = s.r;
+  g = s.ba;
 }
 /** White crest where a simulated wave stands high. aa = fwidth(h), taken outside branches. */
 float wdSimCrest(float h, float aa) {

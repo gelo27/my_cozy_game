@@ -10,6 +10,10 @@
 export type SynthKind = 'modal' | 'ks' | 'bass' | 'pad' | 'sustain' | 'noise' | 'drum';
 
 export interface SynthParams {
+  /** Fraction of the initial string displacement from a finger pluck instead of noise. */
+  finger?: number;
+  /** Slow changes in airflow or bow pressure during a held note. */
+  pressure?: number;
   kind: SynthKind;
   /** MIDI notes rendered; playback picks the nearest and shifts the pitch. */
   roots: number[];
@@ -35,6 +39,8 @@ export interface SynthParams {
   breath?: number;
   vib?: number;
   vibRate?: number;
+  /** Seconds for vibrato to settle, independent of the volume attack. */
+  vibRise?: number;
   chorus?: number;
   /** sustain: seconds of onset rendered before the loop, and the noisy "chiff" at the start. */
   onset?: number;
@@ -84,7 +90,7 @@ export const PATCHES: Record<string, Patch> = {
     pan: 0.15,
   },
   bells: {
-    synth: { kind: 'modal', roots: [74], dur: 2.4, click: 0.08, modes: [[1, 1, 2.2], [2.76, 0.28, 0.7], [5.4, 0.14, 0.25], [8.93, 0.06, 0.1]] },
+    synth: { kind: 'modal', roots: [74], dur: 2.4, click: 0.04, modes: [[1, 1, 2.2], [1.002, 0.24, 1.3], [2.76, 0.22, 0.7], [5.4, 0.1, 0.25], [8.93, 0.04, 0.1]] },
     ring: 2.2,
     pan: 0.1,
   },
@@ -101,7 +107,11 @@ export const PATCHES: Record<string, Patch> = {
       dur: 2.4,
       click: 0.06,
       clickTone: 0.15,
-      modes: [[1, 1, 2.4], [1.0011, 0.55, 2.1], [2.002, 0.38, 1.1], [3.006, 0.16, 0.6], [4.012, 0.07, 0.35], [5.02, 0.03, 0.2]],
+      modes: [
+        [1, 1, 2.4], [1.0011, 0.55, 2.1], [2.001, 0.45, 1.1], [2.004, 0.23, 0.72],
+        [3.005, 0.26, 0.6], [4.012, 0.14, 0.35], [5.024, 0.08, 0.2], [6.04, 0.05, 0.09],
+      ],
+      snap: 0.055, snapTau: 0.016, snapTone: 0.14,
     },
     ring: 2,
     pan: 0.05,
@@ -124,13 +134,13 @@ export const PATCHES: Record<string, Patch> = {
   },
   /** Nylon-string guitar: plucked near the soundhole, with a wooden body. */
   guitar: {
-    synth: { kind: 'ks', roots: [43, 55, 67], dur: 1.8, t60: 2.3, bright: 0.32, pos: 0.2, body: 0.4 },
+    synth: { kind: 'ks', roots: [43, 55, 67, 76], dur: 1.8, t60: 3.1, bright: 0.32, pos: 0.18, body: 0.13, finger: 0.93 },
     ring: 1.4,
     pan: -0.15,
   },
   /** Plucked upright bass. */
   upright: {
-    synth: { kind: 'ks', roots: [33, 45], dur: 1.3, t60: 1.1, bright: 0.2, pos: 0.25, body: 0.5, srCap: 16000 },
+    synth: { kind: 'ks', roots: [33, 45], dur: 1.3, t60: 1.65, bright: 0.2, pos: 0.23, body: 0.09, finger: 0.89, srCap: 16000 },
     ring: 0.5,
     pan: 0,
   },
@@ -141,12 +151,26 @@ export const PATCHES: Record<string, Patch> = {
   },
   /** Wooden flute: breathy, hollow, a late gentle vibrato. */
   flute: {
-    synth: { kind: 'sustain', roots: [67, 79], dur: 1, onset: 0.14, harmonics: 6, rolloff: 1.1, odd: 0.45, breath: 0.16, vib: 13, vibRate: 5, chiff: 0.5 },
+    synth: { kind: 'sustain', roots: [67, 76, 83], dur: 1, onset: 0.085, harmonics: 7, rolloff: 1.6, odd: 0.24, breath: 0.085, vib: 10, vibRate: 5, chiff: 0.28, pressure: 0.12 },
     ring: 0,
     pan: 0.2,
     loop: true,
     attack: 0.03,
     release: 0.22,
+  },
+  /** Low flute for Fishing Day. The second and third partials carry the warm reed-like tone. */
+  riverFlute: {
+    synth: {
+      kind: 'sustain', roots: [62, 67, 71, 76], dur: 1, onset: 0.07,
+      harmonics: 7, rolloff: 2.25, formant: [1320, 1.55],
+      breath: 0.055, chiff: 0.095, pressure: 0.105,
+      vib: 7, vibRate: 5, vibRise: 0.24,
+    },
+    ring: 0,
+    pan: 0.08,
+    loop: true,
+    attack: 0.025,
+    release: 0.16,
   },
   /** Cello: bowed, warm body, slow bow. */
   cello: {
@@ -159,7 +183,7 @@ export const PATCHES: Record<string, Patch> = {
   },
   /** Soft string section (several players, so no single vibrato stands out). */
   strings: {
-    synth: { kind: 'sustain', roots: [55, 67], dur: 1, onset: 0.3, harmonics: 14, rolloff: 3, breath: 0.02, vib: 7, vibRate: 5, chorus: 1, formant: [900, 0.8] },
+    synth: { kind: 'sustain', roots: [55, 67], dur: 1, onset: 0.3, harmonics: 14, rolloff: 3, breath: 0.02, vib: 7, vibRate: 5, chorus: 1, formant: [900, 0.8], pressure: 0.08 },
     ring: 0,
     pan: 0.1,
     loop: true,
@@ -199,7 +223,7 @@ export const PATCHES: Record<string, Patch> = {
   },
   /** Brush swept over a snare: a soft swish for gentle rhythm. */
   brush: {
-    synth: { kind: 'noise', roots: [60], dur: 0.4, rise: 0.025, tau: 0.11, dark: 0.75, srCap: 16000 },
+    synth: { kind: 'noise', roots: [60], dur: 0.4, rise: 0.016, tau: 0.075, dark: 0.82, srCap: 16000 },
     ring: 0.2,
     pan: -0.2,
     unpitched: true,

@@ -170,7 +170,7 @@ export class FlowerBeds {
     let close = false;
     this.props.forEachNear(x, z, PLANT_GAP + 1, (p) => {
       if (close) return;
-      const gap = p.type === 'flowers' || p.type === 'mushrooms' ? PLANT_GAP : p.type === 'rock_small' ? 0.5 * p.scale : 0;
+      const gap = p.type === 'flowers' ? PLANT_GAP : p.type === 'rock_small' ? 0.5 * p.scale : 0;
       if (gap > 0 && (p.position.x - x) ** 2 + (p.position.z - z) ** 2 < gap * gap) close = true;
     });
     if (close) return 'tooClose';

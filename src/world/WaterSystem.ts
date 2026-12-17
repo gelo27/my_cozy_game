@@ -3,12 +3,14 @@ import * as THREE from 'three';
 import { SEA_FLOOR_Y, WORLD_SIZE, worldSettings } from './WorldSettings';
 import type { TerrainSystem } from './TerrainSystem';
 import { injectCaustics } from '../scene/WaterEffects';
-import { WATER_DETAIL_GLSL, WATER_RIPPLE_GLSL, rippleUniforms, updateWaterDetails } from '../scene/WaterDetails';
+import { LocalWaterRipples, WATER_DETAIL_GLSL, WATER_RIPPLE_GLSL, emitWaterRipple, rippleUniforms, updateWaterDetails } from '../scene/WaterDetails';
+import { useLocalWaterRipples } from '../scene/WaterRippleSim';
 import { waterSettings } from './WaterSettings';
 import { riverWorld } from './rivers/RiverWorld';
 import {
   WATER_LIGHT_GLSL,
   WATER_NORMAL_GLSL,
+  OUTER_SEA_SURFACE_GLSL,
   SEA_SURFACE_GLSL,
   setWaterBoatHull,
   WATER_SURFACE_GLSL,
@@ -54,9 +56,9 @@ diffuseColor = wsSeaSurface(vSeaW, seaWaveGrad, estuary.rg, uOpacity, wsPondTint
       : mode === 'outer-boat'
         ? `mat2 seaWaveGrad = wsWaveGrad(vSeaW.xz);
 if (wsInsideBoat(vSeaW)) discard;
-diffuseColor = wsSeaSurface(vSeaW, seaWaveGrad, vec2(0.0), uOpacity, 0.0);`
+diffuseColor = wsOuterSurface(vSeaW, seaWaveGrad, uOpacity);`
         : `mat2 seaWaveGrad = wsWaveGrad(vSeaW.xz);
-diffuseColor = wsSeaSurface(vSeaW, seaWaveGrad, vec2(0.0), uOpacity, 0.0);`;
+diffuseColor = wsOuterSurface(vSeaW, seaWaveGrad, uOpacity);`;
 
     shader.fragmentShader = shader.fragmentShader
       .replace(
@@ -67,7 +69,7 @@ uniform float uOpacity;
 ${WATER_DETAIL_GLSL}
 ${WATER_RIPPLE_GLSL}
 ${WATER_SURFACE_GLSL}
-${SEA_SURFACE_GLSL}`
+${mode === 'island' ? SEA_SURFACE_GLSL : OUTER_SEA_SURFACE_GLSL}`
       )
       .replace('#include <map_fragment>', mapBody)
       .replace('#include <normal_fragment_maps>', WATER_NORMAL_GLSL)
@@ -141,10 +143,12 @@ export class WaterSystem {
   private heightTimer = 0;
   private oceanCenterX = 0;
   private oceanCenterZ = 0;
+  private localRipples?: LocalWaterRipples;
+  private rainRingCredit = 0;
   /** The terrain's sand texture, for the open-sea bed (set with the terrain). */
   private readonly bedSand = { value: null as THREE.Texture | null };
 
-  constructor(scene: THREE.Scene) {
+  constructor(private readonly scene: THREE.Scene) {
     const islandGeo = new THREE.PlaneGeometry(WORLD_SIZE, WORLD_SIZE, 1, 1);
     islandGeo.rotateX(-Math.PI / 2);
     this.material = createWaterMaterial('island', this.uOpacity);
@@ -229,7 +233,7 @@ export class WaterSystem {
     return seaLevel;
   }
 
-  public update(dt: number, camera?: THREE.Vector3): void {
+  public update(dt: number, camera?: THREE.Vector3, rain = 0, rippleFocus = camera): void {
     const ws = waterSettings;
     setWaterBoatHull(this.boatHull);
     updateWaterSurface(dt);
@@ -241,7 +245,14 @@ export class WaterSystem {
         m.needsUpdate = true;
       }
     }
-    updateWaterDetails(dt);
+    if (useLocalWaterRipples()) {
+      this.localRipples ??= new LocalWaterRipples(this.scene, waterSurfaceUniforms.uWsFoamCol);
+      if (rippleFocus && rain > 0.02 && ws.rippleSimRain) this.emitRainRings(dt, rain, rippleFocus);
+      else this.rainRingCredit = 0;
+    } else {
+      this.rainRingCredit = 0;
+    }
+    updateWaterDetails(dt, this.localRipples);
     this.mesh.position.y = worldSettings.waterLevel;
     const bedY = this.terrain?.seaFloorY ?? SEA_FLOOR_Y;
     this.seabed.position.y = bedY + 0.03;
@@ -278,5 +289,26 @@ export class WaterSystem {
       this.terrainLevel = level;
       setWaterTerrain(this.terrain.heights, level, local ? changes ?? undefined : undefined);
     }
+  }
+
+  private emitRainRings(dt: number, rain: number, focus: THREE.Vector3): void {
+    const terrain = this.terrain;
+    if (!terrain) return;
+    this.rainRingCredit += dt * rain * Math.min(36, 14 * waterSettings.rippleSimRainAmount);
+    const drops = Math.floor(this.rainRingCredit);
+    this.rainRingCredit -= drops;
+    const range = Math.min(8, waterSettings.rippleSimArea * 0.5);
+    for (let i = 0; i < drops; i++) {
+      const angle = Math.random() * 2 * Math.PI;
+      const distance = Math.sqrt(Math.random()) * range;
+      const x = focus.x + Math.cos(angle) * distance;
+      const z = focus.z + Math.sin(angle) * distance;
+      if (riverWorld.waterLevelAt(x, z) - terrain.getHeight(x, z) < 0.02) continue;
+      emitWaterRipple(x, z, 0.25 * waterSettings.rippleSimRainStrength, 0.2 + Math.random() * 0.2, 0.3);
+    }
+  }
+
+  public dispose(): void {
+    this.localRipples?.dispose();
   }
 }

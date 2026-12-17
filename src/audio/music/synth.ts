@@ -156,19 +156,32 @@ function ks(sr: number, f: number, p: SynthParams, r: () => number): { data: Flo
   const P = Math.round((p.pos ?? 0) * N);
   if (P > 0) {
     const src = buf.slice();
-    for (let i = 0; i < N; i++) buf[i] = src[i] - src[(i - P + N) % N];
+    const finger = p.finger ?? 0;
+    for (let i = 0; i < N; i++) {
+      const noise = src[i] - src[(i - P + N) % N];
+      // A displaced string forms two straight segments meeting at the finger.
+      const shape = 2 * Math.min(i / P, (N - i) / (N - P)) - 1;
+      buf[i] = noise * (1 - finger) + shape * finger;
+    }
   }
   const realF = sr / (N + 0.5);
   const g = Math.pow(0.001, 1 / (realF * (p.t60 ?? 1.7)));
   let idx = 0;
+  let previous = buf[N - 1];
   for (let i = 0; i < n; i++) {
-    const a = buf[idx], b = buf[(idx + 1) % N];
+    // Averaging with the preceding sample adds the half-sample delay used in realF.
+    const a = buf[idx], b = p.finger ? previous : buf[(idx + 1) % N];
+    previous = a;
     d[i] = a;
     buf[idx] = g * 0.5 * (a + b);
     idx = (idx + 1) % N;
   }
   lowpass(d, 6000, sr);
   if (p.body) woodBody(d, sr, p.body);
+  if (p.finger) {
+    const rise = Math.floor(sr * 0.004);
+    for (let i = 0; i < rise; i++) d[i] *= i / rise;
+  }
   normalize(d, 0.9);
   fadeOut(d, sr, 0.08);
   return { data: d, rootFreq: realF };
@@ -230,7 +243,10 @@ function pad(sr: number, f: number, p: SynthParams, r: () => number): { data: Fl
  * breath noise repeat exactly over the loop, so a note can hold for as long as it is written.
  */
 function sustain(sr: number, f: number, p: SynthParams, r: () => number): { data: Float32Array; rootFreq: number; loopStart: number } {
-  const L = p.dur, nL = Math.floor(sr * L), nA = Math.floor(sr * (p.onset ?? 0.1)), n = nA + nL;
+  const L = p.dur, nL = Math.floor(sr * L);
+  const attack = Math.floor(sr * (p.onset ?? 0.1));
+  const rise = Math.floor(sr * (p.vibRise ?? 0));
+  const nA = Math.max(attack, rise), n = nA + nL;
   const d = new Float32Array(n);
   const k0 = Math.max(1, Math.round(f * L));
   const f0 = k0 / L;
@@ -240,8 +256,19 @@ function sustain(sr: number, f: number, p: SynthParams, r: () => number): { data
   const ch = Math.round((p.chorus ?? 0) * L);
   const [fmHz, fmGain] = p.formant ?? [0, 0];
   const env = new Float32Array(n);
-  for (let i = 0; i < n; i++) env[i] = i >= nA ? 1 : Math.pow(i / nA, 1.6);
+  for (let i = 0; i < n; i++) env[i] = i >= attack ? 1 : Math.pow(i / attack, 1.6);
   const vibPhase = r() * 6.283;
+  // Integer cycles keep the loop continuous. Pressure changes colour as well as volume.
+  const pressure = p.pressure ?? 0;
+  const colour = new Float32Array(n);
+  const vibrato = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const phase = 2 * Math.PI * (i - nA) / nL;
+    const drift = pressure * (0.6 * Math.sin(phase) + 0.4 * Math.sin(3 * phase + vibPhase));
+    colour[i] = drift + pressure * 0.35 * Math.sin(V * phase + vibPhase);
+    const depth = rise ? Math.min(1, i / rise) : env[i];
+    vibrato[i] = depth * depth * Math.sin(V * phase + vibPhase + 3 * drift);
+  }
   for (let h = 1; h <= H; h++) {
     const fh = f0 * h;
     if (fh > sr * 0.42) break;
@@ -252,10 +279,11 @@ function sustain(sr: number, f: number, p: SynthParams, r: () => number): { data
       const k = k0 * h + v, ph = r() * 6.283, a = amp * (v === 0 ? 1 : 0.6);
       // Phase-modulation index giving this partial the vibrato depth; it grows in with the onset
       const beta = (vibDepth * k) / V;
-      const w = (2 * Math.PI * k) / nL, wv = (2 * Math.PI * V) / nL;
+      const w = (2 * Math.PI * k) / nL;
+      const sensitivity = Math.min(2.5, 0.45 * h);
       for (let i = 0; i < n; i++) {
         const u = i - nA, e = env[i];
-        d[i] += a * e * Math.sin(w * u + ph + beta * e * e * Math.sin(wv * u + vibPhase));
+        d[i] += a * e * (1 + sensitivity * colour[i]) * Math.sin(w * u + ph + beta * vibrato[i]);
       }
     }
   }
@@ -285,11 +313,11 @@ function sustain(sr: number, f: number, p: SynthParams, r: () => number): { data
   }
   // The "chiff" of a note starting: a short noise burst, gone before the loop begins
   const chiff = p.chiff ?? 0;
-  if (chiff > 0 && nA > 0) {
+  if (chiff > 0 && attack > 0) {
     let y = 0;
-    for (let i = 0; i < nA; i++) {
+    for (let i = 0; i < attack; i++) {
       y += (r() * 2 - 1 - y) * 0.5;
-      d[i] += y * chiff * 0.35 * Math.pow(1 - i / nA, 3);
+      d[i] += y * chiff * 0.35 * Math.pow(1 - i / attack, 3);
     }
   }
   normalize(d, 0.6);

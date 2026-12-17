@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import {
-  TreePine, TreeDeciduous, Sprout, Gem, Mountain, Flower2, Cherry, Circle, Fence, Lamp, Armchair, Box, Wheat, Droplets,
+  TreePine, TreeDeciduous, Sprout, Gem, Mountain, Flower2, Circle, Fence, Lamp, Armchair, Box, Wheat, Droplets,
   Flame, Mailbox, Package, MousePointer2, PaintBucket, Brush, Undo2, Redo2, Play, Save, FolderOpen, Download, Upload, Trash2,
   Copy, Crosshair, Activity, Layers, Sun, ArrowUpFromLine, ArrowDownToLine, Waves, Minus, Move3d, Rotate3d, Plus, Car,
   PawPrint, User, Globe2, Terminal, Bug, Spline, Shell, Leaf, Music, AudioLines, Skull, Fish, X, SprayCan, Eraser, Search, Star, Clock3, Monitor, Construction,
@@ -39,7 +39,7 @@ import { pondTint } from '../../world/PondTint';
 import { BIRD_SPECIES, birdSpeciesEnabled, setBirdSpeciesEnabled } from '../../audio/AmbientAudio';
 import { SaveSystem } from '../../world/SaveSystem';
 import { waterSettings, WaterSettings, WATER_DEFAULTS, saveWaterSettings, resetWaterSettings } from '../../world/WaterSettings';
-import { RIPPLE_SIM_RES } from '../../scene/WaterRippleSim';
+import { RIPPLE_SIM_HZ, RIPPLE_SIM_RES, useLocalWaterRipples } from '../../scene/WaterRippleSim';
 import { vegetationSettings, VegetationSettings, setVegetation, resetVegetationSettings, applyVegetationPreset } from '../../world/VegetationSettings';
 import { causticsSettings, applyCausticsSettings, resetCausticsSettings, CausticsSettings } from '../../scene/WaterEffects';
 import { lightShaftSettings, resetLightShaftSettings, saveLightShaftSettings, LightShaftSettings } from '../../world/LightShafts';
@@ -49,7 +49,7 @@ import { pickGlowSettings, resetPickGlowSettings, savePickGlowSettings, PickGlow
 import { flameSettings, resetFlameSettings, saveFlameSettings, FlameSettings } from '../../world/FlameField';
 
 const ICONS: Record<string, React.ElementType> = {
-  TreePine, TreeDeciduous, Sprout, Gem, Mountain, Flower2, Cherry, Circle, Fence, Lamp, Armchair, Box, Wheat, Droplets,
+  TreePine, TreeDeciduous, Sprout, Gem, Mountain, Flower2, Circle, Fence, Lamp, Armchair, Box, Wheat, Droplets,
   Flame, Mailbox, Package, Waves, Bug,
 };
 
@@ -1516,6 +1516,7 @@ const RIPPLE_SIM_RAIN_SLIDERS: WaterSlider[] = [
 /** Live look of the sea shader (saved in this browser). */
 const WaterPanel: React.FC<{ rerender(): void }> = ({ rerender }) => {
   const w = waterSettings;
+  const localRipples = useLocalWaterRipples();
   const set = <K extends keyof WaterSettings>(k: K, v: WaterSettings[K]) => {
     w[k] = v;
     saveWaterSettings();
@@ -1566,30 +1567,31 @@ const WaterPanel: React.FC<{ rerender(): void }> = ({ rerender }) => {
         </Section>
       ))}
       <Section title="Хвилі від гравця">
-        <div className="flex gap-1">
+        {!localRipples && <div className="flex gap-1">
           <button className={chip(!w.rippleSim)} onClick={() => set('rippleSim', false)}>
             Кола (шейдер)
           </button>
           <button className={chip(w.rippleSim)} onClick={() => set('rippleSim', true)}>
             Симуляція
           </button>
-        </div>
+        </div>}
         <p className="text-[10px] text-zinc-500">
-          {w.rippleSim
-            ? `Справжні хвилі на GPU: ${RIPPLE_SIM_RES}² текселів на ${w.rippleSimArea} м навколо гравця, засинає, коли вода спокійна`
-            : 'Аналітичні кола: найдешевше, рахуються лише видимі'}
+          {localRipples ? 'Мобільний режим продуктивності малює кола навколо джерел хвиль.'
+            : w.rippleSim
+              ? `Хвилі на GPU · ${RIPPLE_SIM_RES}×${RIPPLE_SIM_RES} · ${RIPPLE_SIM_HZ} Гц · область ${w.rippleSimArea} м`
+              : 'Аналітичні кола на поверхні води'}
         </p>
-        <div className={w.rippleSim ? '' : 'opacity-40 pointer-events-none'}>
-          <label className="flex items-center gap-2 text-zinc-400">
+        <div className={localRipples || w.rippleSim ? '' : 'opacity-40 pointer-events-none'}>
+          {!localRipples && <label className="flex items-center gap-2 text-zinc-400">
             <input type="checkbox" checked={w.rippleSimCrestOn} onChange={(e) => set('rippleSimCrestOn', e.target.checked)} className="accent-sky-500" />
             Білий гребінь (вимк. = хвилі видно лише за світлом і бликами)
-          </label>
-          {RIPPLE_SIM_SLIDERS.filter((s) => w.rippleSimCrestOn || s.k !== 'rippleSimCrest').map((s) => (
+          </label>}
+          {!localRipples && RIPPLE_SIM_SLIDERS.filter((s) => w.rippleSimCrestOn || s.k !== 'rippleSimCrest').map((s) => (
             <Slider key={s.k} label={s.label} value={w[s.k]} min={s.min} max={s.max} step={s.step} fmt={s.fmt} onChange={(v) => set(s.k, v)} />
           ))}
           <label className="flex items-center gap-2 text-zinc-400">
             <input type="checkbox" checked={w.rippleSimRain} onChange={(e) => set('rippleSimRain', e.target.checked)} className="accent-sky-500" />
-            Краплі дощу на воді (лише в області симуляції біля гравця)
+            Краплі дощу на воді біля гравця
           </label>
           {w.rippleSimRain &&
             RIPPLE_SIM_RAIN_SLIDERS.map((s) => (

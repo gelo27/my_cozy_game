@@ -324,6 +324,25 @@ return vec4(mix(seaCol, uWsFoamCol, wsFoam) * (1.0 - seaBed.y * 0.7), max(opacit
 }
 `;
 
+/** Open ocean strips have a flat bed and no coastline, current, pond tint or painted duckweed. */
+export const OUTER_SEA_SURFACE_GLSL = /* glsl */ `
+vec4 wsOuterSurface(vec3 world, mat2 grad, float opacity) {
+  float dist = distance(world, cameraPosition);
+  float shade, wobble;
+  // wsWaves uses a single normal-map sample at a distance.
+  vec2 slope = wsWaves(world.xz, grad, dist, shade, wobble);
+  float simH;
+  vec2 simG;
+  wdSimSample(world.xz, simH, simG);
+  wsN = normalize(vec3(slope.x + simG.x * uWdSimLook.y, 1.0, slope.y + simG.y * uWdSimLook.y));
+  float aa = length(fwidth(world.xz));
+  float analytic = dist < 80.0 ? wdRipples(world.xz, aa) * (1.0 - smoothstep(45.0, 80.0, dist)) : 0.0;
+  wsFoam = clamp(max(analytic * 0.9, wdSimCrest(simH, fwidth(simH))), 0.0, 1.0);
+  vec3 color = wsColour(max(world.y - uWsSeaFloorY, 0.0), shade, uWsShallow, 0.0);
+  return vec4(mix(color, uWsFoamCol, wsFoam), max(opacity, wsFoam));
+}
+`;
+
 /** The surface normal (world wsN) into the view space normal; flipped for the underside. */
 export const WATER_NORMAL_GLSL = /* glsl */ `
 normal = normalize((viewMatrix * vec4(gl_FrontFacing ? wsN : -wsN, 0.0)).xyz);`;

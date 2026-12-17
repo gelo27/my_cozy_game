@@ -15,7 +15,7 @@ import { MAX_SEA_FLOOR_DEPTH, MIN_SEA_FLOOR_DEPTH, SEA_BED_COLLIDER_OFFSET, SEA_
 import { coastRadius, islandHeight } from './IslandGenerator';
 import { riverWorld, unionRect, GridRect } from './rivers/RiverWorld';
 import { causticsUniforms, CAUSTICS_GLSL } from '../scene/WaterEffects';
-import { rippleSimUniforms } from '../scene/WaterRippleSim';
+import { RIPPLE_SIM_SAMPLE_GLSL, rippleSimUniforms } from '../scene/WaterRippleSim';
 import { TRAIL_HALF, TRAIL_SIZE } from './GrassTrail';
 import { paintGroundSurface } from './TerrainSurfaceTextures';
 import { getRockSurfaceTexture, rockSurfaceMean, ROCK_SURFACE_TONE_GLSL } from './RockSurfaceTexture';
@@ -1129,9 +1129,7 @@ uniform vec3 uPuddleSkyH, uPuddleSkyZ, uPuddleCloud, uPuddleCloudShade, uPuddleS
 uniform float uPuddleCloudCover;
 uniform float uTerrTime;
 // The wave simulation around the player (WaterRippleSim): puddles ripple with it too
-uniform sampler2D uWdSim;
-uniform vec4 uWdSimArea;
-uniform vec4 uWdSimLook;
+${RIPPLE_SIM_SAMPLE_GLSL}
 uniform float uSnowCover;
 uniform sampler2D uSnowTrail;
 uniform vec2 uSnowTrailC;
@@ -1425,14 +1423,8 @@ vec3 terrainColor() {
     if (water > 0.001) {
       // Simulated waves (steps, splashes, rain drops) near the player: their slope tilts the
       // surface, so the sky's reflection brightens on one side of each crest and dims on the other
-      vec2 simG = vec2(0.0);
-      float simOn = 0.0;
-      if (uWdSimArea.w > 0.5) {
-        vec2 suvW = (vTerrWorld.xz - uWdSimArea.xy) * uWdSimArea.z;
-        vec2 e2W = min(suvW, 1.0 - suvW);
-        simOn = smoothstep(0.0, 0.15, min(e2W.x, e2W.y));
-        if (simOn > 0.0) simG = textureLod(uWdSim, suvW, 0.0).ba * simOn * uWdSimLook.y;
-      }
+      float simOn;
+      vec2 simG = wdRippleField(vTerrWorld.xz, simOn).ba * uWdSimLook.y;
       vec3 nW = normalize(vec3(-simG.x, 1.0, -simG.y));
       vec3 viewW = normalize(cameraPosition - vTerrWorld);
       float fresW = 1.0 - max(dot(viewW, nW), 0.0);

@@ -495,6 +495,21 @@ test('loads a legacy slot and rejects invalid save data before mutating the worl
   ]);
 });
 
+test('loading an older map removes scattered pebbles once', (t) => {
+  const { slots, world, saves } = setup(t);
+  const pebble = { type: 'rock_small', p: [2, 0, 3], r: 0, s: 1 };
+  const flower = { ...pebble, type: 'flowers' };
+  let loadedProps;
+  world.props.deserialize = (props) => { loadedProps = props; };
+  slots.set('cozyfarm.save.pebbles', JSON.stringify({ ...starter, version: 3, props: [pebble, flower] }));
+  assert.equal(saves.load('pebbles'), true);
+  assert.deepEqual(loadedProps, [flower]);
+
+  slots.set('cozyfarm.save.pebbles', JSON.stringify({ ...starter, props: [pebble, flower] }));
+  assert.equal(saves.load('pebbles'), true);
+  assert.deepEqual(loadedProps, [pebble, flower]);
+});
+
 test('world slots preserve versioned worker cognition and accept older workers without it', (t) => {
   const { slots, world, saves } = setup(t);
   slots.set('cozyfarm.save.starter', JSON.stringify(starter));

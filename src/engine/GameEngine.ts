@@ -8,6 +8,8 @@ import { loadWheatModel } from '../farming/WheatModel';
 import { loadFishModels } from '../entities/FishModels';
 import { loadCropModels } from '../farming/CropModels';
 import { loadCropBillboards } from '../farming/CropBillboards';
+import { loadFlowerBillboard } from '../world/FlowerBillboards';
+import { loadFlowerModels } from '../world/FlowerModels';
 import { FIELD_CELLS } from '../farming/FieldManager';
 import { hitchLog } from './HitchLog';
 import { onUserSettingsChange, userSettings } from '../config/userSettings';
@@ -536,6 +538,8 @@ export class GameEngine {
     this.underwaterParticles?.dispose();
     // Cave network: GPU buffers, colliders, the generator worker if still running, its sounds
     this.world?.exploration.dispose();
+    this.world?.water.dispose();
+    waterRippleSim.dispose();
     caveAudio.dispose();
     this.wheatRustle.dispose();
     this.physics.dispose();
@@ -834,17 +838,15 @@ export class GameEngine {
       const hedgeSway = new BushSway(props, HEDGE_SWAY_OPTIONS);
       propTrees.bushSway = bushSway;
       const flowerSway = new BushSway(props, FLOWER_SWAY_OPTIONS);
-      // A freshly dug field clears the flowers and mushrooms standing on it
+      // A freshly dug field clears the flowers standing on it
       farmingManager.fields.onDug = (field) => {
         const cx = field.gx + FIELD_CELLS / 2;
         const cz = field.gz + FIELD_CELLS / 2;
         const doomed: number[] = [];
-        for (const type of ['flowers', 'mushrooms']) {
-          props.forEachNear(cx, cz, FIELD_CELLS, (p) => {
-            const reach = FIELD_CELLS / 2 + 0.35 * p.scale;
-            if (Math.abs(p.position.x - cx) < reach && Math.abs(p.position.z - cz) < reach) doomed.push(p.id);
-          }, type);
-        }
+        props.forEachNear(cx, cz, FIELD_CELLS, (p) => {
+          const reach = FIELD_CELLS / 2 + 0.35 * p.scale;
+          if (Math.abs(p.position.x - cx) < reach && Math.abs(p.position.z - cz) < reach) doomed.push(p.id);
+        }, 'flowers');
         for (const id of doomed) {
           flowerSway.forget(id);
           props.remove(id);
@@ -1160,7 +1162,7 @@ export class GameEngine {
       // The player / NPC model and the wheat load asynchronously: wait for them (capped) so their
       // shaders are compiled here too instead of hitching the first frames of play
       const assets = Promise.allSettled([CharacterModel.preload(), loadWheatModel(), loadCropModels(),
-        loadCropBillboards(), loadTreeModels(), loadAppleModels()]);
+        loadCropBillboards(), loadFlowerModels(), loadFlowerBillboard(), loadTreeModels(), loadAppleModels()]);
       await Promise.race([assets, new Promise((r) => setTimeout(r, 6000))]);
       if (this.isDisposed) return;
       await this.showLoadingStage('shaders');
@@ -1382,9 +1384,9 @@ export class GameEngine {
     w.props.update();
     w.props.updateVisibility(this.camera.camera.position, editing);
     const rainOnWater = w.exploration.inCave ? 0 : w.weather.rainIntensity * (1 - w.weather.snowAmount);
-    w.water.update(dt, this.camera.camera.position);
-    // Ripple wave simulation around the player (developer toggle; asleep when nothing stirs)
     const waterFocus = editing ? this.camera.camera.position : ride ? ride.getPosition() : w.gameplay.fishing.rippleFocus ?? character.getPosition();
+    w.water.update(dt, this.camera.camera.position, rainOnWater, waterFocus);
+    // Ripple wave simulation around the player (developer toggle; asleep when nothing stirs)
     waterRippleSim.update(this.renderer, dt, rainOnWater, waterFocus);
     // Duckweed pushed aside by the swimmer / the boat, drifting back over a few seconds
     if (ride === w.boat) {

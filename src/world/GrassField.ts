@@ -64,7 +64,6 @@ function grow(r: Rect, x0: number, z0: number, x1: number, z1: number): void {
  */
 export class GrassField {
   public readonly mesh: THREE.Mesh;
-  private readonly farMesh: THREE.Mesh;
   public enabled = true;
 
   private readonly heightData = new Uint16Array(V * V);
@@ -85,6 +84,7 @@ export class GrassField {
 
   private readonly uniforms = {
     uNoiseTex: noiseTexUniform,
+    uGrClipPlanes: { value: new THREE.Matrix4() },
     uGrCenter: { value: new THREE.Vector2() },
     uGrTime: { value: 0 },
     uGrWind: { value: 0.3 },
@@ -123,6 +123,8 @@ export class GrassField {
   private readonly densityRect = emptyRect();
   /** Rows of the data texture to re-send (shade and density), or everything. */
   private readonly uploadRect = emptyRect();
+  private readonly grassFrustum = new THREE.Frustum();
+  private readonly grassProjection = new THREE.Matrix4();
   private terrainRevision = -1;
   private tileRevision = -1;
   private timer = 0;
@@ -159,18 +161,12 @@ export class GrassField {
     grow(this.densityRect, 0, 0, V - 1, V - 1);
 
     const geo = this.buildGeometry();
-    this.mesh = new THREE.Mesh(geo, this.buildMaterial(0));
+    this.mesh = new THREE.Mesh(geo, this.buildMaterial());
     this.mesh.name = 'Grass';
     this.mesh.renderOrder = 0;
     this.mesh.frustumCulled = false;
     this.mesh.matrixAutoUpdate = false;
-
-    this.farMesh = new THREE.Mesh(geo, this.buildMaterial(1));
-    this.farMesh.name = 'GrassFar';
-    this.farMesh.renderOrder = 1;
-    this.farMesh.frustumCulled = false;
-    this.farMesh.matrixAutoUpdate = false;
-    this.mesh.add(this.farMesh);
+    this.mesh.onBeforeRender = (_renderer, _scene, camera) => this.updateClipPlanes(camera);
 
     this.syncVisibility();
     scene.add(this.mesh);
@@ -218,7 +214,6 @@ export class GrassField {
       const old = this.mesh.geometry;
       const next = this.buildGeometry();
       this.mesh.geometry = next;
-      this.farMesh.geometry = next;
       old.dispose();
       u.uGrSize.value = veg.grassPatch;
     }
@@ -367,7 +362,26 @@ export class GrassField {
 
   // ---------------------------------------------------------------- mesh
 
-  private buildGeometry(): THREE.BufferGeometry {
+  private updateClipPlanes(camera: THREE.Camera): void {
+    this.grassProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+      .multiply(this.mesh.matrixWorld);
+    this.grassFrustum.setFromProjectionMatrix(this.grassProjection, camera.coordinateSystem, camera.reversedDepth);
+
+    // Expand the side planes by the maximum blade size, including flowers and full wind bend.
+    const maxHeight = this.uniforms.uGrHeightK.value * 1.45 * 1.3;
+    const maxWidth = this.uniforms.uGrWidth.value * 1.3 * 1.25 * 1.65;
+    const reach = Math.max(maxHeight * 1.4, maxWidth);
+    const clip = this.uniforms.uGrClipPlanes.value.elements;
+    for (let i = 0; i < 4; i++) {
+      const { normal: { x, y, z }, constant } = this.grassFrustum.planes[i];
+      clip[i * 4] = x;
+      clip[i * 4 + 1] = y;
+      clip[i * 4 + 2] = z;
+      clip[i * 4 + 3] = constant + reach * Math.hypot(x, z) + Math.max(y * maxHeight, -y * 0.03) + 0.02;
+    }
+  }
+
+  private buildGeometry(): THREE.InstancedBufferGeometry {
     const BLADES = Math.max(10, Math.round(veg.grassBlades));
     const count = BLADES * BLADES;
     const cell = veg.grassPatch / BLADES;
@@ -389,39 +403,38 @@ export class GrassField {
         });
       }
     }
-    // Order blades roughly center-out to improve intra-ring Early-Z and cache locality
+    // Order blades roughly center-out to improve Early-Z and cache locality
     blades.sort((a, b) => a.distSq - b.distSq);
 
-    const pos = new Float32Array(count * 9);
-    const rnd = new Float32Array(count * 9);
+    const roots = new Float32Array(count * 2);
+    const rnd = new Float32Array(count * 3);
     for (let b = 0; b < count; b++) {
       const { x, z, r0, r1, r2 } = blades[b];
-      for (let k = 0; k < 3; k++) {
-        const o = b * 9 + k * 3;
-        pos[o] = x;
-        pos[o + 2] = z;
-        rnd[o] = r0;
-        rnd[o + 1] = r1;
-        rnd[o + 2] = r2;
-      }
+      roots[b * 2] = x;
+      roots[b * 2 + 1] = z;
+      rnd[b * 3] = r0;
+      rnd[b * 3 + 1] = r1;
+      rnd[b * 3 + 2] = r2;
     }
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    geo.setAttribute('aGrRnd', new THREE.BufferAttribute(rnd, 3));
+    const geo = new THREE.InstancedBufferGeometry();
+    // The shader uses gl_VertexID to place the three corners of each blade near its root.
+    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(9), 3));
+    geo.setAttribute('aGrRoot', new THREE.InstancedBufferAttribute(roots, 2));
+    geo.setAttribute('aGrRnd', new THREE.InstancedBufferAttribute(rnd, 3));
+    geo.instanceCount = count;
     geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e5);
     return geo;
   }
 
-  private buildMaterial(ringPass: number): THREE.Material {
+  private buildMaterial(): THREE.Material {
     const mat = new THREE.MeshLambertMaterial({ color: 0xffffff, side: THREE.DoubleSide });
     const lite = isMobileDevice();
     if (lite) mat.defines = { TERRAIN_LITE: '' };
     mat.customProgramCacheKey = () => (lite ? 'grass-field-lite' : 'grass-field');
     const half = (WORLD_HALF + 0.5).toFixed(1);
     const size = V.toFixed(1);
-    const uGrRingPass = { value: ringPass };
     mat.onBeforeCompile = (shader) => {
-      Object.assign(shader.uniforms, this.uniforms, { uGrRingPass });
+      Object.assign(shader.uniforms, this.uniforms);
       shader.vertexShader = shader.vertexShader
         .replace(
           '#include <common>',
@@ -429,7 +442,9 @@ export class GrassField {
 #if defined(QUALITY_VERTEX_LIGHTING) && !defined(TERRAIN_LITE)
   #define TERRAIN_LITE
 #endif
+attribute vec2 aGrRoot;
 attribute vec3 aGrRnd;
+uniform mat4 uGrClipPlanes;
 uniform vec2 uGrCenter;
 uniform float uGrTime;
 uniform float uGrWind;
@@ -446,7 +461,6 @@ uniform float uGrSize;
 uniform float uGrHeightK;
 uniform float uGrWidth;
 uniform float uGrWindK;
-uniform float uGrRingPass;
 uniform sampler2D uGrTrail;
 uniform vec2 uGrTrailC;
 uniform float uGrTrailK;
@@ -465,14 +479,9 @@ float grNoise(vec2 p) { return texNoise4(p).b; }`
           '#include <begin_vertex>',
           `// Wrap the blade's fixed root into the square around the patch centre
 float GR_SIZE = uGrSize;
-vec2 grLocal = mod(position.xz - uGrCenter + GR_SIZE * 0.5, GR_SIZE) - GR_SIZE * 0.5;
+vec2 grLocal = mod(aGrRoot - uGrCenter + GR_SIZE * 0.5, GR_SIZE) - GR_SIZE * 0.5;
 vec2 grRoot = uGrCenter + grLocal;
 float grR = length(grLocal);
-float grSplit = GR_SIZE * 0.22;
-if (uGrRingPass < 0.5 ? (grR >= grSplit) : (grR < grSplit)) {
-  gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-  return;
-}
 // Thin out distant blades in the outer ring (up to ~72% culled) before any texture fetch
 float grEdge = 1.0 - smoothstep(GR_SIZE * 0.22, GR_SIZE * 0.49, grR);
 float grThin = smoothstep(GR_SIZE * 0.20, GR_SIZE * 0.45, grR);
@@ -487,6 +496,12 @@ vec2 grUv = (grRoot + ${half}) / ${size};
 vec4 grD = texture2D(uGrData, grUv);
 // All three vertices share the root. A zero-height blade cannot contribute any pixels.
 if (grD.r <= 0.02) {
+  gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+  return;
+}
+float grY = texture2D(uGrHeight, grUv).r;
+// All vertices of an off-screen blade can skip the tile and wind lookups.
+if (any(lessThan(vec4(grRoot.x, grY, grRoot.y, 1.0) * uGrClipPlanes, vec4(0.0)))) {
   gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
   return;
 }
@@ -539,7 +554,6 @@ if (grAsphW > 0.01) {
     return;
   }
 }
-float grY = texture2D(uGrHeight, grUv).r;
 vGrShade = grD.g;
 // Same sand rule as the terrain: none on the beach, the river gravel or under water
 vec2 grRiver = texture2D(uGrRiver, grUv).rg;
@@ -570,7 +584,7 @@ if (grH <= 0.03) {
   gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
   return;
 }
-int grVi = gl_VertexID % 3;
+int grVi = gl_VertexID;
 vGrTip = grVi == 2 ? 1.0 : 0.0;
 vGrBend = 0.0;
 vec3 transformed = vec3(grRoot.x, grY - 0.03, grRoot.y);

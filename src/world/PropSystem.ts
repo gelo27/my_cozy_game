@@ -24,6 +24,7 @@ import { buildGeneratedRock, isGeneratedRockType, MAX_GENERATED_ROCKS, setGenera
 import { COLLISION_GROUPS } from '../config/constants';
 import { userSettings } from '../config/userSettings';
 import { FLOWER_MATERIAL, loadFlowerModels } from './FlowerModels';
+import { FLOWER_BILLBOARD_MATERIAL, loadFlowerBillboard } from './FlowerBillboards';
 import { COUCH_GRASS_MATERIAL, loadCouchGrassModel } from './CouchGrassModel';
 import { withVertexLightingQuality } from './VertexLightingQuality';
 import { ALGAE, CHAIN_SPECIES, ChainField, ChainKind, LILY } from './AlgaeChains';
@@ -50,7 +51,6 @@ const VIEW_DIST: Record<string, number> = {
   rock_small: 95,
   flowers: 75,
   couch_grass: 65,
-  mushrooms: 60,
 };
 /**
  * Types that dissolve (dithered, per instance) over the last this-many metres of their draw
@@ -61,19 +61,22 @@ const FADE_BAND: Record<string, number> = { flowers: 16, couch_grass: 12 };
  * Trees and bushes (LOD types) dissolve over the last this-many metres of their draw distance: the
  * farthest LOD's list of a cell wears the distance dither while the cell reaches into the band.
  */
-const LOD_FADE_BAND: Record<string, number> = { tree_pine: 40, tree_round: 40, tree_maple: 40, tree_birch: 40, bush: 18, [HEDGE_TYPE]: 18 };
+const LOD_FADE_BAND: Record<string, number> = { tree_pine: 40, tree_round: 40, tree_maple: 40, tree_birch: 40, bush: 18, [HEDGE_TYPE]: 18, flowers: FADE_BAND.flowers };
 const lodFadeRange = (type: string): FadeRange => (type === 'bush' || type === HEDGE_TYPE ? BUSH_FADE_RANGE : TREE_FADE_RANGE);
 /**
  * Distances (from the camera, per tree) where a tree steps down to its next LOD (the trees pack
  * has 3); a few metres of hysteresis keep a tree from flickering between two levels at a boundary.
  */
 const LOD_DISTS = isMobileDevice() ? [30, 75] : [40, 100];
+const FLOWER_LOD_DISTS = isMobileDevice() ? [18] : [27];
+const FLOWER_LOD_HYSTERESIS = 2;
 /**
  * Types whose near LOD differs a lot from the next one (oak leaves, pine needles, bush leaves)
  * keep it farther; these, the hysteresis and the crossfade time come live from the vegetation
  * panel (VegetationSettings).
  */
 const lodDists = (type: string, out: number[]): number[] => {
+  if (type === 'flowers') return FLOWER_LOD_DISTS;
   const rock = ROCK_LOD_DISTS[isGeneratedRockType(type) ? 'rock_big' : type];
   if (rock) return rock;
   if (type === 'tree_round' || type === 'tree_maple' || type === 'tree_birch') out[0] = veg.oakNearDist;
@@ -201,7 +204,6 @@ const M = {
   white: new THREE.MeshLambertMaterial({ color: 0xf3efe6 }),
   petalPink: new THREE.MeshLambertMaterial({ color: 0xf48fb1 }),
   petalYellow: new THREE.MeshLambertMaterial({ color: 0xffd54f }),
-  mushroom: new THREE.MeshLambertMaterial({ color: 0xc62828 }),
 };
 
 const WHITE = new THREE.Color(1, 1, 1);
@@ -382,15 +384,6 @@ export const PROP_DEFS: PropDef[] = [
     build: (b) => {
       b.cone(M.leaf, 0.14, 0.65, -0.14, 0.325, 0);
       b.cone(M.leaf, 0.12, 0.9, 0.12, 0.45, 0.09);
-    },
-  },
-  {
-    id: 'mushrooms', name: 'Гриби', icon: 'Cherry', category: 'nature',
-    build: (b) => {
-      for (const [x, z, s] of [[0, 0, 1], [0.2, 0.15, 0.7], [-0.15, 0.2, 0.6]]) {
-        b.cyl(M.white, 0.04 * s, 0.05 * s, 0.18 * s, x, 0.09 * s, z, 6);
-        b.cone(M.mushroom, 0.13 * s, 0.1 * s, x, 0.22 * s, z, 8);
-      }
     },
   },
   {
@@ -578,6 +571,7 @@ interface PropBatch {
   lods: LodInstances | null;
   /** Camera spot of the last per-tree LOD pass. */
   passX: number;
+  passY?: number;
   passZ: number;
   /** Wearing its type's distance-dither materials (the cell reaches into the fade band). */
   fading: boolean;
@@ -593,6 +587,7 @@ interface PropBatch {
 export class PropSystem {
   public readonly group = new THREE.Group();
   public readonly pineGarlands = new PineGarlands();
+  private flowerBillboard: THREE.BufferGeometry | null = null;
   private readonly batches = new Map<string, PropBatch>();
   private readonly props = new Map<number, PropInstance>();
   private readonly unbatchedProps = new Set<PropInstance>();
@@ -659,7 +654,11 @@ export class PropSystem {
     void loadTreeModels().then((lods) => lods && this.applyTreeModels(lods));
     void loadHedgeShapes().then(loaded => { if (loaded) this.applyHedgeModels(); });
     // Tulips from the flowers pack replace the procedural flowers (kept if the pack fails)
-    void loadFlowerModels().then((clump) => clump && this.applyModel('flowers', clump, FLOWER_MATERIAL));
+    void Promise.all([loadFlowerModels(), loadFlowerBillboard()]).then(([clump, billboard]) => {
+      if (!clump) return;
+      this.flowerBillboard = billboard;
+      this.applyModel('flowers', clump, FLOWER_MATERIAL);
+    });
     void loadCouchGrassModel().then((geometry) => geometry && this.applyModel('couch_grass', geometry, COUCH_GRASS_MATERIAL));
     if (!MOBILE) {
       // Hidden, so the load-time shader prewarm compiles the rocks' LOD crossfade program too
@@ -672,15 +671,18 @@ export class PropSystem {
     }
   }
 
-  /** Swaps a single-LOD type's geometry and material to a loaded model, including cells already built. */
+  /** Installs a loaded model, including cells already built. */
   private applyModel(type: string, geometry: THREE.BufferGeometry, material: THREE.Material): void {
     const old = this.geometries.get(type);
     this.geometries.set(type, { geometry, materials: [material] });
     this.fadeMaterials.delete(type);
     for (const b of this.batches.values()) {
       if (b.def.id !== type) continue;
+      b.lods?.dispose();
       b.mesh.geometry = geometry;
       b.mesh.material = [material];
+      b.lod = this.getLod(type, geometry);
+      b.lods = this.makeLods(b);
       b.fading = false;
     }
     if (old && old.geometry !== geometry) old.geometry.dispose();
@@ -856,6 +858,7 @@ export class PropSystem {
   }
 
   private getLod(type: string, near: THREE.BufferGeometry): PropBatch['lod'] {
+    if (type === 'flowers' && this.flowerBillboard) return [near, this.flowerBillboard];
     const models = getTreeLods()?.[type] ?? getDecorRockLods(type) ?? this.generatedRockModel(type)?.lods;
     if (models) return models;
     const build = LOD_BUILDS[type];
@@ -920,7 +923,8 @@ export class PropSystem {
     const billboard = this.foliageBillboard(b);
     // With an impostor atlas, switch straight from the near mesh to the billboard.
     const geometries = billboard ? [b.lod[0], billboard] : b.lod;
-    const farthest = billboard ? [TREE_BILLBOARD_MATERIAL]
+    const farthest = b.def.id === 'flowers' ? [FLOWER_BILLBOARD_MATERIAL]
+      : billboard ? [TREE_BILLBOARD_MATERIAL]
       : b.lod.at(-1)?.hasAttribute('crownUv') ? [CROWN_LOD_MATERIAL] : undefined;
     const colors = b.def.id === 'tree_pine' ? this.pineGarlandColorOf : undefined;
     const lods = new LodInstances(this.group, geometries, materials, b.mesh.boundingSphere!, b.mesh.name, farthest, colors);
@@ -955,12 +959,16 @@ export class PropSystem {
   private levelFor(b: PropBatch, p: PropInstance, current: number, levels = b.lods?.levels ?? 1): number {
     const dx = p.position.x - this.camX;
     const dz = p.position.z - this.camZ;
-    const d2 = dx * dx + dz * dz;
+    const flowers = b.def.id === 'flowers';
+    const dy = flowers ? p.position.y - this.camY : 0;
+    const d2 = dx * dx + dy * dy + dz * dz;
     const dists = lodDists(b.def.id, DISTS_SCRATCH);
     let level = 0;
     const thresholds = Math.min(dists.length, levels - 1);
     for (let i = 0; i < thresholds; i++) {
-      const edge = current > i ? dists[i] - veg.lodHysteresis : dists[i];
+      const edge = flowers
+        ? dists[i] + (current > i ? -FLOWER_LOD_HYSTERESIS : current === i ? FLOWER_LOD_HYSTERESIS : 0)
+        : current > i ? dists[i] - veg.lodHysteresis : dists[i];
       if (d2 <= edge * edge) break;
       level = i + 1;
     }
@@ -974,6 +982,7 @@ export class PropSystem {
   };
   /** Camera spot (XZ) for picking LODs; the spawn until the first frame. */
   private camX = 0;
+  private camY = 0;
   private camZ = 0;
   private static readonly _m2 = new THREE.Matrix4();
 
@@ -1056,6 +1065,7 @@ export class PropSystem {
     const bushView = (VIEW_DIST.bush ?? 160) * VIEW_SCALE;
     BUSH_FADE_RANGE.value.set(bushView - LOD_FADE_BAND.bush, bushView);
     this.camX = camera.x;
+    this.camY = camera.y;
     this.camZ = camera.z;
     this.lodPassIn -= dt;
     const lodPass = this.lodPassIn <= 0;
@@ -1083,6 +1093,7 @@ export class PropSystem {
         continue;
       }
       const lodBand = b.lods ? LOD_FADE_BAND[b.def.id] : undefined;
+      const batchFadeSeconds = b.def.id === 'flowers' && !performanceMode ? 0.2 : fadeSeconds;
       const hardCull = performanceMode && (band || lodBand);
       // A dissolving type stays drawn a little past its distance: the shader jitters each tree's
       const reach = hardCull
@@ -1104,9 +1115,9 @@ export class PropSystem {
       if (!visible) continue;
       if (!performanceMode) {
         if (lodBand) this.passLodFade(b, camera, view, lodBand);
-        b.lods.step(dt, fadeSeconds, this.matrixOf);
+        b.lods.step(dt, batchFadeSeconds, this.matrixOf);
       }
-      if (lodPass) this.passLods(b, camera, Math.sqrt(d2), fadeSeconds);
+      if (lodPass) this.passLods(b, camera, Math.sqrt(d2), batchFadeSeconds);
     }
   }
 
@@ -1117,14 +1128,16 @@ export class PropSystem {
    */
   private passLods(b: PropBatch, camera: THREE.Vector3, near: number, fadeSeconds: number): void {
     const lods = b.lods!;
-    const moved = Math.abs(camera.x - b.passX) + Math.abs(camera.z - b.passZ) > LOD_PASS_MOVE;
+    const flowers = b.def.id === 'flowers';
+    const heightMove = flowers ? Math.abs(camera.y - (b.passY ?? Infinity)) : 0;
+    const moved = Math.abs(camera.x - b.passX) + Math.abs(camera.z - b.passZ) + heightMove > LOD_PASS_MOVE;
     if (!moved && lods.uniform >= 0) return;
     // Farthest the cell reaches from the camera
     const fx = Math.max(Math.abs(camera.x - b.cx * b.size), Math.abs(camera.x - (b.cx + 1) * b.size));
     const fz = Math.max(Math.abs(camera.z - b.cz * b.size), Math.abs(camera.z - (b.cz + 1) * b.size));
-    const far = Math.hypot(fx, fz);
+    const far = flowers ? Infinity : Math.hypot(fx, fz);
     const dists = lodDists(b.def.id, DISTS_SCRATCH);
-    const h = veg.lodHysteresis;
+    const h = flowers ? FLOWER_LOD_HYSTERESIS : veg.lodHysteresis;
     let band = 0;
     let split = false;
     const thresholds = Math.min(dists.length, lods.levels - 1);
@@ -1134,10 +1147,12 @@ export class PropSystem {
     }
     if (!split && lods.uniform === band) {
       b.passX = camera.x;
+      b.passY = camera.y;
       b.passZ = camera.z;
       return;
     }
     b.passX = camera.x;
+    b.passY = camera.y;
     b.passZ = camera.z;
     let all = -2;
     const fade = MOBILE && isDecorRock(b.def.id) ? 0 : fadeSeconds;
@@ -1151,6 +1166,12 @@ export class PropSystem {
 
   private readonly fadeRanges = new Map<string, FadeRange>();
   private readonly fadeMaterials = new Map<string, THREE.Material[]>();
+
+  private distanceFadeRange(type: string, view: number, band: number): FadeRange {
+    let range = this.fadeRanges.get(type);
+    if (!range) this.fadeRanges.set(type, (range = { value: new THREE.Vector2(view - band, view) }));
+    return range;
+  }
 
   /**
    * A fading type's cell: drawn up to its draw distance (plus the shader's jitter), wearing the
@@ -1177,8 +1198,7 @@ export class PropSystem {
     }
     let mats = this.fadeMaterials.get(type);
     if (!mats) {
-      let range = this.fadeRanges.get(type);
-      if (!range) this.fadeRanges.set(type, (range = { value: new THREE.Vector2(view - band, view) }));
+      const range = this.distanceFadeRange(type, view, band);
       mats = solid.map((m) => acquireDistanceDither(m, range));
       this.fadeMaterials.set(type, mats);
     }
@@ -1198,11 +1218,12 @@ export class PropSystem {
     const fading = Math.hypot(fx, fz) > view - band - band * 0.15 - 1;
     if (fading === b.fading) return;
     b.fading = fading;
-    const solid = this.foliageBillboard(b) ? [TREE_BILLBOARD_MATERIAL]
+    const solid = b.def.id === 'flowers' ? [FLOWER_BILLBOARD_MATERIAL]
+      : this.foliageBillboard(b) ? [TREE_BILLBOARD_MATERIAL]
       : b.lod?.at(-1)?.hasAttribute('crownUv') ? [CROWN_LOD_MATERIAL]
       : b.hedgeMask !== undefined ? [foliageMaterialOf(HEDGE_TYPE)] : this.geometries.get(b.def.id)?.materials;
     if (!solid) return;
-    const range = lodFadeRange(b.def.id);
+    const range = b.def.id === 'flowers' ? this.distanceFadeRange('flowers', view, band) : lodFadeRange(b.def.id);
     b.lods!.setFarMaterials(fading ? solid.map((m) => acquireDistanceDither(m, range)) : null);
   }
 
@@ -1667,6 +1688,7 @@ export class PropSystem {
     batch.mesh.setMatrixAt(slot, PropSystem._m);
     batch.mesh.instanceMatrix.needsUpdate = true;
     batch.lods?.setMatrix(prop.id, PropSystem._m);
+    if (prop.type === 'flowers') batch.passX = Infinity;
     if (prop.pineGarland) {
       this.pineGarlands.setTransform(prop.id, PropSystem._m, !this.editorHidden.has(prop.id) && (pose?.scale ?? 1) > 0);
     }
@@ -1886,9 +1908,7 @@ export class PropSystem {
     ring('tree_round', 0, 0, 16, 44, 58, 11);
     ring('bush', 0, 0, 24, 36, 56, 23);
     ring('flowers', 0, 0, 20, 10, 40, 31);
-    ring('rock_small', 0, 0, 14, 20, 55, 41);
     ring('rock_big', 0, 0, 5, 50, 60, 53);
-    ring('mushrooms', -20, -12, 6, 4, 12, 61);
     this.add('campfire', 4, 14, 0, 1);
     this.add('bench', 4, 16.6, Math.PI, 1);
     this.add('well', -6, 10, 0, 1);
@@ -1983,20 +2003,17 @@ export class PropSystem {
         const scale = 0.8 + rnd() * 0.55;
         if (slope > 1.1) {
           if (pick < 0.12) this.addSpaced('rock_big', x, z, rot, scale);
-          else if (pick < 0.3) this.addSpaced('rock_small', x, z, rot, scale);
         } else if (forest > -0.02) {
           // Forest: pines up high, round trees in the lowlands
           const pine = y > 6 || forest > 0.3 ? 0.75 : 0.35;
           if (pick < 0.7) this.addSpaced(rnd() < pine ? 'tree_pine' : 'tree_round', x, z, rot, scale);
           else if (pick < 0.78) this.addSpaced('bush', x, z, rot, scale);
-          else if (pick < 0.82) this.add('mushrooms', x, z, rot, scale);
         } else {
           // Meadows: scattered trees, bushes, flowers and stones
           if (pick < 0.05) this.addSpaced(rnd() < 0.5 ? 'tree_round' : 'tree_pine', x, z, rot, scale);
           else if (pick < 0.13) this.addSpaced('bush', x, z, rot, scale);
           else if (pick < 0.25) this.add('flowers', x, z, rot, scale);
-          else if (pick < 0.29) this.add('rock_small', x, z, rot, scale);
-          else if (pick < 0.3) this.add('rock_big', x, z, rot, scale);
+          else if (pick >= 0.29 && pick < 0.3) this.add('rock_big', x, z, rot, scale);
         }
       }
     }

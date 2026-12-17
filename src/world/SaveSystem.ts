@@ -25,7 +25,7 @@ import { PEST_KINDS, type AuthoredPest, type PestKind } from '../gameplay/Pests'
 import { isGeneratedRockSave, isGeneratedRockType, MAX_GENERATED_ROCKS, type GeneratedRockSave } from './GeneratedRocks';
 import { isBridgeSave, type BridgeDef } from './BridgeTypes';
 
-export const SAVE_VERSION = 3;
+export const SAVE_VERSION = 4;
 const LEGACY_SAVE_VERSION = 2;
 const KEY_PREFIX = 'cozyfarm.save.';
 export const AUTOSAVE_SLOT = 'auto';
@@ -279,7 +279,7 @@ function isWeatherDirectorSave(value: unknown): boolean {
 
 /** Runtime guard for both local saves and user-supplied world files. */
 function isWorldSaveData(value: unknown): value is WorldSaveData {
-  if (!isRecord(value) || (value.version !== SAVE_VERSION && value.version !== LEGACY_SAVE_VERSION) ||
+  if (!isRecord(value) || (value.version !== SAVE_VERSION && value.version !== 3 && value.version !== LEGACY_SAVE_VERSION) ||
       typeof value.savedAt !== 'string' || !isTerrainSave(value.terrain) ||
       !isFiniteNumber(value.waterLevel) || !isFiniteNumber(value.timeOfDay) ||
       value.timeOfDay < 0 || value.timeOfDay > 24 ||
@@ -480,7 +480,9 @@ export class SaveSystem {
     w.bridges.deserialize(data.bridges);
     duckweed.deserialize(data.duckweed);
     pondTint.deserialize(data.pondTint);
-    w.props.deserialize(data.props, data.generatedRocks);
+    // Old maps shipped with scattered pebbles. Keep pebbles explicitly placed in newer worlds.
+    const props = data.version < 4 ? data.props.filter(({ type }) => type !== 'rock_small') : data.props;
+    w.props.deserialize(props, data.generatedRocks);
     // Saves from before the millstone existed get one at its usual spot
     if (!restoring) w.props.ensureStation('millstone', MILLSTONE_SPOT.x, MILLSTONE_SPOT.z);
     // ...and a storage chest for the farmhands

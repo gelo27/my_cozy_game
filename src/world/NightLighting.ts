@@ -140,7 +140,7 @@ export function setGroundMist(amount: number, topY: number, color: THREE.Color):
   mistUniforms.uMistColor.value.copy(color);
 }
 
-function injectGroundMist(shader: PatchableShader): void {
+export function injectGroundMist(shader: PatchableShader): void {
   if (!shader.vertexShader.includes('#include <fog_vertex>') || !shader.fragmentShader.includes('#include <fog_fragment>')) return;
   Object.assign(shader.uniforms, mistUniforms);
   shader.vertexShader = shader.vertexShader

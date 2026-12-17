@@ -180,7 +180,6 @@ export const EN_NAMES = {
     rock_big: 'Boulder',
     flowers: 'Flowers',
     couch_grass: 'Couch Grass',
-    mushrooms: 'Mushrooms',
     stump: 'Stump',
     fence: 'Fence',
     lamp: 'Lamp',
