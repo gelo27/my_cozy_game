@@ -1,3 +1,4 @@
+import { FishingRecording } from './FishingRecording';
 import { audioEngine } from '../AudioEngine';
 import { isMobileDevice } from '../../world/WorldSettings';
 import { userSettings } from '../../config/userSettings';
@@ -85,7 +86,7 @@ class MusicDirector {
   private lookahead = isMobileDevice() ? LOOKAHEAD_MOBILE : LOOKAHEAD_DESKTOP;
 
   private mode: Mode = 'ambient';
-  private track: SongPlayer | null = null;
+  private track: SongPlayer | FishingRecording | null = null;
   private danger: SongPlayer | null = null;
   private loading = false;
   /** Bumped by every track request: a slower earlier request that finishes loading later is dropped. */
@@ -162,7 +163,8 @@ class MusicDirector {
     const ctx = this.ctx;
     if (!ctx || ctx.state !== 'running') return;
     const horizon = ctx.currentTime + this.lookahead;
-    for (const p of [this.track, this.danger]) p?.schedule(horizon);
+    if (this.track instanceof SongPlayer) this.track.schedule(horizon);
+    this.danger?.schedule(horizon);
   }
 
   public update(_dt: number, s: MusicWorldState): void {
@@ -375,6 +377,7 @@ class MusicDirector {
     if (tr && !tr.done) {
       // Do not truncate a song when weather, time of day, or place changes. The new world state
       // is used by pickTrack after this arrangement finishes naturally.
+      if (tr instanceof FishingRecording) return;
       tr.setLayer('night', s.night, 2);
       tr.setLayer('day', 1 - s.night, 2);
       tr.setLayer('rain', s.rain, 2);
@@ -416,12 +419,15 @@ class MusicDirector {
   }
 
   /** Starts a track once its instruments are ready. A forced one (developer panel) replaces whatever plays. */
-  private playTrack(song: CompiledSong, s: MusicWorldState, forced = false): void {
+  private playTrack(song: CompiledSong, s: MusicWorldState, forced = false, scoreOnly = false): void {
     const req = ++this.trackReq;
     const mode = this.mode;
     this.loading = true;
     const levels = { night: s.night, day: 1 - s.night, rain: s.rain };
-    this.bank!.ensure(song.patches, this.inUse()).then(() => {
+    // Preserve the existing evening selection. The panel can audition the recording at any time.
+    const recorded = !scoreOnly && song.id === FishingRecording.id && (forced || this.timeSlot(s) === 'day');
+    const ready = recorded ? Promise.resolve() : this.bank!.ensure(song.patches, this.inUse());
+    ready.then(() => {
       // A newer request (another click in the panel, a stop) took over while this one loaded
       if (req !== this.trackReq) return;
       this.loading = false;
@@ -439,10 +445,30 @@ class MusicDirector {
         }
       }
       this.forcedTrack = forced;
-      this.setSpace(song.space, song.wet);
-      const p = new SongPlayer(this.ctx!, this.pool!, song, this.duck!, false, levels, isMobileDevice());
-      p.start(this.ctx!.currentTime + 0.1, 4);
-      this.track = p;
+      if (recorded) {
+        const fallback = () => {
+          if (req !== this.trackReq) return;
+          this.track = null;
+          if (this.musicAudible && this.mode === mode) this.playTrack(song, this.state ?? s, forced, true);
+        };
+        try {
+          const p = new FishingRecording(this.ctx!, song, this.duck!);
+          // The recording already includes room ambience.
+          this.wantSpace.wet = 0;
+          this.wetSend!.gain.setTargetAtTime(0, this.ctx!.currentTime, 0.1);
+          this.track = p;
+          p.start(fallback);
+        } catch {
+          fallback();
+          return;
+        }
+      } else {
+        this.setSpace(song.space, song.wet);
+        const p = new SongPlayer(this.ctx!, this.pool!, song, this.duck!, false, levels, isMobileDevice());
+        p.start(this.ctx!.currentTime + 0.1, 4);
+        this.track = p;
+      }
+      if (scoreOnly && this.history.at(-1) === song.id) return;
       this.history.push(song.id);
       if (this.history.length > 2) this.history.shift();
     }).catch((e) => {
@@ -487,7 +513,7 @@ class MusicDirector {
 
   private inUse(): Set<string> {
     const set = new Set<string>();
-    for (const p of [this.track, this.danger]) if (p && !p.done) for (const x of p.song.patches) set.add(x);
+    for (const p of [this.track, this.danger]) if (p instanceof SongPlayer && !p.done) for (const x of p.song.patches) set.add(x);
     return set;
   }
 
@@ -550,7 +576,7 @@ class MusicDirector {
   public debugSongs(): { id: string; title: string; kind: string; mood: readonly string[]; seconds: number }[] {
     return songIds.map((id) => {
       const s = getSong(id);
-      return { id, title: s?.title ?? id, kind: s?.kind ?? '?', mood: s?.mood ?? [], seconds: s ? s.duration : 0 };
+      return { id, title: s?.title ?? id, kind: s?.kind ?? '?', mood: s?.mood ?? [], seconds: id === FishingRecording.id ? FishingRecording.seconds : s?.duration ?? 0 };
     });
   }
 
