@@ -323,6 +323,19 @@ export const PATCHES: Record<string, Patch> = {
     attack: 0.05,
     release: 0.18,
   },
+  /** Soft clarinet lead with a woody third harmonic and gentle breath pressure changes. */
+  softClarinet: {
+    synth: {
+      kind: 'sustain', roots: [62, 67, 72, 76], dur: 1.7, onset: 0.06,
+      harmonics: 11, odd: 0.91, rolloff: 3.5, formant: [1100, 1.6],
+      breath: 0.075, chiff: 0.11, pressure: 0.16, srCap: 22050,
+    },
+    ring: 0,
+    pan: 0.08,
+    loop: true,
+    attack: 0.035,
+    release: 0.12,
+  },
   /** Harmonica: two reeds slightly apart, breathy, a hand-wah vibrato. */
   harmonica: {
     synth: { kind: 'sustain', roots: [60, 72], dur: 1, onset: 0.05, harmonics: 14, rolloff: 4, odd: 0.25, breath: 0.12, vib: 16, vibRate: 5.5, chorus: 1, chiff: 0.25, formant: [1800, 1] },

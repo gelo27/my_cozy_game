@@ -14,7 +14,7 @@ import type { WallPaintingSystem, WallFaceSide } from './WallPaintingSystem';
 import { FaceStyle, MeshBuffers, PaintableMesh } from './continuous/MeshBuffers';
 import { describeWallSeg, solveWall, summarizeWall, SolvedSegmentCorners, WallSeg } from './continuous/WallJoints';
 import { emitWall, findWallOpenings, wallFootprintAtHeight, WALL_OPENING_NEIGHBOUR_MARGIN, type WallOpening } from './continuous/WallGeometry';
-import { boxObstacle, createWallObstacle, emitFloor, floorObstacle, slabCoversWallTop, WallObstacle } from './continuous/FloorGeometry';
+import { boxObstacle, createWallObstacle, emitFloor, floorObstacle, SlabSurroundings, slabCoversWallTop, WallObstacle } from './continuous/FloorGeometry';
 import { FLOOR_TRIM_WALLPAPER_ID } from './config/DefaultFloorMaterials';
 import { emitFoundation, foundationLookup } from './continuous/FoundationGeometry';
 import { isLapSiding } from './WallCornerTrim';
@@ -382,41 +382,53 @@ export class ContinuousWallSystem {
       edge: this.paint.getMaterialIndex(FLOOR_TRIM_WALLPAPER_ID),
       faceKey: (id: string, side: 'top' | 'bottom') => this.paint.getCellKey(id, side),
     };
+    const surroundings = new Map<BuiltPiece, SlabSurroundings>();
+    const look = (f: BuiltPiece): SlabSurroundings => {
+      let found = surroundings.get(f);
+      if (!found) surroundings.set(f, (found = this.floorSurroundings(f, segCache, openingCache)));
+      return found;
+    };
     for (const floor of floors) {
-      const yBase = floor.position.y - FLOOR_THICKNESS / 2;
-      const yTop = floor.position.y + FLOOR_THICKNESS / 2;
-      const around = this.source.near(floor.position, DIRTY_RADIUS + 0.5);
-      const walls: WallObstacle[] = [];
-      const neighbourFloors: BuiltPiece[] = [];
-      for (const p of around) {
-        if (isFloorPiece(p.type)) {
-          if (p.isConfirmed) neighbourFloors.push(p);
-          continue;
-        }
-        // Door/window inserts sit on the floor. Only the host wall's solid spans can trim it.
-        if (!isSolidWallPiece(p.type)) continue;
-        const seg = this.segOf(p, segCache);
-        const solved = p.isConfirmed ? this.lastSolvedCorners.get(p.id) : undefined;
-        const footprint = solved
-          ? createWallObstacle(solved.startLeft, solved.startRight, solved.endLeft, solved.endRight, solved.yBase, solved.yTop)
-          : boxObstacle(p, seg.halfW * 2, seg.yTop - seg.yBase, WALL_THICKNESS);
-        let openings = openingCache.get(p.id);
-        if (!openings) {
-          const openingPieces = this.source.near(p.position, seg.halfW + NEIGHBOUR_MARGIN).filter((piece) => isWindowOrDoorPiece(piece.type));
-          openings = findWallOpenings(p, openingPieces);
-          openingCache.set(p.id, openings);
-        }
-        if (openings.length) {
-          const contactY = slabCoversWallTop(yBase, yTop, footprint.yTop) ? yBase : yTop;
-          walls.push(...wallFootprintAtHeight(footprint, seg, openings, contactY));
-        } else {
-          walls.push(footprint);
-        }
-      }
-      emitFloor(b, floor, neighbourFloors, walls, style);
+      const { floors: neighbourFloors, walls } = look(floor);
+      emitFloor(b, floor, neighbourFloors, walls, style, look);
       floor.meshGroup.visible = false;
     }
     this.addChunkMesh('floors', key, parent, b, this.paint.getAllMaterials(), true);
+  }
+
+  /** Confirmed floors around slab `floor` and the wall footprints that may cut it */
+  private floorSurroundings(floor: BuiltPiece, segCache: Map<string, WallSeg>, openingCache: Map<string, WallOpening[]>): SlabSurroundings {
+    const yBase = floor.position.y - FLOOR_THICKNESS / 2;
+    const yTop = floor.position.y + FLOOR_THICKNESS / 2;
+    const around = this.source.near(floor.position, DIRTY_RADIUS + 0.5);
+    const walls: WallObstacle[] = [];
+    const neighbourFloors: BuiltPiece[] = [];
+    for (const p of around) {
+      if (isFloorPiece(p.type)) {
+        if (p.isConfirmed) neighbourFloors.push(p);
+        continue;
+      }
+      // Door/window inserts sit on the floor. Only the host wall's solid spans can trim it.
+      if (!isSolidWallPiece(p.type)) continue;
+      const seg = this.segOf(p, segCache);
+      const solved = p.isConfirmed ? this.lastSolvedCorners.get(p.id) : undefined;
+      const footprint = solved
+        ? createWallObstacle(solved.startLeft, solved.startRight, solved.endLeft, solved.endRight, solved.yBase, solved.yTop)
+        : boxObstacle(p, seg.halfW * 2, seg.yTop - seg.yBase, WALL_THICKNESS);
+      let openings = openingCache.get(p.id);
+      if (!openings) {
+        const openingPieces = this.source.near(p.position, seg.halfW + NEIGHBOUR_MARGIN).filter((piece) => isWindowOrDoorPiece(piece.type));
+        openings = findWallOpenings(p, openingPieces);
+        openingCache.set(p.id, openings);
+      }
+      if (openings.length) {
+        const contactY = slabCoversWallTop(yBase, yTop, footprint.yTop) ? yBase : yTop;
+        walls.push(...wallFootprintAtHeight(footprint, seg, openings, contactY));
+      } else {
+        walls.push(footprint);
+      }
+    }
+    return { floors: neighbourFloors, walls };
   }
 
   private rebuildFoundationChunk(key: string, parent: THREE.Group, blocks: BuiltPiece[]): void {

@@ -4,6 +4,7 @@ import type { GroundAim, GroundAimHit } from '../gathering/GroundAim';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { PhysicsWorld } from '../physics/PhysicsWorld';
 import { CharacterModel, AnimationState } from './CharacterModel';
+import { PLAYER_APPEARANCE } from './CharacterAppearance';
 import { InputManager } from '../input/InputManager';
 import { ThirdPersonCamera } from '../camera/ThirdPersonCamera';
 import { CHARACTER_CONFIG, COLLISION_GROUPS } from '../config/constants';
@@ -244,6 +245,7 @@ export class CharacterController {
   ) {
     this.spawnPosition = spawnPos.clone();
     this.model = new CharacterModel();
+    void this.model.setAppearance(PLAYER_APPEARANCE).catch((error) => console.warn('[Character] appearance failed:', error));
     this.model.faceAnimation.idleGlances = true;
     this.model.onFootstep = (intensity) => this.onFootstep?.(intensity, this.groundInfo.surfaceHitPoint, this.groundCollider);
     this.scene.add(this.model.group);

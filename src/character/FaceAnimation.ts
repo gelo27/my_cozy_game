@@ -8,7 +8,7 @@ type FaceMood = typeof MOODS[number];
 export type SpeakingMood = Extract<FaceMood, 'calm' | 'happy' | 'proud'>;
 export type ActionMood = Extract<FaceMood, 'calm' | 'happy' | 'focused' | 'surprised'>;
 
-// The face island in character.glb, in glTF's top-left UV convention.
+// The face island in character.glb's UV layout (2048 px atlas), in glTF's top-left UV convention.
 const SOURCE_SIZE = 2048;
 const FACE_X = 1768;
 const FACE_Y = 1538;
@@ -25,6 +25,8 @@ const CLOSED_EYES = AWAKE_MOODS.length * 2;
 const SMILING_EYES = CLOSED_EYES + 1;
 const HURT_EYES = CLOSED_EYES + 2;
 const EYE_TILE_COUNT = HURT_EYES + 1;
+// Added to the frame's W (mood or skin tile) for faces that wear lashes.
+const LASH_FLAG = SKIN_TILE + 1;
 const GAZE_STEPS = 5;
 const CENTER_GAZE = 12;
 const ROUNDED_MOUTH = MOODS.length + 4;
@@ -46,8 +48,10 @@ const EYE_BAND = atlasBand(BASE_BAND.end, 20, 43, EYE_TILE_COUNT);
 const BROW_BAND = atlasBand(EYE_BAND.end, 2, 27, BROW_TILE_COUNT);
 const MOUTH_BAND = atlasBand(BROW_BAND.end, 52, 26, CLOSED_MOUTH + 1, 32, 54, 8);
 const EXPRESSION_BAND = atlasBand(MOUTH_BAND.end, 0, HEIGHT, MOODS.length);
+// One lash tile per eye tile, so lashes follow every blink and squint.
+const LASH_BAND = atlasBand(EXPRESSION_BAND.end, EYE_BAND.top, EYE_BAND.height, EYE_TILE_COUNT);
 const ATLAS_WIDTH = COLUMNS * STRIDE;
-const ATLAS_HEIGHT = THREE.MathUtils.ceilPowerOfTwo(EXPRESSION_BAND.end);
+const ATLAS_HEIGHT = THREE.MathUtils.ceilPowerOfTwo(LASH_BAND.end);
 const FACE_RECT = new THREE.Vector4(FACE_X, FACE_Y, FACE_WIDTH, FACE_HEIGHT).divideScalar(SOURCE_SIZE);
 const DETAIL_DISTANCE_SQ = 12 * 12;
 const DARK = '#141110';
@@ -70,7 +74,7 @@ const SURPRISED_PUPIL_INSET = 3.8;
 const PUPIL_CORNER_RADIUS = 1.0;
 const BROW_THICKNESS = 7.2;
 const BROW_CORNER_RADIUS = 1.5;
-const atlasByMap = new WeakMap<THREE.Texture, THREE.CanvasTexture>();
+let sharedAtlas: THREE.CanvasTexture | null | undefined;
 
 function ellipse(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, fill: string): void {
   ctx.beginPath();
@@ -168,25 +172,55 @@ function drawSingingBrows(ctx: CanvasRenderingContext2D): void {
   }
 }
 
+function eyeHalfHeight(mood: FaceMood, halfOpen: boolean): number {
+  return (mood === 'surprised' ? SURPRISED_HALF_H : mood === 'focused' ? FOCUSED_HALF_H :
+    mood === 'proud' ? PROUD_HALF_H : EYE_HALF_H) * (halfOpen ? 0.55 : 1);
+}
+
+function eyeTilt(mood: FaceMood): number {
+  return mood === 'focused' ? -0.22 : mood === 'hurt' ? 0.20 : 0;
+}
+
+/** Two-pointed wing flicking out of the outer top corner of each eye. */
+function drawLashes(ctx: CanvasRenderingContext2D, mood: FaceMood, eyes: number): void {
+  const closed = eyes === 2;
+  const top = closed ? -1.8 : -eyeHalfHeight(mood, eyes === 1);
+  const depth = closed ? 4.4 : 8.5;
+  const lift = mood === 'focused' ? 2.5 : 4;
+  for (const side of [-1, 1]) {
+    ctx.save();
+    ctx.translate(59 + side * EYE_OFFSET_X, EYE_CENTER_Y);
+    if (!closed) ctx.rotate(side * eyeTilt(mood));
+    ctx.scale(side, 1); // +X points away from the nose
+    ctx.beginPath();
+    ctx.moveTo(10.5, top);
+    ctx.quadraticCurveTo(17, top + 0.5, 22.5, top - lift);
+    ctx.quadraticCurveTo(21.8, top + depth * 0.08, 18.8, top + depth * 0.3);
+    ctx.quadraticCurveTo(21.5, top + depth * 0.3, 24, top + depth * 0.1);
+    ctx.quadraticCurveTo(21, top + depth * 0.9, 12.3, top + depth);
+    ctx.closePath();
+    ctx.fillStyle = DARK;
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
 function drawEyes(ctx: CanvasRenderingContext2D, mood: FaceMood, eyes: number, pupils = true): void {
-  const focused = mood === 'focused';
   const hurt = mood === 'hurt';
   const surprised = mood === 'surprised';
   const asleep = mood === 'asleep';
   const smile = mood === 'happy' || mood === 'proud';
-  const proud = mood === 'proud';
 
   for (const side of [-1, 1]) {
     const x = 59 + side * EYE_OFFSET_X;
     if (asleep || eyes === 2) {
       curve(ctx, x - 12.5, 41, x, smile ? 29 : 48, x + 12.5, 41, 4.2, DARK);
     } else {
-      const halfH = (surprised ? SURPRISED_HALF_H : focused ? FOCUSED_HALF_H : proud ? PROUD_HALF_H : EYE_HALF_H)
-        * (eyes === 1 ? 0.55 : 1);
+      const halfH = eyeHalfHeight(mood, eyes === 1);
       const halfW = EYE_HALF_W;
       ctx.save();
       ctx.translate(x, EYE_CENTER_Y);
-      ctx.rotate(side * (focused ? -0.22 : hurt ? 0.20 : 0));
+      ctx.rotate(side * eyeTilt(mood));
 
       ctx.save();
       roundedRectPath(ctx, -halfW, -halfH, halfW * 2, halfH * 2, EYE_CORNER_RADIUS);
@@ -237,36 +271,10 @@ function drawMouth(ctx: CanvasRenderingContext2D, mood: FaceMood, mouth: number)
   }
 }
 
-function faceAtlas(map: THREE.Texture): THREE.CanvasTexture | null {
-  const cached = atlasByMap.get(map);
-  if (cached) return cached;
-  const image = map.image as CanvasImageSource & { width: number; height: number };
-  if (image?.width !== SOURCE_SIZE || image.height !== SOURCE_SIZE) return null;
-
-  const patch = document.createElement('canvas');
-  patch.width = WIDTH;
-  patch.height = HEIGHT;
-  const skin = patch.getContext('2d');
-  if (!skin) return null;
-  skin.drawImage(image, FACE_X, FACE_Y, FACE_WIDTH, FACE_HEIGHT, 0, 0, WIDTH, HEIGHT);
-  const pixels = skin.getImageData(0, 0, WIDTH, HEIGHT);
-  // Rebuild the skin between clean rows above the brows and below the original mouth.
-  const top = 4 * WIDTH * 4;
-  const bottom = (HEIGHT - 4) * WIDTH * 4;
-  const topRow = pixels.data.slice(top, top + WIDTH * 4);
-  const bottomRow = pixels.data.slice(bottom, bottom + WIDTH * 4);
-  for (let y = 0; y < HEIGHT; y++) {
-    const t = y / (HEIGHT - 1);
-    for (let x = 0; x < WIDTH; x++) {
-      const col = x * 4;
-      const i = (y * WIDTH + x) * 4;
-      for (let channel = 0; channel < 3; channel++) {
-        pixels.data[i + channel] = THREE.MathUtils.lerp(topRow[col + channel], bottomRow[col + channel], t);
-      }
-      pixels.data[i + 3] = 255 * Math.min(1, Math.min(x, y, WIDTH - 1 - x, HEIGHT - 1 - y) / 7);
-    }
-  }
-  skin.putImageData(pixels, 0, 0);
+/** Shared expression atlas: brows, eyes and mouths drawn over the clothing atlas's skin. */
+function faceAtlas(): THREE.CanvasTexture | null {
+  if (sharedAtlas !== undefined) return sharedAtlas;
+  sharedAtlas = null;
 
   const canvas = document.createElement('canvas');
   canvas.width = ATLAS_WIDTH;
@@ -292,22 +300,21 @@ function faceAtlas(map: THREE.Texture): THREE.CanvasTexture | null {
       drawEyes(ctx, mood, 0);
       drawMouth(ctx, mood, 0);
     };
-    write(BASE_BAND, index, () => {
-      ctx.drawImage(patch, 0, 0);
-      drawExpression();
-    });
+    write(BASE_BAND, index, drawExpression);
     write(EXPRESSION_BAND, index, drawExpression);
     write(BROW_BAND, index, () => drawBrows(ctx, mood));
     write(MOUTH_BAND, index, () => drawMouth(ctx, mood, 0));
     if (mood === 'asleep') return;
     write(EYE_BAND, index * 2, () => drawEyes(ctx, mood, 0, false));
     write(EYE_BAND, index * 2 + 1, () => drawEyes(ctx, mood, 1, false));
+    write(LASH_BAND, index * 2, () => drawLashes(ctx, mood, 0));
+    write(LASH_BAND, index * 2 + 1, () => drawLashes(ctx, mood, 1));
   });
-  write(BASE_BAND, SKIN_TILE, () => ctx.drawImage(patch, 0, 0));
   write(BROW_BAND, GENTLE_SONG_BROWS, () => drawSingingBrows(ctx));
   write(EYE_BAND, CLOSED_EYES, () => drawEyes(ctx, 'calm', 2));
   write(EYE_BAND, SMILING_EYES, () => drawEyes(ctx, 'happy', 2));
   write(EYE_BAND, HURT_EYES, () => drawEyes(ctx, 'hurt', 2));
+  for (const tile of [CLOSED_EYES, SMILING_EYES, HURT_EYES]) write(LASH_BAND, tile, () => drawLashes(ctx, 'calm', 2));
   write(MOUTH_BAND, MOODS.length, () => drawMouth(ctx, 'calm', 1));
   write(MOUTH_BAND, MOODS.length + 1, () => drawMouth(ctx, 'calm', 2));
   write(MOUTH_BAND, MOODS.length + 2, () => drawMouth(ctx, 'happy', 1));
@@ -320,7 +327,7 @@ function faceAtlas(map: THREE.Texture): THREE.CanvasTexture | null {
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.flipY = false;
   texture.anisotropy = 4;
-  atlasByMap.set(map, texture);
+  sharedAtlas = texture;
   return texture;
 }
 
@@ -408,15 +415,21 @@ vec2 baseDy = (faceDyPx * baseGradScale) / faceAtlasSize;
 vec2 detailDx = (faceDxPx * detailGradScale) / faceAtlasSize;
 vec2 detailDy = (faceDyPx * detailGradScale) / faceAtlasSize;
 if (all(greaterThanEqual(faceUv, vec2(0.0))) && all(lessThanEqual(faceUv, vec2(1.0)))) {
+  bool hasLashes = vCharacterFaceFrame.w > ${(LASH_FLAG - 0.5).toFixed(1)};
+  float faceTile = floor(vCharacterFaceFrame.w - (hasLashes ? ${LASH_FLAG}.0 : 0.0) + 0.5);
+  bool inEyeRows = facePixel.y >= ${EYE_BAND.top}.0 && facePixel.y <= ${EYE_BAND.top + EYE_BAND.height - 1}.0;
   #ifdef CHARACTER_CLOTHING_OVERLAY
-  if (vCharacterFaceFrame.w < ${(SKIN_TILE - 0.5).toFixed(1)})
+  if (faceTile < ${(SKIN_TILE - 0.5).toFixed(1)})
     diffuseColor.rgb = blendCharacterFace(diffuseColor.rgb,
-      sampleCharacterFace(facePixel, baseDx, baseDy, vCharacterFaceFrame.w, ${band(EXPRESSION_BAND)}, ${COLUMNS}.0));
+      sampleCharacterFace(facePixel, baseDx, baseDy, faceTile, ${band(EXPRESSION_BAND)}, ${COLUMNS}.0));
   #else
   diffuseColor.rgb = blendCharacterFace(diffuseColor.rgb,
-    sampleCharacterFace(facePixel, baseDx, baseDy, vCharacterFaceFrame.w, ${band(BASE_BAND)}, ${COLUMNS}.0));
+    sampleCharacterFace(facePixel, baseDx, baseDy, faceTile, ${band(BASE_BAND)}, ${COLUMNS}.0));
   #endif
-  if (vCharacterFaceFrame.w > ${(SKIN_TILE - 0.5).toFixed(1)}) {
+  if (hasLashes && inEyeRows && faceTile < ${(SKIN_TILE - 0.5).toFixed(1)})
+    diffuseColor.rgb = blendCharacterFace(diffuseColor.rgb, sampleCharacterFace(facePixel, baseDx, baseDy,
+      min(faceTile * 2.0, ${CLOSED_EYES}.0), ${band(LASH_BAND)}, ${COLUMNS}.0));
+  if (faceTile > ${(SKIN_TILE - 0.5).toFixed(1)}) {
     float songMotion = floor((vCharacterFaceFrame.y + 0.5) / ${BROW_TILE_COUNT}.0);
     float brow = floor(vCharacterFaceFrame.y - songMotion * ${BROW_TILE_COUNT}.0 + 0.5);
     float eyeCloseStep = floor((songMotion + 0.5) / ${SONG_MOTION_LEVELS}.0);
@@ -426,14 +439,18 @@ if (all(greaterThanEqual(faceUv, vec2(0.0))) && all(lessThanEqual(faceUv, vec2(1
     if (browPixel.y >= ${BROW_BAND.top}.0 && browPixel.y <= ${BROW_BAND.top + BROW_BAND.height - 1}.0)
       diffuseColor.rgb = blendCharacterFace(diffuseColor.rgb,
         sampleCharacterFace(browPixel, detailDx, detailDy, brow, ${band(BROW_BAND)}, ${COLUMNS}.0));
-    if (facePixel.y >= ${EYE_BAND.top}.0 && facePixel.y <= ${EYE_BAND.top + EYE_BAND.height - 1}.0) {
+    if (inEyeRows) {
       float gaze = floor((vCharacterFaceFrame.x + 0.5) / ${EYE_TILE_COUNT}.0);
       float eye = floor(vCharacterFaceFrame.x - gaze * ${EYE_TILE_COUNT}.0 + 0.5);
       vec4 eyeLayer = sampleCharacterFace(facePixel, detailDx, detailDy, eye, ${band(EYE_BAND)}, ${COLUMNS}.0);
       vec3 openEye = blendCharacterFace(diffuseColor.rgb, drawCharacterPupil(eyeLayer, facePixel, eye, gaze));
+      if (hasLashes) openEye = blendCharacterFace(openEye,
+        sampleCharacterFace(facePixel, detailDx, detailDy, eye, ${band(LASH_BAND)}, ${COLUMNS}.0));
       if (eyeClose > 0.0) {
         vec4 closedLayer = sampleCharacterFace(facePixel, detailDx, detailDy, ${SMILING_EYES}.0, ${band(EYE_BAND)}, ${COLUMNS}.0);
         vec3 closedEye = blendCharacterFace(diffuseColor.rgb, closedLayer);
+        if (hasLashes) closedEye = blendCharacterFace(closedEye,
+          sampleCharacterFace(facePixel, detailDx, detailDy, ${SMILING_EYES}.0, ${band(LASH_BAND)}, ${COLUMNS}.0));
         openEye = mix(openEye, closedEye, eyeClose);
       }
       diffuseColor.rgb = openEye;
@@ -460,11 +477,14 @@ export class FaceAnimation {
   public action: ActionMood = 'calm';
   public asleep = false;
   public idleGlances = false;
+  /** Set once with the character's look; picked up on the next face tick. */
+  public lashes = false;
   private hurtUntil = 0;
   private readonly phase = Math.random() * 4500;
   private lastTick = -1;
   private detailed = false;
-  // X packs the eye tile and gaze. Y packs the brow tile and singing motion. Z and W select mouth and skin.
+  // X packs the eye tile and gaze. Y packs the brow tile and singing motion. Z selects the mouth.
+  // W selects the mood or skin tile, plus LASH_FLAG.
   private readonly frame = new THREE.Vector4(0, 0, 0, 0);
   private lookTarget?: THREE.Vector3;
   private readonly targetPosition = new THREE.Vector3();
@@ -508,7 +528,8 @@ export class FaceAnimation {
     const mood = this.asleep ? 'asleep' : now < this.hurtUntil ? 'hurt' :
       speech?.expression ? 'happy' : this.action !== 'calm' ? this.action : speech?.mood ?? 'calm';
     const moodIndex = MOODS.indexOf(mood);
-    if (!detailed || this.asleep) return this.frame.set(0, 0, 0, moodIndex);
+    const lashFlag = this.lashes ? LASH_FLAG : 0;
+    if (!detailed || this.asleep) return this.frame.set(0, 0, 0, moodIndex + lashFlag);
 
     const singing = speech?.expression?.();
     const blink = (now + this.phase) % 4200;
@@ -539,12 +560,11 @@ export class FaceAnimation {
     const speakingTile = MOODS.length + (speech?.mood === 'calm' ? 0 : 2);
     const mouth = shape === 'rest' ? moodIndex : shape === 'round' ? ROUNDED_MOUTH :
       shape === 'closed' ? CLOSED_MOUTH : speakingTile + (shape === 'open' ? 1 : 0);
-    return this.frame.set(eyes + gaze * EYE_TILE_COUNT, brows, mouth, SKIN_TILE);
+    return this.frame.set(eyes + gaze * EYE_TILE_COUNT, brows, mouth, SKIN_TILE + lashFlag);
   }
 
   public bind(mesh: THREE.Mesh, material: THREE.MeshLambertMaterial): FaceRenderData | undefined {
-    if (!material.map) return;
-    const texture = faceAtlas(material.map);
+    const texture = faceAtlas();
     if (!texture) return;
     const frame = { value: new THREE.Vector4(0, 0, 0, 0) };
     applyFaceShader(material, texture, frame);

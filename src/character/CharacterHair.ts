@@ -11,13 +11,32 @@ export const hairstyles = {
   Hair8: '8 · Хвилясті пасма',
   Hair10: '10 · Гострі пасма',
   Hair11: '11 · Короткі дреди',
+  Hair12: '12 · Довгі хвилі (жіноча)',
+  Hair13: '13 · Каре з чубчиком (жіноча)',
+  Hair14: '14 · Андеркат із пасмами',
+  Hair15: '15 · Зачесана вгору',
+  Hair16: '16 · Кучері з проділом',
+  Hair17: '17 · Довга з проділом',
 };
 
 export type Hairstyle = keyof typeof hairstyles;
+
+/** Worn by women only; every other hairstyle goes to the men. */
+export const FEMININE_HAIRSTYLES: readonly Hairstyle[] = ['Hair12', 'Hair13'];
 let library: Promise<Map<string, THREE.BufferGeometry>> | undefined;
 
+export function preloadHairstyles() {
+  return loadLibrary();
+}
+
 async function loadHair(id: Hairstyle) {
-  library ??= new GLTFLoader().loadAsync(`${import.meta.env.BASE_URL}models/hairstyles.glb`)
+  const geometry = (await loadLibrary()).get(id);
+  if (!geometry) throw new Error(`Missing hairstyle ${id}`);
+  return geometry;
+}
+
+function loadLibrary() {
+  return library ??= new GLTFLoader().loadAsync(`${import.meta.env.BASE_URL}models/hairstyles.glb`)
     .then(({ scene }) => {
       const shapes = new Map<string, THREE.BufferGeometry>();
       // The Blender display grid uses object translations. Vertices are head-local.
@@ -29,9 +48,6 @@ async function loadHair(id: Hairstyle) {
       library = undefined;
       throw error;
     });
-  const geometry = (await library).get(id);
-  if (!geometry) throw new Error(`Missing hairstyle ${id}`);
-  return geometry;
 }
 
 type HairMesh = THREE.Mesh<THREE.BufferGeometry, THREE.MeshLambertMaterial>;

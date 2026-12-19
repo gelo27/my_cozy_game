@@ -31,9 +31,9 @@
   "wet": 0.22,
   "parts": {
     "m": {
-      "i": "riverFlute",
+      "i": "softClarinet",
       "oct": -1,
-      "vol": 0.31
+      "vol": 0.25
     },
     "j": {
       "i": "guitar",

@@ -136,6 +136,27 @@ function roadTiles() {
   return { paint, graph, rebuild, half };
 }
 
+test('road updates defer on a busy frame and build the focus chunk first when progress is required', () => {
+  const { graph, paint, rebuild } = roadTiles();
+  paint(-24, -24, TerrainTileType.ASPHALT_ROAD);
+  paint(24, 24, TerrainTileType.ASPHALT_ROAD);
+  const ready = () => {
+    const chunks = [];
+    graph.forDebug(0, 0, 32, node => chunks.push(node.chunk));
+    return chunks;
+  };
+
+  graph.update(24, 24, 0);
+  assert.deepEqual(ready(), []);
+  graph.update(24, 24, 0, true);
+  assert.deepEqual(ready(), [15]);
+  assert.equal(graph.pending, true);
+
+  rebuild();
+  assert.deepEqual(ready(), [0, 15]);
+  assert.equal(graph.pending, false);
+});
+
 test('mixed paving joins across chunks and a repainted gap immediately disconnects the graph', () => {
   const { graph, paint, rebuild, half } = roadTiles();
   const { ASPHALT_ROAD, STONE_COBBLE, GRASS } = TerrainTileType;

@@ -130,9 +130,9 @@ export function installGlassFrost(shader: THREE.WebGLProgramParametersWithUnifor
       float glassWinterDetail = 0.0;
       ${rim ? 'float glassSnowCoverage = 0.0;\nfloat glassSnowShade = 0.0;' : ''}
       if (vGlassSheltered < 0.5 && (uGlassFrost > 0.005${rim ? ' || uGlassSnow > 0.025' : ''})) {
-        vec3 worldNormal = inverseTransformDirection(normal, viewMatrix);
-        vec3 face = abs(worldNormal);
-        vec3 p = vGlassWorldPosition;
+        vec3 paneNormal = glassSurfaceNormal(normal);
+        vec3 face = abs(paneNormal);
+        vec3 p = vGlassPosition;
         bool horizontal = face.y >= max(face.x, face.z);
         bool alongZ = !horizontal && face.x > face.z;
         vec2 iceUv = horizontal ? p.xz + p.y * vec2(0.21, 0.32)
@@ -166,8 +166,8 @@ export function installGlassFrost(shader: THREE.WebGLProgramParametersWithUnifor
           glassIceCoverage = min(1.0, pattern * uGlassFrost) * glassWinterDetail;
           vec3 gradient = vec3(alongZ ? 0.0 : iceSlope.x, horizontal ? 0.0 : iceSlope.y,
             alongZ ? iceSlope.x : horizontal ? iceSlope.y : 0.0);
-          gradient -= worldNormal * dot(worldNormal, gradient);
-          glassIceSlope = mat3(viewMatrix) * gradient * (0.52 * crystalReach * uGlassFrost * glassWinterDetail);
+          gradient -= paneNormal * dot(paneNormal, gradient);
+          glassIceSlope = glassToView(gradient) * (0.52 * crystalReach * uGlassFrost * glassWinterDetail);
           glassIceShine = dot(iceSlope, vec2(-0.32, 0.47)) + 0.27 * feathers;
         }
       }`);

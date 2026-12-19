@@ -3,6 +3,7 @@ import { interactionFocus } from '../gameplay/InteractionFocus';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { PhysicsWorld } from '../physics/PhysicsWorld';
 import { VehicleModel } from './VehicleModel';
+import { type VehicleAsset, ZAZ_DIMENSIONS } from './VehicleAsset';
 import { InputManager } from '../input/InputManager';
 import { ThirdPersonCamera } from '../camera/ThirdPersonCamera';
 import { CharacterController } from '../character/CharacterController';
@@ -11,38 +12,37 @@ import { COLLISION_GROUPS } from '../config/constants';
 /** Tuning for a relaxed, forgiving farm-truck feel (not a racing sim). */
 export const VEHICLE_CONFIG = {
   MASS: 900,
-  ENGINE_FORCE: 2600, // N per wheel, all-wheel drive so the truck climbs bumps and slopes
-  REVERSE_FORCE: 1600,
+  ENGINE_FORCE: 1850,
+  REVERSE_FORCE: 1300,
+  HILL_GRAVITY_COMPENSATION: 0.90,
   MAX_SPEED_KMH: 55,
   MAX_REVERSE_KMH: 18,
-  BRAKE: 18,
-  HANDBRAKE: 30,
-  ROLLING_BRAKE: 8, // engine braking when no throttle
+  BRAKE: 78,
+  HANDBRAKE: 95,
+  PARK_BRAKE: 55,
+  ROLLING_BRAKE: 15,
   COAST_DAMPING: 0.8, // body drag with no throttle: from 50 km/h to a stop in ~3 s
   MAX_STEER: 0.6,
   MIN_STEER_AT_SPEED: 0.3, // steer limit at top speed, keeps the truck stable
   STEER_SPEED: 8.0, // how fast the wheels turn toward the input (1/s)
   STEER_RETURN_SPEED: 10.0, // how fast they re-centre when the input is released
-  WHEEL_RADIUS: 0.38,
-  SUSPENSION_REST: 0.32,
-  SUSPENSION_TRAVEL: 0.18,
-  SUSPENSION_STIFFNESS: 75, // world gravity is -22, so springs are stiffer than a real truck
+  WHEEL_RADIUS: ZAZ_DIMENSIONS.wheelRadius,
+  SUSPENSION_REST: 0.24,
+  SUSPENSION_TRAVEL: 0.17,
+  SUSPENSION_STIFFNESS: 150, // Keeps the short suspension away from its compression limit.
   SUSPENSION_COMPRESSION: 4.4,
   SUSPENSION_RELAXATION: 5.2,
   FRICTION_SLIP: 4.0,
   SIDE_FRICTION: 1.4,
-  STUCK_SECONDS: 1.2, // throttle held without moving this long triggers a gentle nudge
   INTERACT_RADIUS: 3.2,
   CAMERA_FOLLOW_DELAY: 1.2, // seconds after the last mouse move before the camera swings behind
 } as const;
 
 // Chassis-space wheel connection points (forward = +Z). FL, FR, RL, RR
-const WHEEL_CONNECTIONS = [
-  new THREE.Vector3(-0.82, 0.55, 1.3),
-  new THREE.Vector3(0.82, 0.55, 1.3),
-  new THREE.Vector3(-0.82, 0.55, -1.25),
-  new THREE.Vector3(0.82, 0.55, -1.25),
-];
+const WHEEL_CONNECTIONS = [ZAZ_DIMENSIONS.frontAxle, ZAZ_DIMENSIONS.rearAxle].flatMap(
+  ([x, y, z]) => [-x, x].map((sideX) => new THREE.Vector3(sideX, y + VEHICLE_CONFIG.SUSPENSION_REST, z)),
+);
+const CURB_PROBE_DISTANCES = [0.10, 0.20, 0.30];
 
 /**
  * Drivable truck built on Rapier's native ray-cast vehicle controller.
@@ -56,32 +56,61 @@ export class VehicleController {
   public isPlayerInside = false;
   public isPlayerNear = false;
   public speedKmh = 0;
+  public engineLoad = 0;
+  public reversing = false;
 
   private controller!: RAPIER.DynamicRayCastVehicleController;
   private steer = 0;
-  private stuckTime = 0;
+  private throttle = 0;
+  private steerInput = 0;
+  private handbrake = false;
   private coasting = false;
-  private wheelSpin = [0, 0, 0, 0];
+  private disposed = false;
+  private slowDriveTime = 0;
+  private curbProbeDelay = 0;
+  private readonly previousRotation = new THREE.Quaternion();
+  private readonly renderRotation = new THREE.Quaternion();
+  private readonly wheelPose = WHEEL_CONNECTIONS.map((p) => ({ y: p.y - VEHICLE_CONFIG.SUSPENSION_REST, steer: 0, spin: 0 }));
+  private readonly previousWheelPose = this.wheelPose.map((wheel) => ({ ...wheel }));
   private upsideDownTime = 0;
   private lastMouseTime = -Infinity;
   private elapsed = 0;
   private readonly spawnPosition: THREE.Vector3;
   private readonly spawnYaw: number;
+  private readonly groundFlags: RAPIER.QueryFilterFlags;
+  private readonly groundGroups: number;
+  private readonly curbHub = new THREE.Vector3();
+  private readonly curbProbe = new THREE.Vector3();
+  private readonly curbImpulse = new THREE.Vector3();
+  private readonly curbDirection = new THREE.Vector3();
 
   private static readonly _v = new THREE.Vector3();
   private static readonly _q = new THREE.Quaternion();
   private static readonly _up = new THREE.Vector3();
+  private static readonly _down = new THREE.Vector3(0, -1, 0);
 
-  constructor(private readonly physics: PhysicsWorld, scene: THREE.Scene, spawn: THREE.Vector3, spawnYaw = 0) {
+  constructor(private readonly physics: PhysicsWorld, scene: THREE.Scene, asset: VehicleAsset, spawn: THREE.Vector3, spawnYaw = 0) {
     this.spawnPosition = spawn.clone();
     this.spawnYaw = spawnYaw;
+    this.groundFlags = physics.rapier.QueryFilterFlags.ONLY_FIXED | physics.rapier.QueryFilterFlags.EXCLUDE_SENSORS;
+    this.groundGroups = physics.packCollisionGroups(COLLISION_GROUPS.DYNAMIC_PROPS, COLLISION_GROUPS.ENVIRONMENT);
     this.model = new VehicleModel(
-      VEHICLE_CONFIG.WHEEL_RADIUS,
+      asset,
       WHEEL_CONNECTIONS.map((p) => new THREE.Vector3(p.x, p.y - VEHICLE_CONFIG.SUSPENSION_REST, p.z))
     );
-    scene.add(this.model.group);
-    this.createPhysics();
-    this.syncVisuals(0);
+    try {
+      this.createPhysics();
+      this.resetVisualPose();
+      scene.add(this.model.group);
+    } catch (error) {
+      if (this.controller) physics.world.removeVehicleController(this.controller);
+      if (this.body) {
+        physics.unregisterInterpolatedBody(this.body);
+        physics.removeRigidBody(this.body);
+      }
+      this.model.dispose();
+      throw error;
+    }
   }
 
   private createPhysics(): void {
@@ -96,20 +125,28 @@ export class VehicleController {
         .setCcdEnabled(true)
     );
     this.body.userData = { isVehicle: true, type: 'vehicle' };
+    this.physics.registerInterpolatedBody(this.body);
 
+    // Give the ray-cast wheels room to reach a rise before a bumper touches it.
+    // A single convex hull keeps collision cheap and preserves the full-length bumper silhouette.
+    const edgeRadius = 0.05;
+    const back = ZAZ_DIMENSIONS.bodyMin[2] + edgeRadius;
+    const front = ZAZ_DIMENSIONS.bodyMax[2] - edgeRadius;
+    const profile = [[back, 0.40], [-0.67, 0.24], [0.67, 0.24], [front, 0.40], [front, 0.65], [back, 0.65]];
+    const hull = new Float32Array(profile.flatMap(([z, y]) => [-0.57, 0.57].map((x) => [x, y, z])).flat());
+    const chassis = rapier.ColliderDesc.roundConvexHull(hull, edgeRadius);
+    if (!chassis) throw new Error('Could not create the ZAZ chassis collider');
     this.collider = world.createCollider(
-      // Rounded edges slide over terrain crests instead of catching on them; low friction so a
-      // bottomed-out chassis doesn't glue itself to the ground
-      rapier.ColliderDesc.roundCuboid(0.78, 0.3, 2.0, 0.12)
-        .setTranslation(0, 0.85, 0)
+      chassis
         // Low centre of mass keeps it planted in turns; inertia tuned for a light, responsive yaw
         .setMassProperties(
           VEHICLE_CONFIG.MASS,
-          { x: 0, y: -0.45, z: 0 },
+          { x: 0, y: -0.45 * ZAZ_DIMENSIONS.scale, z: (front + back) / 2 },
           { x: 1400, y: 1150, z: 320 },
           { x: 0, y: 0, z: 0, w: 1 }
         )
         .setFriction(0.15)
+        .setFrictionCombineRule(rapier.CoefficientCombineRule.Min)
         .setCollisionGroups(
           this.physics.packCollisionGroups(
             COLLISION_GROUPS.DYNAMIC_PROPS,
@@ -141,14 +178,15 @@ export class VehicleController {
     return target.set(t.x, t.y, t.z);
   }
 
+  public getRenderPosition(): THREE.Vector3 {
+    return this.model.group.position;
+  }
+
   public notifyMouseLook(): void {
     this.lastMouseTime = this.elapsed;
   }
 
-  /**
-   * Call once per frame BEFORE physics.step(). Handles enter/exit, driving and the parked state.
-   * Returns true while the player is driving (the caller then skips the on-foot character update).
-   */
+  /** Reads input once per frame. The actual drive and suspension run on fixed physics ticks. */
   public update(dt: number, input: InputManager, camera: ThirdPersonCamera, character: CharacterController): boolean {
     this.elapsed += dt;
     const m = input.movement;
@@ -164,17 +202,7 @@ export class VehicleController {
       const focused = this.isPlayerNear && interactionFocus.allows('truck');
       this.model.setPromptVisible(focused);
       if (focused && m.interactJustPressed) this.enter(character, camera);
-      // Parked: only simulate the suspension while the body is still settling
-      if (!this.isPlayerInside) {
-        if (!this.body.isSleeping()) {
-          for (let i = 0; i < 4; i++) {
-            this.controller.setWheelEngineForce(i, 0);
-            this.controller.setWheelBrake(i, VEHICLE_CONFIG.HANDBRAKE);
-          }
-          this.controller.updateVehicle(dt);
-        }
-        return false;
-      }
+      if (!this.isPlayerInside) return false;
     } else if (m.interactJustPressed) {
       this.exit(character, camera);
       return false;
@@ -184,14 +212,38 @@ export class VehicleController {
       this.resetUpright();
     }
 
-    this.drive(dt, m.forward, m.right, m.jump);
+    this.throttle = m.forward;
+    this.steerInput = m.right;
+    this.handbrake = m.jump;
     this.followCamera(dt, camera);
     return true;
   }
 
+  public step(dt: number, canDrive = true): void {
+    const r = this.body.rotation();
+    this.previousRotation.set(r.x, r.y, r.z, r.w);
+    for (let i = 0; i < this.wheelPose.length; i++) Object.assign(this.previousWheelPose[i], this.wheelPose[i]);
+    if (this.isPlayerInside && canDrive) {
+      this.drive(dt, this.throttle, this.steerInput, this.handbrake);
+      this.sampleWheels(dt);
+      return;
+    }
+    if (this.body.isSleeping()) return;
+    for (let i = 0; i < 4; i++) {
+      this.controller.setWheelEngineForce(i, 0);
+      this.controller.setWheelBrake(i, VEHICLE_CONFIG.PARK_BRAKE);
+    }
+    this.controller.updateVehicle(dt, this.groundFlags, this.groundGroups);
+    this.sampleWheels(dt);
+  }
+
   private drive(dt: number, throttle: number, steerInput: number, handbrake: boolean): void {
     const c = this.controller;
-    const speed = c.currentVehicleSpeed(); // m/s along forward axis, negative when reversing
+    const r = this.body.rotation();
+    const rotation = VehicleController._q.set(r.x, r.y, r.z, r.w);
+    const forward = VehicleController._v.set(0, 0, 1).applyQuaternion(rotation);
+    const velocity = this.body.linvel();
+    const speed = forward.x * velocity.x + forward.y * velocity.y + forward.z * velocity.z;
     this.speedKmh = Math.abs(speed) * 3.6;
 
     // Steering eases in and narrows with speed so the truck never snaps around
@@ -205,15 +257,25 @@ export class VehicleController {
 
     let engine = 0;
     let brake = 0;
-    if (throttle > 0.05) {
-      if (speed < -0.5) brake = VEHICLE_CONFIG.BRAKE; // moving backwards: brake first
+    if (handbrake) {
+      brake = VEHICLE_CONFIG.HANDBRAKE;
+    } else if (throttle > 0.05) {
+      if (speed < -0.7) brake = VEHICLE_CONFIG.BRAKE;
       else if (this.speedKmh < VEHICLE_CONFIG.MAX_SPEED_KMH) engine = VEHICLE_CONFIG.ENGINE_FORCE * throttle * (1 - speedT * 0.6);
     } else if (throttle < -0.05) {
-      if (speed > 0.5) brake = VEHICLE_CONFIG.BRAKE;
+      if (speed > 0.7) brake = VEHICLE_CONFIG.BRAKE;
       else if (this.speedKmh < VEHICLE_CONFIG.MAX_REVERSE_KMH) engine = VEHICLE_CONFIG.REVERSE_FORCE * throttle;
     } else {
       // Engine braking; at a crawl hold it firmly so the parked truck doesn't creep downhill
-      brake = this.speedKmh < 3 ? VEHICLE_CONFIG.BRAKE : VEHICLE_CONFIG.ROLLING_BRAKE;
+      brake = this.speedKmh < 2 ? VEHICLE_CONFIG.PARK_BRAKE : VEHICLE_CONFIG.ROLLING_BRAKE;
+    }
+    // Keep the throttle audible at the speed limiter, but not when braking.
+    this.reversing = speed < -0.7 || (Math.abs(speed) <= 0.7 && throttle < -0.05);
+    const climb = Math.max(0, forward.y * Math.sign(throttle));
+    this.engineLoad = brake || Math.abs(throttle) <= 0.05 ? 0 : Math.min(1, Math.abs(throttle) * (0.78 + climb));
+    if (engine) {
+      const uphillForce = VEHICLE_CONFIG.MASS * Math.abs(this.physics.getGravity()) * climb / 4;
+      engine += Math.sign(engine) * uphillForce * Math.abs(throttle) * VEHICLE_CONFIG.HILL_GRAVITY_COMPENSATION;
     }
 
     // Rapier's wheel brake barely slows a rolling truck, so coasting also adds body drag
@@ -223,34 +285,63 @@ export class VehicleController {
       this.body.setLinearDamping(coasting ? VEHICLE_CONFIG.COAST_DAMPING : 0.1);
     }
 
+    if (engine !== 0 && this.body.isSleeping()) this.body.wakeUp();
     for (let i = 0; i < 4; i++) {
-      const rear = i >= 2;
       c.setWheelEngineForce(i, engine);
-      c.setWheelBrake(i, handbrake && rear ? VEHICLE_CONFIG.HANDBRAKE : brake);
+      c.setWheelBrake(i, brake);
     }
-    c.updateVehicle(dt);
-
-    // Stuck on a ledge or a prop: throttle held but not moving -> small hop forward
-    const lv = this.body.linvel();
-    if (Math.abs(throttle) > 0.5 && Math.hypot(lv.x, lv.z) < 0.4 && !handbrake) {
-      this.stuckTime += dt;
-      if (this.stuckTime > VEHICLE_CONFIG.STUCK_SECONDS) {
-        this.stuckTime = 0;
-        const r0 = this.body.rotation();
-        const fwd = VehicleController._v.set(0, 0, Math.sign(throttle)).applyQuaternion(VehicleController._q.set(r0.x, r0.y, r0.z, r0.w));
-        const m = VEHICLE_CONFIG.MASS;
-        this.body.applyImpulse({ x: fwd.x * m * 2.2, y: m * 3.2, z: fwd.z * m * 2.2 }, true);
-      }
-    } else {
-      this.stuckTime = 0;
-    }
-    this.model.setBrakeLights((brake > VEHICLE_CONFIG.ROLLING_BRAKE && Math.abs(throttle) > 0.05) || handbrake);
+    c.updateVehicle(dt, this.groundFlags, this.groundGroups);
+    this.assistOverLowCurb(dt, engine, rotation, speed, velocity.y);
+    this.model.setBrakeLights(handbrake || brake === VEHICLE_CONFIG.BRAKE);
 
     // Auto-right after a rollover instead of leaving the player stuck
-    const r = this.body.rotation();
-    const up = VehicleController._up.set(0, 1, 0).applyQuaternion(VehicleController._q.set(r.x, r.y, r.z, r.w));
+    const up = VehicleController._up.set(0, 1, 0).applyQuaternion(rotation);
     this.upsideDownTime = up.y < 0.3 ? this.upsideDownTime + dt : 0;
     if (this.upsideDownTime > 2) this.resetUpright();
+  }
+
+  /** A ray-cast tyre has no leading edge. Give the leading axle a short lift onto a confirmed low rise. */
+  private assistOverLowCurb(dt: number, engine: number, rotation: THREE.Quaternion, speed: number, verticalSpeed: number): void {
+    this.curbProbeDelay = Math.max(0, this.curbProbeDelay - dt);
+    if (!engine || Math.abs(speed) > 0.65 || Math.abs(verticalSpeed) > 0.6) {
+      this.slowDriveTime = 0;
+      return;
+    }
+    this.slowDriveTime += dt;
+    if (this.slowDriveTime < 0.18 || this.curbProbeDelay > 0) return;
+    this.curbProbeDelay = 0.15;
+
+    const first = engine > 0 ? 0 : 2;
+    const direction = this.curbDirection.set(0, 0, Math.sign(engine)).applyQuaternion(rotation);
+    direction.y = 0;
+    direction.normalize();
+    const chassis = this.body.translation();
+    for (let offset = 0; offset < 4; offset++) {
+      const i = (first + offset) % 4;
+      const opposite = i < 2 ? 2 : 0;
+      if (!this.controller.wheelIsInContact(opposite) && !this.controller.wheelIsInContact(opposite + 1)) continue;
+      const hub = this.curbHub.copy(WHEEL_CONNECTIONS[i]);
+      hub.y -= this.controller.wheelSuspensionLength(i) ?? VEHICLE_CONFIG.SUSPENSION_REST;
+      hub.applyQuaternion(rotation).add(chassis);
+      const treadY = hub.y - VEHICLE_CONFIG.WHEEL_RADIUS;
+      for (const ahead of CURB_PROBE_DISTANCES) {
+        const probe = this.curbProbe.copy(hub).addScaledVector(direction, ahead);
+        probe.y = treadY + 0.55;
+        const hit = this.physics.castRay(probe, VehicleController._down, 0.6, true,
+          this.groundFlags, this.groundGroups, this.collider);
+        if (!hit) continue;
+        const rise = probe.y - hit.timeOfImpact - treadY;
+        if (rise < 0.07 || rise > 0.29) continue;
+        const impulse = this.curbImpulse.copy(direction).multiplyScalar(VEHICLE_CONFIG.MASS * 1.45);
+        impulse.y = VEHICLE_CONFIG.MASS * Math.min(2.25, 1.35 + rise * 4);
+        // Use the centre of the affected axle so the assist doesn't roll the car sideways.
+        hub.set(0, WHEEL_CONNECTIONS[i].y, WHEEL_CONNECTIONS[i].z).applyQuaternion(rotation).add(chassis);
+        this.body.applyImpulseAtPoint(impulse, hub, true);
+        this.slowDriveTime = 0;
+        this.curbProbeDelay = 0.55;
+        return;
+      }
+    }
   }
 
   private followCamera(dt: number, camera: ThirdPersonCamera): void {
@@ -263,24 +354,55 @@ export class VehicleController {
     camera.targetYaw += delta * (1 - Math.exp(-2.0 * dt));
   }
 
-  /** Call once per frame AFTER physics.step(). */
-  public syncVisuals(dt: number): void {
-    const t = this.body.translation();
+  /** Reuse the suspension ray hit, including the collider, without another physics query. */
+  public wheelGround(index: number, point: THREE.Vector3): RAPIER.Collider | null {
+    if (!this.controller.wheelIsInContact(index) || !this.controller.wheelContactPoint(index, point)) return null;
+    return this.controller.wheelGroundObject(index);
+  }
+
+  private sampleWheels(dt: number): void {
     const r = this.body.rotation();
-    this.model.group.position.set(t.x, t.y, t.z);
-    this.model.group.quaternion.set(r.x, r.y, r.z, r.w);
-    if (!this.controller) return;
-    // Wheel spin follows the body's real forward velocity: the controller's own speed goes stale
-    // while the parked truck isn't being simulated, which kept the wheels turning at rest.
     const fwd = VehicleController._v.set(0, 0, 1).applyQuaternion(VehicleController._q.set(r.x, r.y, r.z, r.w));
     const lv = this.body.linvel();
     let speed = this.body.isSleeping() ? 0 : lv.x * fwd.x + lv.y * fwd.y + lv.z * fwd.z;
     if (Math.abs(speed) < 0.05) speed = 0;
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < this.wheelPose.length; i++) {
       const susp = this.controller.wheelSuspensionLength(i) ?? VEHICLE_CONFIG.SUSPENSION_REST;
-      this.wheelSpin[i] += (speed / VEHICLE_CONFIG.WHEEL_RADIUS) * dt;
-      this.model.setWheel(i, WHEEL_CONNECTIONS[i].y - susp, this.controller.wheelSteering(i) ?? 0, this.wheelSpin[i]);
+      const wheel = this.wheelPose[i];
+      wheel.y = WHEEL_CONNECTIONS[i].y - susp;
+      wheel.steer = this.controller.wheelSteering(i) ?? 0;
+      wheel.spin += (speed / VEHICLE_CONFIG.WHEEL_RADIUS) * dt;
     }
+  }
+
+  /** Renders the chassis and wheel samples at the same point between fixed physics ticks. */
+  public syncVisuals(): void {
+    const alpha = this.physics.interpolationAlpha;
+    this.physics.getInterpolatedBodyPosition(this.body, this.model.group.position);
+    const r = this.body.rotation();
+    this.renderRotation.set(r.x, r.y, r.z, r.w);
+    this.model.group.quaternion.copy(this.previousRotation).slerp(this.renderRotation, alpha);
+    const lerp = THREE.MathUtils.lerp;
+    for (let i = 0; i < this.wheelPose.length; i++) {
+      const current = this.wheelPose[i];
+      const previous = this.previousWheelPose[i];
+      this.model.setWheel(i, lerp(previous.y, current.y, alpha),
+        lerp(previous.steer, current.steer, alpha), lerp(previous.spin, current.spin, alpha));
+    }
+    this.model.flushWheels();
+  }
+
+  private resetVisualPose(): void {
+    this.physics.resetBodyInterpolation(this.body);
+    const r = this.body.rotation();
+    this.previousRotation.set(r.x, r.y, r.z, r.w);
+    for (let i = 0; i < this.wheelPose.length; i++) {
+      const wheel = this.wheelPose[i];
+      wheel.y = WHEEL_CONNECTIONS[i].y - VEHICLE_CONFIG.SUSPENSION_REST;
+      wheel.steer = wheel.spin = 0;
+      Object.assign(this.previousWheelPose[i], wheel);
+    }
+    this.syncVisuals();
   }
 
   public resetUpright(): void {
@@ -288,14 +410,22 @@ export class VehicleController {
     const r = this.body.rotation();
     const fwd = VehicleController._v.set(0, 0, 1).applyQuaternion(VehicleController._q.set(r.x, r.y, r.z, r.w));
     const yaw = Math.atan2(fwd.x, fwd.z);
-    const q = VehicleController._q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
     const y = t.y < -30 ? this.spawnPosition.y : t.y + 1.2;
     const pos = t.y < -30 ? this.spawnPosition : VehicleController._v.set(t.x, y, t.z);
-    this.body.setTranslation({ x: pos.x, y, z: pos.z }, true);
+    this.place(pos, yaw);
+  }
+
+  public place(pos: THREE.Vector3, yaw: number): void {
+    const q = VehicleController._q.setFromAxisAngle(VehicleController._up.set(0, 1, 0), yaw);
+    this.body.setTranslation(pos, true);
     this.body.setRotation({ x: q.x, y: q.y, z: q.z, w: q.w }, true);
     this.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
     this.body.setAngvel({ x: 0, y: 0, z: 0 }, true);
     this.upsideDownTime = 0;
+    this.slowDriveTime = this.curbProbeDelay = 0;
+    this.steer = 0;
+    this.model.setBrakeLights(false);
+    this.resetVisualPose();
   }
 
   private enter(character: CharacterController, camera: ThirdPersonCamera): void {
@@ -319,13 +449,16 @@ export class VehicleController {
   public exit(character: CharacterController, camera: ThirdPersonCamera): void {
     this.isPlayerInside = false;
     this.speedKmh = 0;
+    this.engineLoad = 0;
+    this.reversing = false;
     this.model.setBrakeLights(false);
 
     // Step out of the driver (left) door
     const t = this.body.translation();
     const r = this.body.rotation();
     const left = VehicleController._v.set(-1, 0, 0).applyQuaternion(VehicleController._q.set(r.x, r.y, r.z, r.w));
-    const exitPos = new THREE.Vector3(t.x + left.x * 2.0, t.y + 1.0, t.z + left.z * 2.0);
+    const clearance = ZAZ_DIMENSIONS.bodyMax[0] + 0.65;
+    const exitPos = new THREE.Vector3(t.x + left.x * clearance, t.y + 1.0, t.z + left.z * clearance);
 
     character.body.setBodyType(this.physics.rapier.RigidBodyType.Dynamic, true);
     character.collider.setEnabled(true);
@@ -338,8 +471,11 @@ export class VehicleController {
   }
 
   public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.physics.world.removeVehicleController(this.controller);
+    this.physics.unregisterInterpolatedBody(this.body);
     this.physics.removeRigidBody(this.body);
-    this.model.group.removeFromParent();
+    this.model.dispose();
   }
 }

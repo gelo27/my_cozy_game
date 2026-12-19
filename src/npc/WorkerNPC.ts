@@ -9,6 +9,7 @@ import { FarmTask, Items, TaskBoard, TaskKind, WorkerRole } from './TaskBoard';
 import { CognitiveCore, DECISION_INTERVAL, type CognitiveLod, type NpcAction } from './cognition/CognitiveCore';
 import { EventKind, WORK_EVENTS, type Point, type SemanticEvent } from './cognition/CognitiveMemory';
 import { withinPerception } from './cognition/SemanticEventBus';
+import { rosterGender } from '../audio/voices/CharacterVoice';
 
 /** A sleeping place: where the body lies and the walkable spot beside it to walk up to. */
 export interface BedSpot {
@@ -346,6 +347,8 @@ export class WorkerNPC extends NPCAgent {
     public readonly slot = id,
   ) {
     super(physics, scene, nav, spawn, name, doors, color, 'route');
+    // The slot keeps a worker's look across respawns and spreads it evenly over the crew
+    this.applyAppearance(slot + 1, rosterGender(slot + 1) === 'feminine');
     // Trips stay around the farm; a long search would only mean the spot is unreachable. Long
     // walks (to the forest) are planned in small, spaced-out pieces: no frame spikes on phones
     this.planNodes = 1000;

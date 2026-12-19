@@ -147,12 +147,35 @@ export function installGlassShader(mat: THREE.MeshMatcapMaterial, dither: GlassD
         .replace('#include <begin_vertex>', `#include <begin_vertex>\nvGlassSheltered = ${GLASS_SHELTER_ATTRIBUTE};`);
     }
     if (rain || iceDetail) {
-      const varying = '\nvarying vec3 vGlassWorldPosition;';
-      pars += varying;
+      // Project weather in metres in the pane's frame. Only the resulting
+      // normal perturbation is rotated into view space for reflections.
+      const varying = `
+varying vec3 vGlassPosition;
+#ifdef MOVING_GLASS
+  varying vec3 vGlassLocalNormal;
+  flat varying mat3 vGlassToView;
+#endif`;
+      pars += varying + `
+#ifdef MOVING_GLASS
+  vec3 glassSurfaceNormal(vec3 n) { return normalize(vGlassLocalNormal); }
+  vec3 glassToView(vec3 slope) { return vGlassToView * slope; }
+#else
+  vec3 glassSurfaceNormal(vec3 n) { return inverseTransformDirection(n, viewMatrix); }
+  vec3 glassToView(vec3 slope) { return mat3(viewMatrix) * slope; }
+#endif`;
       shader.vertexShader = shader.vertexShader
         .replace('#include <common>', `#include <common>${varying}`)
         .replace('#include <project_vertex>', `#include <project_vertex>
-          vGlassWorldPosition = mvPosition.xyz * mat3(viewMatrix) + cameraPosition;`);
+          #ifdef MOVING_GLASS
+            vec3 glassScale = vec3(length(modelMatrix[0].xyz), length(modelMatrix[1].xyz), length(modelMatrix[2].xyz));
+            vGlassPosition = transformed * glassScale;
+            vGlassLocalNormal = objectNormal / glassScale;
+            vGlassToView = mat3(modelViewMatrix[0].xyz / glassScale.x,
+                               modelViewMatrix[1].xyz / glassScale.y,
+                               modelViewMatrix[2].xyz / glassScale.z);
+          #else
+            vGlassPosition = mvPosition.xyz * mat3(viewMatrix) + cameraPosition;
+          #endif`);
     }
     if (dither !== 'none') {
       shader.uniforms.uGlassNear = { value: GLASS_DITHER_NEAR };

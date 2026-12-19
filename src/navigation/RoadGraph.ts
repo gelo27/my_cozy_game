@@ -78,22 +78,27 @@ export class RoadGraph {
   }
 
   /** Coalesces brush edits and bounds topology work even when an entire save is loaded. */
-  public update(focusX: number, focusZ: number): void {
+  public update(focusX: number, focusZ: number, deadline = Infinity, ensureProgress = false): void {
     if (!this.dirty.size) return;
-    let budget = 12;
+    const limit = 12;
+    let rebuilt = 0;
+    const hasTime = () => rebuilt < limit && ((ensureProgress && rebuilt === 0) || performance.now() < deadline);
+    if (!hasTime()) return;
     const x = focusX + this.half, z = focusZ + this.half;
     const rebuild = (id: number) => {
-      if (budget && this.dirty.delete(id)) {
+      if (this.dirty.has(id) && hasTime()) {
         this.rebuild(id);
-        budget--;
+        this.dirty.delete(id);
+        rebuilt++;
       }
     };
+    this.forChunks(x, z, x, z, rebuild);
     this.forChunks(x - CHUNK, z - CHUNK, x + CHUNK, z + CHUNK, rebuild);
     for (const id of this.dirty) {
-      if (!budget) break;
+      if (!hasTime()) break;
       rebuild(id);
     }
-    this.debugRevision++;
+    if (rebuilt) this.debugRevision++;
   }
 
   public invalidateAll(): void {

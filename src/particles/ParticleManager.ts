@@ -9,10 +9,14 @@ interface Particle {
   maxLife: number;
   life: number;
   active: boolean;
+  gravity: number;
   color: THREE.Color;
 }
 
 const DIRT_COLORS = [new THREE.Color('#5b3a1e'), new THREE.Color('#7a4f2a'), new THREE.Color('#3e2714'), new THREE.Color('#8d6239')];
+const SPRAY = [new THREE.Color('#97c6d5'), new THREE.Color('#d5eff4')];
+const SAND = new THREE.Color('#cfad78');
+const SNOW_SPRAY = [new THREE.Color('#d4e6f6'), new THREE.Color('#f5fbff')];
 
 export class ParticleManager {
   public group: THREE.Group;
@@ -61,6 +65,7 @@ export class ParticleManager {
         maxLife: 0.4,
         life: 0,
         active: false,
+        gravity: -0.25,
         color: new THREE.Color(this.baseColor),
       });
     }
@@ -75,7 +80,8 @@ export class ParticleManager {
     vz: number,
     scale: number,
     lifetime: number,
-    color: THREE.Color
+    color: THREE.Color,
+    gravity = -0.25
   ): void {
     // 1. Priority: Find an inactive particle
     let p = this.particles.find((item) => !item.active);
@@ -100,6 +106,7 @@ export class ParticleManager {
     p.maxLife = lifetime;
     p.life = lifetime;
     p.active = true;
+    p.gravity = gravity;
     p.color.copy(color);
   }
 
@@ -217,6 +224,25 @@ export class ParticleManager {
       // Max radius up to 0.35m (size of character's head)
       const scale = 0.28 * Math.min(1.25, Math.max(0.8, intensity)) * (0.85 + Math.random() * 0.3);
       this.spawnParticle(x, y, z, vx, vy, vz, scale, lifetime, color);
+    }
+  }
+
+  /** Throw droplets and clods outwards and behind the moving contact patch. */
+  public emitWheelSpray(p: THREE.Vector3, dx: number, dz: number, side: number, speed: number,
+    water: number, material: 'soil' | 'sand' | 'snow', count: number): void {
+    const snow = material === 'snow';
+    for (let i = 0; i < count; i++) {
+      const drop = !snow && Math.random() < water;
+      const color = snow ? SNOW_SPRAY[i % 2] : drop ? SPRAY[i % 2] : material === 'sand' ? SAND
+        : DIRT_COLORS[Math.floor(Math.random() * DIRT_COLORS.length)];
+      const lateral = side * (0.5 + Math.random() * 2.4) * speed;
+      const back = (0.6 + Math.random() * 2.2) * speed;
+      const up = 0.55 + speed * (0.6 + Math.random() * (drop ? 2.6 : 1.65));
+      const radius = (0.018 + Math.random() * 0.032) * (snow ? 1.35 : drop ? 0.8 : 1);
+      const gravity = snow ? 8 : 9.81;
+      this.spawnParticle(p.x + side * dz * 0.1, p.y + 0.06, p.z - side * dx * 0.1,
+        lateral * dz - back * dx, up, -lateral * dx - back * dz,
+        radius, 0.04 + 2 * up / gravity, color, gravity);
     }
   }
 
@@ -377,7 +403,7 @@ export class ParticleManager {
       // Soft air drag + gentle thermal rise
       p.velocity.x *= Math.max(0, 1 - 2.8 * dt);
       p.velocity.z *= Math.max(0, 1 - 2.8 * dt);
-      p.velocity.y += 0.25 * dt;
+      p.velocity.y -= p.gravity * dt;
 
       p.position.x += p.velocity.x * dt;
       p.position.y += p.velocity.y * dt;

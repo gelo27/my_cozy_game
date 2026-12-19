@@ -108,6 +108,33 @@ test('rotated flights snap flush to either face of a landing seam and leave room
   }
 });
 
+test('flights aimed onto a floor cover whole 2 m tiles', () => {
+  const snap = new SnapSystem();
+  const floor = { id: 'floor', type: types.WOOD_FLOOR_2X2, position: new Vector3(4, 0, 6), quaternion: yaw(0) };
+  const top = floor.position.clone().addScaledVector(up, floorThickness / 2);
+  const pick = (type, offset, rotation = 0) => {
+    const result = [];
+    candidatesForPair(snap, floor, type, config.BUILDING_PIECES[type], top.clone().add(offset), up, rotation, [floor], result);
+    return result.sort((a, b) => b.score - a.score)[0];
+  };
+  for (const rotation of [0, Math.PI / 2, Math.PI, -Math.PI / 2]) {
+    for (const offset of [new Vector3(0.3, 0, -0.6), new Vector3(-0.7, 0, 0.4), new Vector3(0.9, 0, 0.9)]) {
+      const short = pick(types.WOOD_STAIRS_2X1, offset, rotation);
+      closeTo(short.position.x, floor.position.x);
+      closeTo(short.position.z, floor.position.z);
+      closeTo(short.position.y, top.y + 0.5);
+    }
+    const direction = new Vector3(0, 0, 1).applyQuaternion(yaw(rotation));
+    for (const sign of [-1, 1]) {
+      const tall = pick(types.WOOD_STAIRS_2X3, direction.clone().multiplyScalar(sign * 0.5), rotation);
+      const expected = floor.position.clone().addScaledVector(direction, sign);
+      closeTo(tall.position.x, expected.x);
+      closeTo(tall.position.z, expected.z);
+      closeTo(tall.position.y, top.y + 1.5);
+    }
+  }
+});
+
 test('one-metre floors and wall-side placements keep flight edges on their floor grid', () => {
   const snap = new SnapSystem();
   const type = types.WOOD_STAIRS_2X3;
@@ -122,7 +149,8 @@ test('one-metre floors and wall-side placements keep flight edges on their floor
   };
   const fromFloor = pick(floor, type, floor.position.clone().addScaledVector(up, floorThickness / 2), up);
   const bottom = new Vector3(0, -flight.rise / 2, -flight.run / 2).applyQuaternion(fromFloor.quaternion).add(fromFloor.position);
-  closeTo(bottom.z, 1);
+  closeTo(bottom.z, Math.round(bottom.z));
+  assert.ok(bottom.z <= 0 && bottom.z + flight.run >= 1, 'the flight covers the aimed tile');
   closeTo(bottom.y, 3 + floorThickness / 2);
 
   const fromWall = pick(wall, type, new Vector3(1, 4.5, 0.08), new Vector3(0, 0, 1));

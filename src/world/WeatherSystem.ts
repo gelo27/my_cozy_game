@@ -9,6 +9,7 @@ import { currentSeason } from './Seasons';
 import { pondTint } from './PondTint';
 import { waterSettings } from './WaterSettings';
 import { auroraSettings, setAuroraSettings } from './AuroraSettings';
+import { installTwilightFog, setTwilightFog } from './TwilightFog';
 
 export type WeatherType = 'clear' | 'cloudy' | 'rain' | 'storm' | 'fog' | 'snow' | 'blizzard';
 
@@ -236,6 +237,7 @@ export class WeatherSystem {
     night: 0,
     flash: 0,
     moonCloud: 1,
+    sunVisibility: 1,
     sunset: 0,
     eveningGlints: 0,
     rainbow: 0,
@@ -251,6 +253,7 @@ export class WeatherSystem {
   private smooth = false;
   /** 0..1 eased storm share (wind on the drops). */
   private stormMix = 0;
+  private fogWeatherMix = 0;
   /** Dry-weather roof-map refresh throttle (s): the night ambience only needs the cell overhead. */
   private occTimer = 0;
   private lightningTimer = 4;
@@ -261,6 +264,7 @@ export class WeatherSystem {
   private static readonly SNOW_GROUND = new THREE.Color(0xc4d0e2);
 
   constructor(private readonly scene: THREE.Scene) {
+    installTwilightFog();
     this.ambient = new THREE.AmbientLight(0xffffff, 0.55);
     this.hemi = new THREE.HemisphereLight(0xe0f2fe, 0x4a5a3a, 0.55);
     this.sun = new THREE.DirectionalLight(0xfffaed, 1.3);
@@ -303,7 +307,7 @@ export class WeatherSystem {
     const strength = smoothstep(this.sunDir.y, -0.014, 0.10) *
       (1 - smoothstep(this.current.cover, 0.28, 0.84)) *
       (1 - smoothstep(this.underwater, 0.02, 0.45)) *
-      (1 - this.caveFactor) * this.current.light;
+      (1 - this.caveFactor) * this.current.light * this.skyParams.sunVisibility;
     if (strength <= 0) return 0;
     return strength * (1 - smoothstep(this.skyDome.sunCloudOpacity(), 0.02, 0.55));
   }
@@ -416,6 +420,7 @@ export class WeatherSystem {
     cur.tint.lerp(p.tint, kSky);
     cur.haze.lerp(p.haze, kSky);
     cur.hazeMix += (p.hazeMix - cur.hazeMix) * kSky;
+    this.fogWeatherMix += ((this.weather === 'fog' ? 1 : 0) - this.fogWeatherMix) * kSky;
     const sounds = this.sound;
     for (let i = 0; i < WEATHER_SOUND_KEYS.length; i++) {
       const key = WEATHER_SOUND_KEYS[i];
@@ -494,13 +499,19 @@ export class WeatherSystem {
     this.hemi.groundColor.copy(WeatherSystem.GROUND).lerp(WeatherSystem.SNOW_GROUND, this.snowCover * 0.85);
     this.ambient.intensity += 0.05 * this.snowCover * daylight;
 
-    // Sky = time-of-day key colour x weather tint; fog matches the horizon
+    // Precipitation and fog keep a muted horizon even when the time-of-day keys turn orange.
+    const obscuration = Math.min(1, cur.amount * 4 + this.fogWeatherMix);
+    const mutedTwilight = obscuration * (1 - THREE.MathUtils.smoothstep(Math.abs(elevation), 0.1, 0.4));
+    const visibleGolden = golden * (1 - obscuration);
     this.sampleKeys(SKY_KEYS, t, this.sky).multiply(cur.tint);
+    if (mutedTwilight > 0.001) {
+      this.sky.lerp(WeatherSystem._c.copy(cur.tint).multiplyScalar(0.11 + daylight * 0.62), mutedTwilight);
+    }
     if (this.flash > 0) this.sky.lerp(WeatherSystem._c.setRGB(1, 1, 1), this.flash * 0.5);
     // Weather haze: tints the horizon and fog together (darker at night)
     // (it gives way at sunrise / sunset so the horizon and fog can turn orange)
     if (cur.hazeMix > 0.001) {
-      this.sky.lerp(WeatherSystem._c.copy(cur.haze).multiplyScalar(daylight * 0.8 + 0.2), cur.hazeMix * (1 - golden * 0.75));
+      this.sky.lerp(WeatherSystem._c.copy(cur.haze).multiplyScalar(daylight * 0.8 + 0.2), cur.hazeMix * (1 - visibleGolden * 0.75));
     }
     this.fog.color.copy(this.sky);
     this.fog.density = cur.fog * FOG_SCALE;
@@ -511,12 +522,19 @@ export class WeatherSystem {
     this.sampleKeys(ZENITH_KEYS, t, sp.zenith).multiply(cur.tint);
     // Overcast skies flatten toward the horizon colour
     sp.zenith.lerp(sp.horizon, cur.dark * 0.6);
-    sp.sunColor.setRGB(1, 0.92 - warm * 0.25 - golden * 0.25, 0.8 - warm * 0.4 - golden * 0.3).multiplyScalar(cur.light * 0.6 + 0.4);
+    sp.sunVisibility = 1 - obscuration;
+    sp.sunColor.setRGB(1, 0.92 - warm * 0.25 - golden * 0.25, 0.8 - warm * 0.4 - golden * 0.3)
+      .multiplyScalar((cur.light * 0.6 + 0.4) * sp.sunVisibility);
     // Heavy cloud hides the glow (a grey dusk), a clear sky shows it in full
     // (a clear sky already has dark 0.5, so only greyer than that counts)
-    sp.sunset = golden * (1 - THREE.MathUtils.smoothstep(cur.dark, 0.5, 1) * 0.85) * (1 - THREE.MathUtils.smoothstep(cur.cover, 0.55, 0.95) * 0.7);
-    // Clouds: white by day, sunset-tinted, blue-grey under the moon, darker with bad weather
-    const dayCloud = WeatherSystem._c.setRGB(1, 1 - warm * 0.22 - golden * 0.18, 1 - warm * 0.35 - golden * 0.35);
+    sp.sunset = visibleGolden * (1 - THREE.MathUtils.smoothstep(cur.dark, 0.5, 1) * 0.85) * (1 - THREE.MathUtils.smoothstep(cur.cover, 0.55, 0.95) * 0.7);
+    // Clouds stay cool during precipitation and fog, even around sunrise and sunset.
+    const cloudWarm = warm * sp.sunVisibility;
+    const dayCloud = WeatherSystem._c.setRGB(
+      1 - obscuration * 0.10,
+      1 - obscuration * 0.055 - cloudWarm * 0.22 - visibleGolden * 0.18,
+      1 - cloudWarm * 0.35 - visibleGolden * 0.35,
+    );
     // Night clouds sit just above the night sky: dim blue-grey, so they read as dark shapes, not glowing
     const nightCloud = WeatherSystem._c2.setRGB(0.085, 0.1, 0.145);
     // Ease toward the day colour only once real daylight returns (dusk clouds go dark early)
@@ -586,6 +604,7 @@ export class WeatherSystem {
     this.skyFlat += (Math.max(camInCave, this.caveFactor) - this.skyFlat) * (1 - Math.exp(-dt * 4));
     const flat = Math.max(camInCave, Math.min(1, this.skyFlat * 1.25));
     this.skyDome.setFlat(this.fog.color, flat > 0.001 ? flat : 0);
+    setTwilightFog(this.sunDir, sp.sunset * (1 - Math.max(flat, this.caveMix)) * (1 - this.underwater));
     // Phones: heavy rain is mostly overdraw of transparent drops, so the densest share is capped
     const amount = cur.amount * (1 - this.caveMix) * (WeatherSystem.MOBILE ? 0.75 : 1);
     this.precipitation.update(dt, cameraPos, amount, this.snowMix, bright, this.stormMix, Math.min(window.devicePixelRatio || 1, 1.5), worldSettings.waterLevel);

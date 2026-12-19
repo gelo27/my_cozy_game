@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Backpack, Hammer, Map as MapIcon, Bike, Users, Sun, Moon, Cloud, CloudRain, CloudLightning, CloudFog, Snowflake, Wind, Coins, Zap, Settings2, Pause, Fish, ChevronUp, ChevronDown,
+  Backpack, Hammer, Map as MapIcon, CarFront, Users, Sun, Moon, Cloud, CloudRain, CloudLightning, CloudFog, Snowflake, Wind, Coins, Zap, Settings2, Pause, Fish, ChevronUp, ChevronDown,
 } from 'lucide-react';
 import { GameplayHudState, GameplayPrompt } from '../../gameplay/GameplayManager';
 import { InventoryManager } from '../../inventory/InventoryManager';
@@ -32,7 +32,7 @@ interface GameHUDProps {
   onToggleBuild(): void;
   onOpenEditor(): void;
   onOpenMap(): void;
-  onCallMoped(): void;
+  onOpenVehicles(): void;
   onPause(): void;
   /** Farmhands panel (absent when there is no crew system). */
   onOpenWorkers?(): void;
@@ -70,7 +70,7 @@ function useHotbar(inventory: InventoryManager): { slots: (InventoryItem | null)
 }
 
 export const GameHUD: React.FC<GameHUDProps> = ({
-  hud, inventory, hidden, devToolsEnabled, onOpenBackpack, onToggleBuild, onOpenEditor, onOpenMap, onCallMoped, onPause, onOpenWorkers, onAction, onFishHold, onFishDepth,
+  hud, inventory, hidden, devToolsEnabled, onOpenBackpack, onToggleBuild, onOpenEditor, onOpenMap, onOpenVehicles, onPause, onOpenWorkers, onAction, onFishHold, onFishDepth,
 }) => {
   const { slots, equipped } = useHotbar(inventory);
 
@@ -119,8 +119,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
         <HudButton label={t('hud.map')} hotkey="M" onClick={onOpenMap}>
           <MapIcon className="w-5 h-5" />
         </HudButton>
-        <HudButton label={t('hud.callMoped')} hotkey="V" onClick={onCallMoped}>
-          <Bike className="w-5 h-5" />
+        <HudButton label={t('hud.vehicles')} hotkey="V" onClick={onOpenVehicles}>
+          <CarFront className="w-5 h-5" />
         </HudButton>
         {/* Backpack and build sit beside the hotbar on PC; phones keep them up here (no room below) */}
         <HudButton label={t('hud.backpack')} hotkey="Q" onClick={onOpenBackpack} className="hidden touch:flex">

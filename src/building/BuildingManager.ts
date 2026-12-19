@@ -29,7 +29,7 @@ import { GreenhouseBatch } from './GreenhouseBatch';
 import { setGlassSheltered } from '../scene/GlassMatcap';
 import { houseRoofRects } from './RoofFootprint';
 import { StaticPieceBatch } from './StaticPieceBatch';
-import { BUILDING_PIECES, BUILDING_MATERIALS, createPieceMeshGroup, getPieceMeshTemplate, HALF_SIZE, MODULE_SIZE, WALL_THICKNESS, isProceduralRoofPiece, getDefaultRoofConfig, isPieceBelowSurface, createRoofGeometry, addFarGlassTwins } from './config/BuildingPiecesConfig';
+import { BUILDING_PIECES, BUILDING_MATERIALS, createPieceMeshGroup, getPieceMeshTemplate, getRailingVariantTemplate, isJoinedRailing, HALF_SIZE, MODULE_SIZE, WALL_THICKNESS, isProceduralRoofPiece, getDefaultRoofConfig, isPieceBelowSurface, createRoofGeometry, addFarGlassTwins } from './config/BuildingPiecesConfig';
 import { ProceduralRoofGenerator, ProceduralRoofConfig, RoofStyle, DEFAULT_ROOF_STYLE } from './ProceduralRoofSystem';
 import { findHouseOutline } from './HouseOutline';
 import { HouseLod } from './HouseLod';
@@ -730,6 +730,7 @@ export class BuildingManager {
     this.trackPieceSize(builtPiece);
     this.markGreenhouseDirty(type);
     this.staticBatch.markPiece(builtPiece);
+    if (isJoinedRailing(type)) this.refreshRailingPosts(this.railingEnds(builtPiece));
     this.cachedPiecesArray = null; // Invalidate cached pieces array
     this.revision++;
     if (pieceTraits(type)?.kind === 'roof' || type === BuildingPieceType.WOOD_WALL_WINDOW_BAY) this.roofMapRevision++;
@@ -1118,6 +1119,7 @@ export class BuildingManager {
     currentEuler.y = THREE.MathUtils.euclideanModulo(yaw, Math.PI * 2);
     const quaternion = new THREE.Quaternion().setFromEuler(currentEuler);
     if (isPieceBelowSurface(piece.type, position, quaternion)) return false;
+    const oldRailingEnds = isJoinedRailing(piece.type) ? this.railingEnds(piece) : [];
     this.roofBoundsBeforePreview.delete(piece);
     const moved = !piece.position.equals(position);
     const old = moved || (isWindowOrDoorPiece(piece.type) && !quaternion.equals(piece.quaternion))
@@ -1178,6 +1180,7 @@ export class BuildingManager {
     if (isSolidWallPiece(piece.type) || isWindowOrDoorPiece(piece.type)) {
       this.rebuildWallCollidersAroundPiece(piece);
     }
+    if (oldRailingEnds.length) this.refreshRailingPosts([...oldRailingEnds, ...this.railingEnds(piece)]);
     if (oldBounds) this.onNavigationChanged?.(oldBounds);
     this.onNavigationChanged?.(piece.worldBoundingBox);
 
@@ -1775,6 +1778,38 @@ export class BuildingManager {
     }
   }
 
+  /** World points of a straight railing's two ends: its -X end, then its +X end. */
+  private railingEnds(piece: BuiltPiece): THREE.Vector3[] {
+    const half = BUILDING_PIECES[piece.type].dimensions.x / 2;
+    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(piece.quaternion);
+    return [-half, half].map((x) => piece.position.clone().addScaledVector(right, x));
+  }
+
+  /**
+   * Railings that meet end to end or at a corner share one newel post. The railing with the
+   * smallest id among those ending at a joint draws it; the others are given the geometry without
+   * that post, so no two posts ever occupy the same place. Re-run for every railing with an end at
+   * one of `points` whenever a railing there is placed, moved, turned or demolished.
+   */
+  private refreshRailingPosts(points: THREE.Vector3[]): void {
+    const railings: BuiltPiece[] = [];
+    for (const piece of this.pieces.values()) if (isJoinedRailing(piece.type)) railings.push(piece);
+    const ends = new Map(railings.map((piece) => [piece, this.railingEnds(piece)]));
+    const meets = (a: THREE.Vector3, b: THREE.Vector3) =>
+      Math.abs(a.x - b.x) < 0.03 && Math.abs(a.z - b.z) < 0.03 && Math.abs(a.y - b.y) < 0.03;
+    for (const piece of railings) {
+      const own = ends.get(piece)!;
+      if (!own.some((end) => points.some((point) => meets(end, point)))) continue;
+      const [start, end] = own.map((joint) => railings.every((other) =>
+        other === piece || other.id > piece.id || !ends.get(other)!.some((e) => meets(e, joint))));
+      const geometry = getRailingVariantTemplate(piece.type, start, end).geometry;
+      const mesh = piece.meshGroup.children.find((child) => (child as THREE.Mesh).isMesh) as THREE.Mesh | undefined;
+      if (!mesh || mesh.geometry === geometry) continue;
+      mesh.geometry = geometry;
+      this.staticBatch.markPiece(piece);
+    }
+  }
+
   /**
    * Demolishes an existing piece, releasing resources and physics colliders.
    */
@@ -1826,6 +1861,7 @@ export class BuildingManager {
     }
 
     this.pieces.delete(id);
+    if (isJoinedRailing(piece.type)) this.refreshRailingPosts(this.railingEnds(piece));
     this.wallPaintingSystem.removePiece(id);
 
     // Rebuild physics colliders for any solid walls if a door was demolished

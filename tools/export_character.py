@@ -1,6 +1,7 @@
 """Exports the Roblox-style character from roblox_animation.blend to a game GLB.
 Drops the parkour scene (city, cameras, PK_Rig, PK_Parkour action) and the tool preview meshes.
-The source .blend is never saved."""
+The source .blend is never saved.
+Then run tools/optimize_character.py on the result: the game ships the model without its texture."""
 import bpy, sys
 
 out_path = sys.argv[sys.argv.index('--') + 1]

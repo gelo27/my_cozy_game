@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { isMobileDevice } from './WorldSettings';
 import { PrecipitationOcclusion } from './PrecipitationOcclusion';
-import { FAKE_LIGHT_MASK_GLSL, MAX_FAKE_LIGHTS, nightLightUniforms } from './NightLighting';
+import { FAKE_HEADLIGHT_GLSL, FAKE_LIGHT_MASK_GLSL, MAX_FAKE_LIGHTS, nightLightUniforms } from './NightLighting';
 
 /** Side of the box of drops that follows the camera (m). */
 export const PRECIP_BOX = 40;
@@ -96,6 +96,10 @@ export class Precipitation {
         uFakeLightCount: nightLightUniforms.uFakeLightCount,
         uFakeLightGrid: nightLightUniforms.uFakeLightGrid,
         uFakeLightAlways: nightLightUniforms.uFakeLightAlways,
+        uFakeLightHeadlightStart: nightLightUniforms.uFakeLightHeadlightStart,
+        uFakeLightHeadlightDir: nightLightUniforms.uFakeLightHeadlightDir,
+        uFakeLightHeadlightArea: nightLightUniforms.uFakeLightHeadlightArea,
+        uFakeLightHeadlightMask: nightLightUniforms.uFakeLightHeadlightMask,
       },
       vertexShader: `
         attribute vec3 offset;
@@ -110,6 +114,7 @@ export class Precipitation {
         uniform vec3 uFakeLightColor[MAX_FAKE_LIGHTS];
         uniform int uFakeLightCount;
         ${FAKE_LIGHT_MASK_GLSL}
+        ${FAKE_HEADLIGHT_GLSL}
         varying vec2 vUv;
         varying float vFade;
         varying vec3 vLit;
@@ -180,7 +185,7 @@ export class Precipitation {
             float d2 = dot(tl, tl);
             if (d2 >= r * r) continue;
             float att = 1.0 - d2 / (r * r);
-            vLit += uFakeLightColor[i] * (att * att);
+            vLit += uFakeLightColor[i] * (att * att * fakeHeadlightCone(i, tl, d2));
           }
           gl_Position = projectionMatrix * mv;
         }`,

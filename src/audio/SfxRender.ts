@@ -2,7 +2,7 @@ import { renderTreeSound, TREE_VARIANTS, TREE_WARM_ORDER, type TreeSoundKind } f
 import { renderFoleySound, FOLEY_VARIANTS, FOLEY_WARM_ORDER, type FoleySoundKind } from './FoleySounds';
 
 /** Which recipe set a render request is for. */
-export type SfxBankId = 'tree' | 'foley' | 'step';
+export type SfxBankId = 'tree' | 'foley' | 'step' | 'firework';
 
 interface Rendered {
   data: Float32Array;

@@ -136,6 +136,33 @@ export class BoatController {
     this.place(this.home, this.homeYaw);
   }
 
+  public callTo(character: CharacterController): boolean {
+    const player = character.getPosition();
+    const facing = character.getFacingDirection();
+    const heading = Math.atan2(facing.x, facing.z);
+    const spot = new THREE.Vector3();
+    for (const distance of [3, 5, 7, 9, 12]) {
+      for (let step = 0; step < 8; step++) {
+        const angle = heading + step * Math.PI / 4;
+        spot.set(player.x + Math.sin(angle) * distance, 0, player.z + Math.cos(angle) * distance);
+        const level = riverWorld.waterLevelAt(spot.x, spot.z);
+        if (Math.abs(level - (player.y - 0.75)) > 3) continue;
+        for (const yaw of [angle + Math.PI / 2, angle]) {
+          if (!this.navigable(spot.x, spot.z, yaw, level)) continue;
+          const origin = BoatController._hullOrigin.set(spot.x, level + BOAT_CONFIG.FLOAT_OFFSET, spot.z);
+          const rotation = BoatController._q.setFromAxisAngle(BoatController._up, yaw);
+          if (this.physics.world.intersectionWithShape(
+            origin, rotation, this.collider.shape, this.physics.rapier.QueryFilterFlags.EXCLUDE_SENSORS,
+            undefined, this.collider,
+          )) continue;
+          this.place(spot, yaw);
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   /** Call once per frame BEFORE physics.step(). Returns true while the player drives. */
   public update(dt: number, input: InputManager, camera: ThirdPersonCamera, character: CharacterController, allowEnter = true): boolean {
     this.elapsed += dt;

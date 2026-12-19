@@ -2,6 +2,7 @@ import { renderTreeSound, type TreeSoundKind } from './TreeSounds';
 import { renderFoleySound, type FoleySoundKind } from './FoleySounds';
 import { render as renderStep, SYNTH_RATE, type Kind as StepKind } from './FootstepSynth';
 import type { SfxBankId } from './SfxRender';
+import { renderFireworkSound, type FireworkSound } from './FireworkSynth';
 
 /**
  * Renders pre-synthesised sound effects off the main thread (woodcutting, foley, footsteps); the
@@ -19,6 +20,7 @@ ctx.onmessage = (e) => {
     let res: { data: Float32Array; rate: number };
     if (bank === 'tree') res = renderTreeSound(kind as TreeSoundKind, index);
     else if (bank === 'foley') res = renderFoleySound(kind as FoleySoundKind, index);
+    else if (bank === 'firework') res = renderFireworkSound(kind as FireworkSound, index);
     else res = { data: renderStep(kind as StepKind, SYNTH_RATE), rate: SYNTH_RATE };
     ctx.postMessage({ id, ok: true, data: res.data, rate: res.rate }, [res.data.buffer]);
   } catch (err) {

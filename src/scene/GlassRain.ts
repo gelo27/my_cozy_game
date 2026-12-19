@@ -110,14 +110,14 @@ export function installGlassRain(shader: THREE.WebGLProgramParametersWithUniform
         }
       }` : ''}
       if (vGlassSheltered < 0.5 && uGlassWetness > 0.003${greenhouse ? ' && !slopedGreenhouseGlass' : ''}) {
-        vec3 worldNormal = inverseTransformDirection(normal, viewMatrix);
-        float incline = length(worldNormal.xz);
-        vec3 tangent = incline > 0.001 ? vec3(worldNormal.z, 0.0, -worldNormal.x) / incline : vec3(1.0, 0.0, 0.0);
+        vec3 paneNormal = glassSurfaceNormal(normal);
+        float incline = length(paneNormal.xz);
+        vec3 tangent = incline > 0.001 ? vec3(paneNormal.z, 0.0, -paneNormal.x) / incline : vec3(1.0, 0.0, 0.0);
         // Project world up onto the pane so water follows roof slopes and both sides agree.
         if (tangent.x < -0.001 || (abs(tangent.x) <= 0.001 && tangent.z < 0.0)) tangent = -tangent;
-        vec3 uphill = incline > 0.001 ? (vec3(0.0, 1.0, 0.0) - worldNormal * worldNormal.y) / incline : vec3(0.0, 0.0, 1.0);
-        vec2 surface = vec2(dot(tangent, vGlassWorldPosition), dot(uphill, vGlassWorldPosition));
-        surface += dot(cross(tangent, uphill), vGlassWorldPosition) * vec2(0.37, 0.23);
+        vec3 uphill = incline > 0.001 ? (vec3(0.0, 1.0, 0.0) - paneNormal * paneNormal.y) / incline : vec3(0.0, 0.0, 1.0);
+        vec2 surface = vec2(dot(tangent, vGlassPosition), dot(uphill, vGlassPosition));
+        surface += dot(cross(tangent, uphill), vGlassPosition) * vec2(0.37, 0.23);
         vec2 beadUv = surface / 0.86;
         vec2 beadDx = dFdx(beadUv);
         vec2 beadDy = dFdy(beadUv);
@@ -134,7 +134,7 @@ export function installGlassRain(shader: THREE.WebGLProgramParametersWithUniform
             glassWater += glassRunoff(surface, uGlassWetness, incline) * runoffFade;
           }
           vec3 slope = tangent * glassWater.x + uphill * glassWater.y;
-          glassWetNormal = normalize(normal - mat3(viewMatrix) * slope * 0.48);
+          glassWetNormal = normalize(normal - glassToView(slope) * 0.48);
         }
       }
     `);

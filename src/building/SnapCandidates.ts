@@ -4,7 +4,7 @@ import { BUILDING_PIECES, FLOOR_THICKNESS, HALF_SIZE, MODULE_SIZE, WALL_THICKNES
 import { BUILDING_CONFIG } from '../config/constants';
 import { CandidatePlacement, getFloorHalfSize, getRailingHalfWidth, getRoofDimensions, getPlacedRoofExtent } from './SnapShapes';
 import { SnapSystem } from './SnapSystem';
-import { STAIR_RAIL_OFFSET, stairFlight, stairRailing } from './config/StairDimensions';
+import { STAIR_RAIL_OFFSET, STAIR_WIDTH, stairFlight, stairRailing } from './config/StairDimensions';
 
 /** How far (m) the aimed point may be off a wall's centre plane for an opening to go in that wall */
 const OPENING_PLANE_TOLERANCE = 0.6;
@@ -806,14 +806,18 @@ export function generateCandidatesForPair(
       const quat = targetPiece.quaternion.clone().multiply(
         new THREE.Quaternion().setFromAxisAngle(targetUp, quarterTurns * Math.PI / 2),
       );
-      const gridLine = (point: number) => Math.round(point + floorHalf) - floorHalf;
       const direction = new THREE.Vector3(0, 0, 1).applyQuaternion(quat);
-      const landingLine = (point: number, uphill: number) => THREE.MathUtils.clamp(gridLine(point),
-        -floorHalf + (uphill > 0.5 ? 1 : 0), floorHalf - (uphill < -0.5 ? 1 : 0));
+      // Lay the flight's footprint on whole floor tiles: a 2×2 flight covers exactly this tile,
+      // a 2×4 flight covers this tile and the neighbour on the side the player aims at.
+      const tile = Math.min(MODULE_SIZE, floorHalf * 2);
+      const tileCentre = (point: number, along: number) => {
+        const extent = Math.abs(along) * previewFlight.run + (1 - Math.abs(along)) * STAIR_WIDTH;
+        const start = Math.round((point - extent / 2 + floorHalf) / tile) * tile - floorHalf;
+        return start + extent / 2;
+      };
       const pos = floorTop.clone()
-        .addScaledVector(targetRight, landingLine(localHitPoint.x, direction.dot(targetRight)))
-        .addScaledVector(targetForward, landingLine(localHitPoint.z, direction.dot(targetForward)))
-        .addScaledVector(direction, previewFlight.run / 2)
+        .addScaledVector(targetRight, tileCentre(localHitPoint.x, Math.round(direction.dot(targetRight))))
+        .addScaledVector(targetForward, tileCentre(localHitPoint.z, Math.round(direction.dot(targetForward))))
         .addScaledVector(targetUp, previewFlight.rise / 2);
       const joint = hitPoint.clone().setY(floorTop.y);
       const atEdge = floorHalf - Math.max(Math.abs(localHitPoint.x), Math.abs(localHitPoint.z)) < 0.16;

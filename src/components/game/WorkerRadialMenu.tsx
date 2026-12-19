@@ -67,17 +67,6 @@ export const WorkerRadialMenu: React.FC<{ gameplay: GameplayManager }> = ({ game
   const ringRef = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<number | null>(null);
   const [showSongs, setShowSongs] = useState(false);
-  const [candidate, setCandidate] = useState<NpcSongId | null>(null);
-  useEffect(() => {
-    if (!showSongs) return;
-    const playback = import('../../audio/voices/SongPlayback').catch(() => null);
-    if (!candidate) return;
-    // Avoid fetching every row as the pointer moves down the list.
-    const timer = window.setTimeout(() => {
-      void playback.then(module => module?.prepareSong(candidate, getNpcSpeechLanguage()));
-    }, 100);
-    return () => window.clearTimeout(timer);
-  }, [showSongs, candidate]);
   const pressed = useRef(false);
 
   const read = (): Snap | null => {
@@ -193,10 +182,6 @@ export const WorkerRadialMenu: React.FC<{ gameplay: GameplayManager }> = ({ game
               <button
                 key={id}
                 type="button"
-                onPointerEnter={event => { if (event.pointerType === 'mouse') setCandidate(id); }}
-                onPointerLeave={() => setCandidate(null)}
-                onFocus={() => setCandidate(id)}
-                onBlur={() => setCandidate(null)}
                 onClick={() => gameplay.setWorkerSong(id)}
                 className="flex min-h-11 w-full items-center gap-2 rounded-xl border border-[#e9dcc3] px-3 text-left text-sm font-bold hover:bg-[#e8d4ad]"
               >

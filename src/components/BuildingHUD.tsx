@@ -293,23 +293,16 @@ const PIECE_ITEMS: PieceItemConfig[] = [
 
   // Stairs
   {
-    type: BuildingPieceType.WOOD_STAIRS_2X2,
-    category: PieceCategory.STAIRS,
-    slot: 1,
-    icon: <TrendingUp className="w-5 h-5" />,
-    dimBadge: '2×4 м · ↑ 2 м',
-  },
-  {
     type: BuildingPieceType.WOOD_STAIRS_2X1,
     category: PieceCategory.STAIRS,
-    slot: 2,
+    slot: 1,
     icon: <TrendingUp className="w-5 h-5" />,
     dimBadge: '2×2 м · ↑ 1 м',
   },
   {
     type: BuildingPieceType.WOOD_STAIRS_2X3,
     category: PieceCategory.STAIRS,
-    slot: 3,
+    slot: 2,
     icon: <TrendingUp className="w-5 h-5" />,
     dimBadge: '2×4 м · ↑ 3 м',
   },
@@ -394,23 +387,16 @@ const PIECE_ITEMS: PieceItemConfig[] = [
     dimBadge: '1х1м (Білий)',
   },
   {
-    type: BuildingPieceType.WOOD_STAIR_RAILING_2X2,
-    category: PieceCategory.RAILINGS,
-    slot: 4,
-    icon: <TrendingUp className="w-5 h-5" />,
-    dimBadge: '↑ 2 м',
-  },
-  {
     type: BuildingPieceType.WOOD_STAIR_RAILING_2X1,
     category: PieceCategory.RAILINGS,
-    slot: 5,
+    slot: 4,
     icon: <TrendingUp className="w-5 h-5" />,
     dimBadge: '↑ 1 м',
   },
   {
     type: BuildingPieceType.WOOD_STAIR_RAILING_2X3,
     category: PieceCategory.RAILINGS,
-    slot: 6,
+    slot: 5,
     icon: <TrendingUp className="w-5 h-5" />,
     dimBadge: '↑ 3 м',
   },

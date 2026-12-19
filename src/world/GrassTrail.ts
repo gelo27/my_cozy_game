@@ -21,7 +21,7 @@ export const TRAIL_SIZE = TRAIL_RES * TRAIL_CELL;
 /** Half the window the shader uses (a cell short of the grid, so the wrap never shows). */
 export const TRAIL_HALF = TRAIL_SIZE * 0.5 - TRAIL_CELL * 2;
 
-const MAX_PUSHERS = 12;
+const MAX_PUSHERS = 12 + 4 * 4; // up to four interpolated stamps per tyre
 
 export class GrassTrail {
   public readonly texture: THREE.DataTexture;

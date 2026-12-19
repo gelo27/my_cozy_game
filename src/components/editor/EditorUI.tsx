@@ -4,7 +4,7 @@ import {
   TreePine, TreeDeciduous, Sprout, Gem, Mountain, Flower2, Circle, Fence, Lamp, Armchair, Box, Wheat, Droplets,
   Flame, Mailbox, Package, MousePointer2, PaintBucket, Brush, Undo2, Redo2, Play, Save, FolderOpen, Download, Upload, Trash2,
   Copy, Crosshair, Activity, Layers, Sun, ArrowUpFromLine, ArrowDownToLine, Waves, Minus, Move3d, Rotate3d, Plus, Car,
-  PawPrint, User, Globe2, Terminal, Bug, Spline, Shell, Leaf, Music, AudioLines, Skull, Fish, X, SprayCan, Eraser, Search, Star, Clock3, Monitor, Construction,
+  PawPrint, User, Globe2, Terminal, Bug, Spline, Shell, Leaf, Music, AudioLines, Skull, Fish, X, SprayCan, Eraser, Search, Star, Clock3, Monitor, Construction, Sparkles,
 } from 'lucide-react';
 import { RiverPanel } from './RiverPanel';
 import { BridgePanel } from './BridgePanel';
@@ -12,6 +12,7 @@ import { MusicPanel } from './MusicPanel';
 import { NpcVoicePanel } from './NpcVoicePanel';
 import { CharacterVoicePanel } from './CharacterVoicePanel';
 import { CavePanel } from './CavePanel';
+import { FireworksPanel } from './FireworksPanel';
 import { ScenePanel } from './ScenePanel';
 import { RenderPanel } from './RenderPanel';
 import { NpcRoutePanel } from './NpcRoutePanel';
@@ -119,6 +120,7 @@ export const EditorUI: React.FC<EditorUIProps> = (props) => {
     { id: 'pondTint', icon: Droplets, label: 'Колір ставка (0)' },
     { id: 'scatter', icon: SprayCan, label: 'Пензель об’єктів (9)' },
     { id: 'bridge', icon: Construction, label: 'Мости й причали' },
+    { id: 'fireworks', icon: Sparkles, label: 'Феєрверки' },
   ];
   const tabs: { id: Tab; icon: React.ElementType; label: string }[] = [
     { id: 'voice', icon: AudioLines, label: 'Репліки NPC' },
@@ -140,6 +142,7 @@ export const EditorUI: React.FC<EditorUIProps> = (props) => {
       ['atmo', 'Голоси птахів'], ['atmo', 'Вода'], ['water', 'Параметри хвиль'], ['veg', 'Трава'],
       ['veg', 'Дерева'], ['scene', 'Швидкі перевірки'], ['scene', 'Ієрархія сцени'], ['save', 'Пресети середовища'],
       ['render', 'Колір та експозиція'], ['debug', 'Продуктивність'], ['debug', 'Сценарії перевірки'], ['debug', 'Голоси NPC'],
+      ['debug', 'Автомобіль · Колір кузова'],
     ].map(([tabId, label]) => ({ key: `section:${tabId}:${label}`, label, icon: Search })),
   ];
   const selectNav = (key: string) => {
@@ -212,6 +215,16 @@ export const EditorUI: React.FC<EditorUIProps> = (props) => {
           <Save className="w-4 h-4" />
         </button>
         <div className="w-px h-5 bg-white/10 mx-1" />
+        <button
+          className={`${btn} w-8 h-8 bg-emerald-600/25 hover:bg-emerald-600/50 text-emerald-300`}
+          onClick={() => {
+            if (engine.playFromEditorCamera() === 'offIsland') props.notify('Камера поза островом — гравця сюди не поставити', 'warn');
+          }}
+          title="Перемістити гравця під камеру й грати"
+          aria-label="Перемістити гравця під камеру й грати"
+        >
+          <Crosshair className="w-4 h-4" />
+        </button>
         <button className={`${btn} gap-1.5 px-3 h-8 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold`} onClick={() => engine.setMode('play')} title="Повернутися до гри (F1)">
           <Play className="w-3.5 h-3.5 fill-white" /> Грати
         </button>
@@ -387,6 +400,7 @@ const ToolPanel: React.FC<{ engine: GameEngine; rerender(): void }> = ({ engine,
   if (s.tool === 'river') return <RiverPanel engine={engine} />;
   if (s.tool === 'bridge') return <BridgePanel engine={engine} />;
   if (s.tool === 'cave') return <CavePanel engine={engine} />;
+  if (s.tool === 'fireworks') return <FireworksPanel editor={editor} />;
   if (s.tool === 'enemy') return <EnemyPanel engine={engine} />;
   if (s.tool === 'scatter') return <ScatterPanel engine={engine} />;
 
@@ -2086,6 +2100,11 @@ const DebugTab: React.FC<EditorUIProps> = ({ engine, stats, isWireframe, onToggl
   }, [currentFrameMs]);
   const w = engine.world!;
   const playerModel = w.character.model;
+  const carModel = w.vehicle.model;
+  const repaintCar = (color: string) => {
+    carModel.setBodyColor(color);
+    force((value) => value + 1);
+  };
   const [clothingLoading, setClothingLoading] = useState(false);
   const [hairLoading, setHairLoading] = useState(false);
   const changeClothing = async (id: CharacterClothingId | null) => {
@@ -2150,7 +2169,7 @@ const DebugTab: React.FC<EditorUIProps> = ({ engine, stats, isWireframe, onToggl
             disabled={clothingLoading}
             onChange={(event) => void changeClothing((event.currentTarget.value || null) as CharacterClothingId | null)}
           >
-            <option value="">Оригінальний</option>
+            <option value="">Без одягу</option>
             {CHARACTER_CLOTHING.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
           </select>
         </label>
@@ -2160,13 +2179,28 @@ const DebugTab: React.FC<EditorUIProps> = ({ engine, stats, isWireframe, onToggl
             type="color"
             className="h-7 w-12 rounded bg-zinc-800 disabled:opacity-40"
             value={playerModel.skinColor}
-            disabled={!playerModel.clothing}
             onChange={(event) => {
               playerModel.setSkinColor(event.currentTarget.value);
               force((value) => value + 1);
             }}
           />
         </label>
+      </Section>
+      <Section title="Автомобіль · Колір кузова">
+        <label className="flex items-center justify-between gap-2 text-zinc-300">
+          Фарба кузова
+          <span className="ml-auto font-mono text-zinc-400">{carModel.bodyColor.toUpperCase()}</span>
+          <input
+            type="color"
+            className="h-7 w-12 cursor-pointer rounded bg-zinc-800"
+            value={carModel.bodyColor}
+            onChange={(event) => repaintCar(event.currentTarget.value)}
+          />
+        </label>
+        <button type="button" className={chip(false)} disabled={carModel.bodyColor === carModel.factoryColor}
+          onClick={() => repaintCar(carModel.factoryColor)}>
+          Повернути заводський синій
+        </button>
       </Section>
       <Section title="Продуктивність">
         {stats ? (

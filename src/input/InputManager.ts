@@ -50,45 +50,47 @@ export interface MovementInput {
   keys?: Record<string, boolean>;
 }
 
+const IDLE_MOVEMENT: MovementInput = {
+  forward: 0,
+  right: 0,
+  jump: false,
+  jumpJustPressed: false,
+  sprint: false,
+  crouch: false,
+  dash: false,
+  reset: false,
+  interact: false,
+  interactJustPressed: false,
+  weapon1JustPressed: false,
+  weapon2JustPressed: false,
+  weapon3JustPressed: false,
+  weapon4JustPressed: false,
+  weapon5JustPressed: false,
+  weapon6JustPressed: false,
+  weapon7JustPressed: false,
+  weapon8JustPressed: false,
+  weapon9JustPressed: false,
+  reload: false,
+  reloadJustPressed: false,
+  aim: false,
+  shoot: false,
+  shootJustPressed: false,
+  buildToggleJustPressed: false,
+  buildRotateJustPressed: false,
+  buildSnapToggleJustPressed: false,
+  buildDemolishJustPressed: false,
+  buildPlaceJustPressed: false,
+  paintToggleJustPressed: false,
+  terrainToggleJustPressed: false,
+  inventoryToggleJustPressed: false,
+  lockOnJustPressed: false,
+  mouseNDC: new THREE.Vector2(0, 0),
+  isPointerLocked: false,
+  isDragging: false,
+};
+
 export class InputManager {
-  public movement: MovementInput = {
-    forward: 0,
-    right: 0,
-    jump: false,
-    jumpJustPressed: false,
-    sprint: false,
-    crouch: false,
-    dash: false,
-    reset: false,
-    interact: false,
-    interactJustPressed: false,
-    weapon1JustPressed: false,
-    weapon2JustPressed: false,
-    weapon3JustPressed: false,
-    weapon4JustPressed: false,
-    weapon5JustPressed: false,
-    weapon6JustPressed: false,
-    weapon7JustPressed: false,
-    weapon8JustPressed: false,
-    weapon9JustPressed: false,
-    reload: false,
-    reloadJustPressed: false,
-    aim: false,
-    shoot: false,
-    shootJustPressed: false,
-    buildToggleJustPressed: false,
-    buildRotateJustPressed: false,
-    buildSnapToggleJustPressed: false,
-    buildDemolishJustPressed: false,
-    buildPlaceJustPressed: false,
-    paintToggleJustPressed: false,
-    terrainToggleJustPressed: false,
-    inventoryToggleJustPressed: false,
-    lockOnJustPressed: false,
-    mouseNDC: new THREE.Vector2(0, 0),
-    isPointerLocked: false,
-    isDragging: false,
-  };
+  public movement: MovementInput = { ...IDLE_MOVEMENT };
 
   public mouseDelta = new THREE.Vector2();
   public mouseScroll: number = 0;
@@ -481,7 +483,7 @@ export class InputManager {
     }
   }
 
-  public update(): void {
+  public update(gameplayInputBlocked = false): void {
     // Keyboard axes
     let forward = 0;
     let right = 0;
@@ -538,7 +540,7 @@ export class InputManager {
     const terrainToggleJustPressed = (!!this.keys['KeyT'] && !this.previousKeys['KeyT']);
     const buildSelectSlot = this.touchState.buildSelectSlot;
 
-    this.movement = {
+    this.movement = gameplayInputBlocked ? { ...IDLE_MOVEMENT } : {
       forward,
       right,
       jump: jumpDown,

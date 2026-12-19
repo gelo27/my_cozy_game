@@ -27,6 +27,7 @@ import { WorldMap } from './components/game/WorldMap';
 import { MapMarkerHUD } from './components/game/MapMarkerHUD';
 import { SavingBadge } from './components/game/SavingBadge';
 import { PauseMenu } from './components/game/PauseMenu';
+import { VehicleMenu } from './components/game/VehicleMenu';
 import { EditorUI } from './components/editor/EditorUI';
 import { useLang, dataName, t } from './i18n/i18n';
 import { isPreciousOreItem } from './inventory/types/InventoryTypes';
@@ -50,6 +51,7 @@ export default function App() {
   const [isWireframe, setIsWireframe] = useState(false);
   const [isInventoryOpen, setIsInventoryOpen] = useState(false);
   const [isMapOpen, setIsMapOpen] = useState(false);
+  const [isVehicleMenuOpen, setIsVehicleMenuOpen] = useState(false);
   const [showConsole, setShowConsole] = useState(false);
   const [showCharacterInspector, setShowCharacterInspector] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
@@ -74,6 +76,7 @@ export default function App() {
   // Open state of the App-side screens, kept in refs too: UiScreens asks for them synchronously
   const inventoryOpenRef = useRef(false);
   const mapOpenRef = useRef(false);
+  const vehicleMenuOpenRef = useRef(false);
 
   /**
    * `undefined` toggles the backpack; the input manager unlocks the cursor while it is open. Opening
@@ -121,11 +124,23 @@ export default function App() {
     engineRef.current?.input.setInventoryMode(next);
   };
 
+  const handleToggleVehicleMenu = (open?: boolean) => {
+    const engine = engineRef.current;
+    const next = open ?? !vehicleMenuOpenRef.current;
+    if (!engine || next === vehicleMenuOpenRef.current) return;
+    if (next && (!engine.canCallVehicle() || uiScreens.current !== null || !uiScreens.request('vehicles'))) return;
+    vehicleMenuOpenRef.current = next;
+    setIsVehicleMenuOpen(next);
+    engine.input.setInventoryMode(next);
+    engine.world?.inventoryManager.setOpen(next);
+  };
+
   // The App-side screens in UiScreens (the engine registers build, paint, panels and the editor)
   useEffect(() => {
     const off = [
       uiScreens.register('inventory', { isOpen: () => inventoryOpenRef.current, close: () => handleToggleInventory(false) }),
       uiScreens.register('map', { isOpen: () => mapOpenRef.current, close: () => handleToggleMap(false) }),
+      uiScreens.register('vehicles', { isOpen: () => vehicleMenuOpenRef.current, close: () => handleToggleVehicleMenu(false) }),
       uiScreens.register('pause', { isOpen: () => !!engineRef.current?.isPaused, close: () => setPaused(false) }),
     ];
     return () => off.forEach((f) => f());
@@ -163,6 +178,7 @@ export default function App() {
       onWireframeToggled: setIsWireframe,
       onInventoryHotkey: handleToggleInventory,
       onMapHotkey: handleToggleMap,
+      onVehicleMenuHotkey: handleToggleVehicleMenu,
       onPauseHotkey: handlePauseHotkey,
       onGameplayHud: setHud,
       onNotify: (text, type) => notify(text, type),
@@ -198,7 +214,7 @@ export default function App() {
   // Panels free the mouse cursor like the backpack does
   const panelOpen = !!hud?.panel;
   useEffect(() => {
-    engine?.input.setInventoryMode(panelOpen || isInventoryOpen);
+    engine?.input.setInventoryMode(panelOpen || isInventoryOpen || vehicleMenuOpenRef.current);
   }, [panelOpen]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const isEditor = mode === 'editor';
@@ -256,7 +272,7 @@ export default function App() {
                   onToggleBuild={building.toggleBuildMode}
                   onOpenEditor={() => engine!.setMode('editor')}
                   onOpenMap={() => handleToggleMap()}
-                  onCallMoped={() => engine!.callMoped()}
+                  onOpenVehicles={() => handleToggleVehicleMenu()}
                   onPause={() => setPaused(true)}
                   onOpenWorkers={world.gameplay.workers ? () => world.gameplay.openPanel(world.gameplay.panel === 'workers' ? null : 'workers') : undefined}
                   onAction={(a) => world.gameplay.runAction(a)}
@@ -327,6 +343,14 @@ export default function App() {
 
                 {!isBuildingUI && hud && !hud.inCave && <SavingBadge />}
                 {isMapOpen && <WorldMap world={world} heading={engine!.getHeading} onClose={() => handleToggleMap(false)} />}
+                {isVehicleMenuOpen && (
+                  <VehicleMenu
+                    onChoose={(choice) => {
+                      if (engine?.callVehicle(choice)) handleToggleVehicleMenu(false);
+                    }}
+                    onClose={() => handleToggleVehicleMenu(false)}
+                  />
+                )}
 
                 {isPaused && (
                   <PauseMenu

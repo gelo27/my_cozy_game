@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { PhysicsWorld, NPC_GHOST_COLLIDERS } from '../physics/PhysicsWorld';
 import { CharacterModel } from '../character/CharacterModel';
+import { appearanceSeed, residentAppearance } from '../character/CharacterAppearance';
 import { CHARACTER_CONFIG, COLLISION_GROUPS, WATER_PHYSICS_CONFIG } from '../config/constants';
 import { GridNavigator, NavDoor, PathPoint } from '../navigation/GridNavigator';
 import { emitWaterRipple } from '../scene/WaterDetails';
@@ -107,6 +108,12 @@ export class NPCAgent {
   /** Walking speed the animation sees: smoothed, so a one-frame snag doesn't flick it to idle. */
   private animSpeed = 0;
 
+  /** Dresses the model in the layered look (skin, clothing atlas, hairstyle) chosen by seed. */
+  protected applyAppearance(seed: number, feminine = false): void {
+    void this.model.setAppearance(residentAppearance(seed, feminine))
+      .catch((error) => console.warn(`[NPC] ${this.name}: appearance failed:`, error));
+  }
+
   protected static readonly _v = new THREE.Vector3();
   private static readonly _feet = new THREE.Vector3();
   private static readonly _dir = new THREE.Vector3();
@@ -125,6 +132,7 @@ export class NPCAgent {
   ) {
     this.name = name;
     this.model = new CharacterModel(color);
+    this.applyAppearance(appearanceSeed(name));
     scene.add(this.model.group);
     this.model.onFootstep = (intensity) => NPCAgent.onFootstep?.(intensity, this);
 

@@ -1397,7 +1397,7 @@ vec3 terrainColor() {
   // View angle terms: only worked out on mud / puddle pixels (everywhere else they stay unused)
   vec3 toEyeT = vec3(0.0, 1.0, 0.0);
   float fresT = 0.0;
-  if (soft > 0.001) {
+  if (earthW > 0.001) {
     toEyeT = normalize(cameraPosition - vTerrWorld);
     fresT = 1.0 - max(dot(toEyeT, normalize(vTerrN)), 0.0);
     fresT *= fresT * fresT;
@@ -1406,7 +1406,7 @@ vec3 terrainColor() {
     if (mtEdge < ${TRAIL_HALF.toFixed(2)}) {
       float pr = texture2D(uSnowTrail, vTerrWorld.xz / ${TRAIL_SIZE.toFixed(1)}).b * smoothstep(${TRAIL_HALF.toFixed(2)}, ${(TRAIL_HALF - 3).toFixed(2)}, mtEdge);
       // Pressed-in hollows: darker, and in the rain they hold a little water that catches the sky
-      float prK = min(1.0, pr * 1.4) * soft;
+      float prK = min(1.0, pr * 1.4) * mix(soft, earthW * (1.0 - rock), 0.55);
       c = mix(c, c * 0.45, prK);
       c += vec3(0.16, 0.19, 0.23) * prK * uRainWet * (0.25 + fresT);
     }

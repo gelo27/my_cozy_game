@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { audioEngine } from './AudioEngine';
+import { CarEngine } from './CarEngine';
 
 /** What the ambience reads from the world each frame. */
 export interface AmbientState {
@@ -31,7 +32,10 @@ export interface AmbientState {
   /** Waterfalls within earshot, each at a fixed spot. */
   falls: { id: string; position: THREE.Vector3; loud: number }[];
   /** Vehicle engine while the player drives it, or null. */
-  engine: { position: THREE.Vector3; speedKmh: number; kind: 'truck' | 'scooter' | 'boat' } | null;
+  engine: ({ position: THREE.Vector3; speedKmh: number } & (
+    | { kind: 'car'; load: number; reverse: boolean }
+    | { kind: 'truck' | 'scooter' | 'boat' }
+  )) | null;
   /**
    * Underground: the daylight end of the nearest way out. The outside world (weather, birds,
    * crickets, thunder) is heard from there, quieter and duller the deeper the listener is.
@@ -131,11 +135,12 @@ interface Crickets {
  * - wind: slow-modulated low noise for storms and snow;
  * - thunder: a delayed rumble from a random direction after each lightning flash;
  * - fire: crackle placed at the nearest fire (a PannerNode, only while within earshot);
- * - engine: a filtered sawtooth at the car whose pitch follows its speed.
+ * - engine: load-sensitive car audio and simpler speed-driven motors for other vehicles.
  * Every loop starts lazily on the first need and only its gain/filter params change per frame.
  */
 export class AmbientAudio {
   private noise: AudioBuffer | null = null;
+  private car: CarEngine | null = null;
   private crackle: AudioBuffer | null = null;
   private rain: { src: AudioBufferSourceNode; filter: BiquadFilterNode; gain: GainNode } | null = null;
   /** When each loop's demand last dropped to ~0 (audio clock), to free loops that stay silent. */
@@ -349,7 +354,20 @@ export class AmbientAudio {
     }
 
     // Engine
-    if (s.engine) {
+    if (s.engine?.kind === 'car') {
+      if (!this.car) {
+        const panner = audioEngine.createPanner(s.engine.position, 4, 40);
+        if (panner) this.car = new CarEngine(ctx, panner, this.getNoise(ctx));
+      }
+      if (this.car) {
+        audioEngine.setPannerPos(this.car.panner, s.engine.position);
+        this.car.update(t, s.engine.speedKmh, s.engine.load, s.engine.reverse);
+      }
+    } else if (this.car) {
+      this.stop(this.car.gain, [this.car.motor, this.car.air], [this.car.panner]);
+      this.car = null;
+    }
+    if (s.engine && s.engine.kind !== 'car') {
       if (!this.engine) this.engine = this.startEngine(ctx, s.engine.position);
       if (this.engine) {
         // A scooter's small two-stroke buzzes about twice as high as the truck

@@ -1,3 +1,4 @@
+import type { PreparedSongPlan } from './SongPlanner';
 import type { NpcSpeechLanguage } from '../../../config/userSettings';
 import { versions, singWords, vocalCaption } from './SongTranslations';
 import { NPC_SONGS, type NpcSongId } from '../npcSongs';
@@ -280,16 +281,33 @@ export function localizedArrangement(id: NpcSongId, language: NpcSpeechLanguage)
   return { ...base, lang, lines: lang === language ? base.lines : base.lines.map(line => vocalCaption(line, language)) };
 }
 
-export function renderStudioSong(id: NpcSongId, language: NpcSpeechLanguage = NPC_SONGS[id].lang): Promise<RenderedStudioVoice | null> {
-  const arrangement = localizedArrangement(id, language);
-  return renderStudioVoice(arrangement.song.text, arrangement.lang, true, arrangement);
+type ScoreIndex = { song: number; lines: number; lang: NpcSpeechLanguage; backing?: number };
+type ScoreLibrary = { scores: Record<NpcSongId, Record<NpcSpeechLanguage, ScoreIndex>>; pool: unknown[] };
+
+export async function renderStudioSong(id: NpcSongId, language: NpcSpeechLanguage = NPC_SONGS[id].lang,
+  signal?: AbortSignal): Promise<RenderedStudioVoice | null> {
+  const [data, { planSongInWorker }] = await Promise.all([
+    import('../npcSongScores.json'), import('./SongPlannerClient'),
+  ]);
+  if (signal?.aborted) return null;
+  const { scores, pool } = data.default as unknown as ScoreLibrary;
+  const entry = scores[id]?.[language];
+  if (!entry) return null;
+  const song = pool[entry.song] as ParsedSong;
+  const lines = pool[entry.lines] as string[];
+  const backing = entry.backing === undefined ? undefined : pool[entry.backing] as ParsedSong[];
+  const prepared = await planSongInWorker({ song, lang: entry.lang, backing }, signal);
+  if (signal?.aborted) return null;
+  const mix = id === 'uk_tin' ? mixChyiaTin : id === 'uk_kyshenia' ? mixKyshenia : undefined;
+  return renderStudioVoice(song.text, entry.lang, true, { song, lines, backing, mix, prepared, signal });
 }
 
 export async function renderStudioVoice(
   text: string, lang: NpcSpeechLanguage, chipmunk: boolean,
-  { song, intent, intonation, prosody, dialogue, character = dialogue?.character, mix, lines, backing }: {
+  { song, intent, intonation, prosody, dialogue, character = dialogue?.character, mix, lines, backing, prepared, signal }: {
     character?: CharacterVoice;
     backing?: ParsedSong[];
+    prepared?: PreparedSongPlan; signal?: AbortSignal;
     song?: ParsedSong; intent?: IntentKey; intonation?: number; prosody?: SpeechProsody; dialogue?: DialogueDelivery;
     mix?: (ctx: OfflineAudioContext, vocal: AudioNode, output: AudioNode, start: number) => void;
     lines?: readonly string[];
@@ -297,7 +315,7 @@ export async function renderStudioVoice(
 ): Promise<RenderedStudioVoice | null> {
   const basePitch = (chipmunk ? 278 : 154) * 2 ** ((dialogue?.pitch ?? character?.pitch ?? 0) / 12);
   const timbre = (chipmunk ? 1.24 : 1) * (character?.resonance ?? 1);
-  const plan = planUtterance(text, {
+  const plan = prepared?.lead ?? planUtterance(text, {
     basePitch, timbre, speed: dialogue?.speed ?? character?.pace ?? 1, expressiveness: chipmunk ? 1.35 : 1, robotMode: false, chipmunkMode: chipmunk,
     oqBase: character?.oqBase ?? 0.58, breathiness: character?.breathiness ?? 1, nasalBias: 0,
   }, { lang, song, intent: dialogue?.intent ?? intent,
@@ -342,13 +360,15 @@ export async function renderStudioVoice(
   if (song?.style === 'whistled') scheduleWhistle(ctx, highPass, plan);
   scheduleVoice(ctx, highPass, plan, timbre, chipmunk, character?.oqBase);
   const backingParts: BackingPerformance[] = [];
-  backing?.forEach((part, i) => {
+  for (const [i, part] of (backing ?? []).entries()) {
+    if (prepared) await new Promise<void>(resolve => setTimeout(resolve, 0));
+    if (signal?.aborted) return null;
     const tone = timbre * (i === 0 ? 0.97 : 0.93);
-    const harmony = planUtterance(part.text, {
+    const harmony = prepared?.parts?.[i] ?? planUtterance(part.text, {
       basePitch: basePitch * (i === 0 ? 0.94 : 0.82), timbre: tone, speed: 1, expressiveness: 0.9,
       robotMode: false, chipmunkMode: chipmunk, oqBase: 0.61, breathiness: 1, nasalBias: 0,
     }, { lang, song: part });
-    if (harmony.empty) return;
+    if (harmony.empty) continue;
     if (part.style === 'oiia') shapeOiia(harmony);
     const level = ctx.createGain();
     level.gain.value = i === 0 ? 0.72 : 0.64;
@@ -362,7 +382,7 @@ export async function renderStudioVoice(
     });
     level.connect(offset).connect(highPass);
     scheduleVoice(ctx, level, harmony, tone, chipmunk);
-  });
+  }
   // Each sung line is separated by a rest. Use the actual phoneme clock for captions.
   const cues: LyricCue[] = [];
   if (lines) {
@@ -377,7 +397,9 @@ export async function renderStudioVoice(
     }
     if (start !== undefined) cues.push({ start, end: plan.segs.at(-1)!.t1, text: lines[cues.length] });
   }
+  if (signal?.aborted) return null;
   const buffer = await ctx.startRendering();
+  if (signal?.aborted) return null;
   const last = plan.segs.at(-1);
   return { buffer, speechEnd: last?.type === 'pause' ? last.t0 : last?.t1,
     backingParts: backing ? backingParts : undefined,

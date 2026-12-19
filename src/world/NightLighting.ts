@@ -9,6 +9,7 @@ import { injectWaterline } from '../scene/WaterDetails';
 import { CLOUD_SHADOW_BEGIN, CLOUD_SHADOW_END, CLOUD_SHADOW_GLSL, cloudShadowUniforms } from './CloudShadows';
 import { injectInteriorShade, type InteriorLighting, type InteriorRoom } from './InteriorLighting';
 import { GROUND_LIGHT_GLSL, GroundLightBaker, groundLightUniforms, type BakedLamp, type WindowSpill } from './GroundLight';
+import type { FireworkFlash } from '../particles/Fireworks';
 
 /**
  * Cheap night lighting for mobile-friendly scenes.
@@ -91,6 +92,12 @@ export const nightLightUniforms = {
   uFakeLightPos: { value: Array.from({ length: MAX_FAKE_LIGHTS }, () => new THREE.Vector4()) },
   uFakeLightColor: { value: Array.from({ length: MAX_FAKE_LIGHTS }, () => new THREE.Color(0, 0, 0)) },
   uFakeLightCount: { value: 0 },
+  /** Headlights occupy the final slots and share a view-space beam direction. */
+  uFakeLightHeadlightStart: { value: MAX_FAKE_LIGHTS },
+  uFakeLightHeadlightDir: { value: new THREE.Vector3() },
+  /** Moving beams use a world-space XZ bound instead of rewriting the static light grid. */
+  uFakeLightHeadlightArea: { value: new THREE.Vector4() },
+  uFakeLightHeadlightMask: { value: 0 },
   /** Room box of each light in WORLD space: xyz = min, w = 1 when the light has a box. */
   uFakeLightBoxMin: { value: Array.from({ length: MAX_FAKE_LIGHTS }, () => new THREE.Vector4()) },
   uFakeLightBoxMax: { value: Array.from({ length: MAX_FAKE_LIGHTS }, () => new THREE.Vector3()) },
@@ -114,11 +121,28 @@ export const nightLightUniforms = {
 export const FAKE_LIGHT_MASK_GLSL = `
       uniform sampler2D uFakeLightGrid;
       uniform int uFakeLightAlways;
+      uniform vec4 uFakeLightHeadlightArea;
+      uniform int uFakeLightHeadlightMask;
       uint fakeLightMask(vec3 wp) {
         vec2 g = (wp.xz - ${FAKE_GRID_MIN.toFixed(1)}) * ${(1 / FAKE_GRID_CELL).toFixed(4)};
         if (g.x < 0.0 || g.y < 0.0 || g.x >= ${FAKE_GRID_N.toFixed(1)} || g.y >= ${FAKE_GRID_N.toFixed(1)}) return 0xFFFFFFFFu;
         uvec4 m = uvec4(texelFetch(uFakeLightGrid, ivec2(g), 0) * 255.0 + 0.5);
-        return (m.r | (m.g << 8) | (m.b << 16) | (m.a << 24)) | uint(uFakeLightAlways);
+        uint mask = (m.r | (m.g << 8) | (m.b << 16) | (m.a << 24)) | uint(uFakeLightAlways);
+        if (uFakeLightHeadlightMask != 0) {
+          mask &= ~uint(uFakeLightHeadlightMask);
+          if (all(greaterThanEqual(wp.xz, uFakeLightHeadlightArea.xy)) &&
+              all(lessThanEqual(wp.xz, uFakeLightHeadlightArea.zw))) mask |= uint(uFakeLightHeadlightMask);
+        }
+        return mask;
+      }`;
+
+export const FAKE_HEADLIGHT_GLSL = `
+      uniform int uFakeLightHeadlightStart;
+      uniform vec3 uFakeLightHeadlightDir;
+      float fakeHeadlightCone(int slot, vec3 toLight, float distanceSq) {
+        if (slot < uFakeLightHeadlightStart) return 1.0;
+        float alignment = dot(-toLight * inversesqrt(max(distanceSq, 1e-4)), uFakeLightHeadlightDir);
+        return smoothstep(0.82, 0.96, alignment);
       }`;
 
 /**
@@ -199,6 +223,7 @@ const LIGHT_DECL = `
       uniform bool uBuildingNightBakeReady;
       #endif
       ${FAKE_LIGHT_MASK_GLSL}
+      ${FAKE_HEADLIGHT_GLSL}
       #ifdef FAKE_LIGHT_GROUND
       uniform int uFakeLightBaked;
       ${GROUND_LIGHT_GLSL}
@@ -242,7 +267,8 @@ const LIGHT_DECL = `
           float d2 = dot(toLight, toLight);
           if (d2 >= r * r) continue; // out of range: skip the rest
           float att = 1.0 - d2 / (r * r);
-          att *= att;
+          att *= att * fakeHeadlightCone(i, toLight, d2);
+          if (att <= 0.0) continue;
           #ifdef FAKE_LIGHT_WINDOW
           if (throughWindow) {
             // A street lamp must be beyond the outside wall face. Fade grazing light
@@ -437,9 +463,17 @@ interface LightSource {
 
 export type RoofGarlandLight = Pick<LightSource, 'pos' | 'range' | 'color'> & { roofId: string };
 
+export interface MovingHeadlights {
+  origins: readonly [THREE.Vector3, THREE.Vector3];
+  direction: THREE.Vector3;
+  strength: number;
+}
+
 const LAMP_COLOR = new THREE.Color(1.0, 0.72, 0.38).multiplyScalar(1.7);
 const FIRE_COLOR = new THREE.Color(1.0, 0.48, 0.18).multiplyScalar(2.1);
 const PLAYER_COLOR = new THREE.Color(1.0, 0.78, 0.55).multiplyScalar(0.45);
+const HEADLIGHT_COLOR = new THREE.Color(1.0, 0.86, 0.65).multiplyScalar(1.8);
+const HEADLIGHT_RANGE = 14;
 const MAX_HALOS = 96;
 const MAX_GARLAND_LIGHTS = isMobileDevice() ? 3 : 6;
 const MAX_GARLAND_LIGHTS_PER_GROUP = isMobileDevice() ? 2 : 4;
@@ -512,7 +546,7 @@ export class NightLighting {
     scene: THREE.Scene,
     private readonly props: PropSystem,
     private readonly weather: WeatherSystem,
-    private readonly bulbMaterials: { lamp: THREE.MeshBasicMaterial; fire: THREE.MeshBasicMaterial },
+    private readonly bulbMaterials: { lamp: THREE.MeshLambertMaterial; fire: THREE.MeshBasicMaterial },
     private readonly onDayLightSwitch?: (on: boolean) => void,
   ) {
     const geo = new THREE.BufferGeometry();
@@ -648,15 +682,16 @@ export class NightLighting {
   /**
    * Call after the camera has moved for this frame (light positions are sent in its view space).
    */
-  public update(dt: number, camera: THREE.Camera, playerPos: THREE.Vector3 | null, interiors: InteriorLighting): void {
+  public update(dt: number, camera: THREE.Camera, playerPos: THREE.Vector3 | null, interiors: InteriorLighting,
+    flash: FireworkFlash | null = null, headlights: MovingHeadlights | null = null): void {
     this.time += dt;
     const night = Math.max(this.weather.nightFactor, this.forcedDark);
 
     // Bulbs: dim warm glass by day, bright at night
-    this.bulbMaterials.lamp.color.setRGB(0.78 + 0.22 * night, 0.72 + 0.2 * night, 0.55 + 0.1 * night);
+    this.bulbMaterials.lamp.emissiveIntensity = night;
     const fireFlicker = 0.85 + 0.15 * Math.sin(this.time * 17) * Math.sin(this.time * 7.3);
     this.bulbMaterials.fire.color.setRGB(1, 0.5 + 0.12 * fireFlicker, 0.16);
-    for (const m of this.glowBulbs) m.color.copy(this.bulbMaterials.lamp.color);
+    for (const m of this.glowBulbs) m.color.setRGB(0.78 + 0.22 * night, 0.72 + 0.2 * night, 0.55 + 0.1 * night);
     for (const m of this.glowShades) m.emissive.setRGB(0.3 * night, 0.22 * night, 0.11 * night);
 
     let rebuild = false;
@@ -695,8 +730,10 @@ export class NightLighting {
     this.halos.visible = night > 0.02;
 
     const u = nightLightUniforms;
+    u.uFakeLightHeadlightStart.value = MAX_FAKE_LIGHTS;
+    u.uFakeLightHeadlightMask.value = 0;
     groundLightUniforms.uGroundLightNight.value = night < 0.02 ? 0 : night;
-    if (night < 0.02 && this.daySources.size === 0 && !this.slots.some((slot) => slot.dayWeight > 0)) {
+    if (!flash && night < 0.02 && this.daySources.size === 0 && !this.slots.some((slot) => slot.dayWeight > 0)) {
       u.uFakeLightCount.value = 0;
       this.slots.length = 0;
       this.wanted.length = 0;
@@ -707,7 +744,10 @@ export class NightLighting {
     camera.updateMatrixWorld();
     const view = camera.matrixWorldInverse;
     const cameraPos = this.tmp.setFromMatrixPosition(camera.matrixWorld);
-    const maxFromProps = playerPos ? MAX_FAKE_LIGHTS - 1 : MAX_FAKE_LIGHTS;
+    const activeHeadlights = headlights && headlights.origins[0].distanceToSquared(cameraPos) < 48 * 48
+      ? headlights : null;
+    const reservedHeadlights = activeHeadlights ? activeHeadlights.origins.length : 0;
+    const maxFromProps = MAX_FAKE_LIGHTS - (playerPos ? 1 : 0) - reservedHeadlights;
 
     // Wanted: the nearest sources whose light sphere touches the view frustum (lights behind the
     // camera would waste a slot), a few times per second
@@ -785,8 +825,10 @@ export class NightLighting {
     let baked = 0;
     let buildingBake = 0;
     let windowSources = 0;
+    let always = 0;
     const v = this.viewPos;
     for (const { s, w, dayWeight } of this.slots) {
+      if (n >= maxFromProps - (flash ? 1 : 0)) break;
       if (s.facade) windowSources |= 1 << n;
       if (s.baked && this.ground) baked |= 1 << n;
       if (s.pineGarland) this.props.pineGarlands.sampleLight(s.pineGarland, s.color);
@@ -802,20 +844,47 @@ export class NightLighting {
       } else u.uFakeLightBoxMin.value[n].w = 0;
       n++;
     }
+    if (flash) {
+      v.copy(flash.position).applyMatrix4(view);
+      u.uFakeLightPos.value[n].set(v.x, v.y, v.z, flash.range);
+      u.uFakeLightColor.value[n].copy(flash.color).multiplyScalar(flash.intensity * (0.27 + night * 0.73));
+      u.uFakeLightBoxMin.value[n].w = 0;
+      always |= 1 << n;
+      n++;
+    }
     if (this.playerLantern && playerPos && n < MAX_FAKE_LIGHTS) {
       // Soft lantern glow around the player so the night stays playable away from lamps
       v.set(playerPos.x, playerPos.y + 1.4, playerPos.z).applyMatrix4(view);
       u.uFakeLightPos.value[n].set(v.x, v.y, v.z, 5.5 + this.forcedDark * 3.5);
       u.uFakeLightColor.value[n].copy(PLAYER_COLOR).multiplyScalar(night);
       u.uFakeLightBoxMin.value[n].w = 0;
+      always |= 1 << n;
       n++;
+    }
+    if (activeHeadlights) {
+      u.uFakeLightHeadlightStart.value = n;
+      u.uFakeLightHeadlightDir.value.copy(activeHeadlights.direction).transformDirection(view);
+      const [left, right] = activeHeadlights.origins;
+      const boundsRange = HEADLIGHT_RANGE * 1.2; // Precipitation sees a slightly wider pool.
+      u.uFakeLightHeadlightArea.value.set(
+        Math.min(left.x, right.x) - boundsRange, Math.min(left.z, right.z) - boundsRange,
+        Math.max(left.x, right.x) + boundsRange, Math.max(left.z, right.z) + boundsRange,
+      );
+      u.uFakeLightHeadlightMask.value = 3 << n;
+      for (const origin of activeHeadlights.origins) {
+        v.copy(origin).applyMatrix4(view);
+        u.uFakeLightPos.value[n].set(v.x, v.y, v.z, HEADLIGHT_RANGE);
+        u.uFakeLightColor.value[n].copy(HEADLIGHT_COLOR).multiplyScalar(activeHeadlights.strength);
+        u.uFakeLightBoxMin.value[n].w = 0;
+        n++;
+      }
     }
     u.uFakeLightCount.value = n;
     u.uFakeLightBaked.value = baked;
     u.uFakeLightBuildingBake.value = buildingBake;
     u.uFakeLightWindowSources.value = windowSources;
-    // The player lantern (after the prop slots) lights wherever the player goes: not in the grid
-    u.uFakeLightAlways.value = n > this.slots.length ? 1 << this.slots.length : 0;
+    // Flashes and the player lantern bypass grid updates and still test their range.
+    u.uFakeLightAlways.value = always;
     this.updateGrid();
   }
 

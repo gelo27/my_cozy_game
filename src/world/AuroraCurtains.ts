@@ -1,105 +1,96 @@
 import * as THREE from 'three';
 
-export const AURORA_VIEW_SPAN = 2.15;
-export const AURORA_MOBILE_ROWS = 3;
-export const AURORA_ROWS = AURORA_MOBILE_ROWS * 2;
-const SIZE = 384;
-const FEATHER = 0.078;
-const STEPS = 64;
-
-interface Point {
-  angle: number;
-  depth: number;
-  distance: number;
-}
+// Coordinates on the plane one unit in front of the viewer facing the aurora.
+export const AURORA_VIEW_SPAN = 1.6;
+export const AURORA_HEIGHT = 1.6;
+const WIDTH = 384;
+const HEIGHT = 192;
+type Fold = [x: number, base: number, thickness: number, brightness: number];
 
 let texture: THREE.DataTexture | undefined;
 let bakedSeed = -1;
 
-function generateBranches(seed: number) {
-  let state = (Math.imul(seed, 0x9e3779b9) ^ 0x1e3779b9) >>> 0;
-  const random = () => {
+function curtains(seed: number): Fold[][] {
+  let state = seed;
+  const jitter = () => {
     state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    return state / 0x100000000;
+    return seed === 0 ? 0 : state / 0x80000000 - 1;
   };
-  const mirror = random() < 0.5 || seed === 0 ? -1 : 1;
-  const turn = 0.31 + random() * 0.44;
-  const curl = 0.36 + random() * 0.31;
-  return [0, 1].flatMap((index) => {
-    // The companion follows the same sweep, with a staggered turn and elevation.
-    const offset = index * 0.29 + (random() - 0.5) * 0.14;
-    const anchors = [-2.02 + index * 0.24, turn + offset,
-      turn - curl + offset, 1.36 + random() * 0.53];
-    const near = 1.35 + index * 0.10 + random() * 0.18;
-    const far = 7.3 + index * 0.35 + random() * 1.5;
-    const depthPower = 0.96 + random() * 0.38;
-    const altitude = 0.95 + index * 0.86 + random() * 0.12;
-    const phase = random() * Math.PI * 2;
-    const rows: Point[][] = [];
-    let previous: Point | undefined;
-    let length = 0;
-
-    // Each row is monotone in azimuth. At a turn, both rows meet at the
-    // same distance and tangent, then return separate hits along the same ray.
-    for (let branch = 0; branch < AURORA_MOBILE_ROWS; branch++) {
-      const row: Point[] = [];
-      for (let step = 0; step <= STEPS; step++) {
-        const t = step / STEPS;
-        const progress = (branch + t) / AURORA_MOBILE_ROWS;
-        const ease = THREE.MathUtils.smoothstep(t, 0, 1);
-        const angle = mirror * THREE.MathUtils.lerp(anchors[branch], anchors[branch + 1], ease);
-        const depth = THREE.MathUtils.lerp(near, far, progress ** depthPower);
-        if (previous) {
-          length += Math.hypot(angle * depth - previous.angle * previous.depth, depth - previous.depth);
-        }
-        previous = { angle, depth, distance: length };
-        row.push(previous);
-      }
-      rows.push(row[0].angle < row[STEPS].angle ? row : row.reverse());
+  const mirror = jitter() < 0 ? -1 : 1;
+  // Follow each ribbon from its distant, dim tail through two turns to the foreground.
+  const paths: Fold[][] = [
+    [[-0.59, 0.075, 0.055, 0], [-0.19, 0.17, 0.067, 0.35],
+     [-0.55, 0.34, 0.118, 0.84], [1.36, 1.27, 0.34, 0]],
+    [[-0.12, 0.074, 0.042, 0], [0.16, 0.16, 0.05, 0.26],
+     [-0.025, 0.29, 0.097, 0.85], [0.62, 0.46, 0.155, 0.74],
+     [0.49, 0.36, 0.13, 0.26], [1.32, 0.27, 0.17, 0]],
+  ];
+  for (const path of paths) {
+    const shift = jitter() * 0.11;
+    const scale = 1 + jitter() * 0.22;
+    for (const point of path) {
+      point[0] = mirror * (point[0] + shift + jitter() * 0.05);
+      point[1] *= scale;
+      point[2] *= 1 + jitter() * 0.18;
     }
-    return rows.map((hits) => ({ hits, length, altitude, phase, strength: index === 0 ? 1 : 0.68 }));
-  });
+  }
+  return paths;
+}
+
+function paintSpan(data: Uint8Array, a: Fold, b: Fold) {
+  const dx = WIDTH / (2 * AURORA_VIEW_SPAN);
+  const dy = HEIGHT / AURORA_HEIGHT;
+  // Trace the fold in path order, including its vertical tangent at each turn.
+  // Overlapping elliptical footprints let the light wrap around the outside.
+  const length = Math.hypot((b[0] - a[0]) * dx, (b[1] - a[1]) * dy);
+  const steps = Math.ceil(length / (0.16 * Math.min(a[2], b[2]) * dx));
+  for (let k = 0; k <= steps; k++) {
+    const t = k / steps;
+    const ease = t * t * (3 - 2 * t);
+    const cx = WIDTH / 2 + THREE.MathUtils.lerp(a[0], b[0], ease) * dx - 0.5;
+    const width = THREE.MathUtils.lerp(a[2], b[2], ease);
+    // Sweep farther vertically near the tips of the short curls.
+    const rise = a[3] === 0
+      ? t * t * t
+      : t + (t - ease) * Math.min(1.25, 0.42 / Math.abs(b[0] - a[0]));
+    const cy = (THREE.MathUtils.lerp(a[1], b[1], rise) + 0.37 * width) * dy - 0.5;
+    const gain = 255 * THREE.MathUtils.lerp(a[3], b[3], ease);
+    const rx = width * dx * 0.74;
+    const ry = width * dy;
+    const left = Math.max(0, Math.ceil(cx - rx));
+    const right = Math.min(WIDTH - 1, Math.floor(cx + rx));
+    const bottom = Math.max(0, Math.ceil(cy - ry));
+    const top = Math.min(HEIGHT - 1, Math.floor(cy + 2.6 * ry));
+    for (let y = bottom; y <= top; y++) {
+      const h = (y - cy) / ry;
+      const coreY = h / (h < 0 ? 0.82 : 1.3);
+      const veilY = h / (h < 0 ? 0.82 : 2.6);
+      const brightness = gain * (1 - THREE.MathUtils.smoothstep(y, HEIGHT * 0.8, HEIGHT - 1));
+      for (let x = left; x <= right; x++) {
+        const r = (x - cx) / rx;
+        const veil = 1 - r * r - veilY * veilY;
+        if (veil <= 0) continue;
+        const core = 1 - r * r - coreY * coreY;
+        const i = (y * WIDTH + x) * 2;
+        // Peak intensity stays independent of sample density near the turns.
+        if (core > 0) data[i] = Math.max(data[i], (brightness * core * core + 0.5) | 0);
+        data[i + 1] = Math.max(data[i + 1], (brightness * veil * veil + 0.5) | 0);
+      }
+    }
+  }
 }
 
 export function auroraCurtainLookup(seed: number): THREE.DataTexture {
   if (texture && bakedSeed === seed) return texture;
   if (!texture) {
-    const data = new Uint16Array(SIZE * AURORA_ROWS * 4);
-    texture = new THREE.DataTexture(data, SIZE, AURORA_ROWS, THREE.RGBAFormat, THREE.HalfFloatType);
-    texture.minFilter = THREE.LinearFilter;
-    texture.magFilter = THREE.LinearFilter;
+    texture = new THREE.DataTexture(new Uint8Array(WIDTH * HEIGHT * 2), WIDTH, HEIGHT, THREE.RGFormat);
+    texture.minFilter = texture.magFilter = THREE.LinearFilter;
   }
-  const pixels = texture.image.data as Uint16Array;
+  const pixels = texture.image.data as Uint8Array;
   pixels.fill(0);
-  const rows = generateBranches(seed);
-  const half = THREE.DataUtils.toHalfFloat;
-
-  for (const [row, { hits, length, altitude, phase, strength }] of rows.entries()) {
-    const min = hits[0].angle;
-    const max = hits[hits.length - 1].angle;
-    let segment = 0;
-    for (let i = 0; i < SIZE; i++) {
-      const angle = ((i + 0.5) / SIZE * 2 - 1) * AURORA_VIEW_SPAN;
-      const coverage = 1 - THREE.MathUtils.smoothstep(Math.max(min - angle, angle - max, 0), 0, FEATHER);
-      if (coverage === 0) continue;
-      while (segment < hits.length - 2 && hits[segment + 1].angle < angle) segment++;
-      const a = hits[segment];
-      const b = hits[segment + 1];
-      const t = THREE.MathUtils.clamp((angle - a.angle) / Math.max(1e-6, b.angle - a.angle), 0, 1);
-      // Interpolate the intersection of the ray with the segment in perspective.
-      const inverseDepth = THREE.MathUtils.lerp(1 / a.depth, 1 / b.depth, t);
-      const along = THREE.MathUtils.lerp(a.distance / a.depth, b.distance / b.depth, t) / inverseDepth;
-      const ends = THREE.MathUtils.smoothstep(Math.min(along, length - along), 0, 1.3);
-      const patches = Math.sin(along * 0.52 + phase) + 0.36 * Math.sin(along * 1.1 - phase);
-      const brightness = THREE.MathUtils.lerp(0.72, 1, THREE.MathUtils.smoothstep(patches, -0.7, 0.75));
-      const offset = (row * SIZE + i) * 4;
-      pixels[offset] = half(inverseDepth);
-      pixels[offset + 1] = half(along);
-      pixels[offset + 2] = half(coverage * ends * brightness * strength);
-      pixels[offset + 3] = half(altitude + 0.08 * Math.sin(along * 0.53 + phase));
-    }
+  for (const path of curtains(seed)) {
+    for (let i = 1; i < path.length; i++) paintSpan(pixels, path[i - 1], path[i]);
   }
-
   texture.needsUpdate = true;
   bakedSeed = seed;
   return texture;

@@ -22,7 +22,7 @@ export class PhysicsWorld {
   private disposed = false;
   /** Accumulates render-frame time and advances Rapier only in fixed-size steps. */
   private accumulator = 0;
-  /** Bodies whose render transforms need fixed-step interpolation (currently the player). */
+  /** Bodies whose render positions need fixed-step interpolation. */
   private readonly interpolatedBodies = new Map<number, InterpolatedBodyPose>();
   private currentGravityY: number = PHYSICS_CONFIG.GRAVITY;
   public stepCount = 0;
@@ -162,12 +162,14 @@ export class PhysicsWorld {
         const p = body.translation();
         return out.set(p.x, p.y, p.z);
       }
-      const fixedStep = PHYSICS_CONFIG.FIXED_TIMESTEP;
-      const alpha = THREE.MathUtils.clamp(this.accumulator / fixedStep, 0, 1);
-      return out.copy(state.previousPosition).lerp(state.currentPosition, alpha);
+      return out.copy(state.previousPosition).lerp(state.currentPosition, this.interpolationAlpha);
     } catch {
       return out;
     }
+  }
+
+  public get interpolationAlpha(): number {
+    return THREE.MathUtils.clamp(this.accumulator / PHYSICS_CONFIG.FIXED_TIMESTEP, 0, 1);
   }
 
   /**

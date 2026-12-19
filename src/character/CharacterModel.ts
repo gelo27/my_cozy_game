@@ -11,6 +11,7 @@ import { applyFaceShader, FaceAnimation } from './FaceAnimation';
 import { CharacterHair } from './CharacterHair';
 import { applyClothingShader, CLOTHING_OVERLAY, loadCharacterClothing, type CharacterClothingId } from './CharacterClothing';
 import type { NpcAtlasRegion, NpcRenderPart } from './NpcAppearance';
+import { preloadCharacterAppearance, type CharacterAppearance } from './CharacterAppearance';
 
 export interface AnimationState {
   isGrounded: boolean;
@@ -130,7 +131,8 @@ export class CharacterModel {
   // Custom Model & Materials
   private customModelGroup: THREE.Group;
   private materials: THREE.Material[] = [];
-  private readonly clothingMaterials = new Map<THREE.MeshLambertMaterial, { map: THREE.Texture; color: THREE.Color }>();
+  /** Body materials: skin tone times the model's COLOR_0 shading, with the clothing atlas blended over it. */
+  private readonly clothingMaterials = new Set<THREE.MeshLambertMaterial>();
   private clothingId: CharacterClothingId | null = null;
   private clothingTexture: THREE.Texture | null = null;
   private clothingRequest = 0;
@@ -148,12 +150,21 @@ export class CharacterModel {
 
   public setSkinColor(color: THREE.ColorRepresentation): void {
     this.skinTone.set(color);
-    if (this.clothingTexture) {
-      for (const material of this.clothingMaterials.keys()) material.color.copy(this.skinTone);
-    }
+    for (const material of this.clothingMaterials) material.color.copy(this.skinTone);
   }
 
-  /** Select a shared clothing atlas, or restore the model's original appearance with null. */
+  /** Layered look (skin + clothing atlas + hairstyle): the default for the player and residents. */
+  public setAppearance(appearance: CharacterAppearance): Promise<void> {
+    this.setSkinColor(appearance.skin);
+    this.hair.setColor(appearance.hairColor);
+    this.faceAnimation.lashes = appearance.lashes;
+    return Promise.all([
+      this.setClothing(appearance.clothing),
+      this.hair.setStyle(appearance.hair),
+    ]).then(() => undefined);
+  }
+
+  /** Select a shared clothing atlas; null leaves bare skin. */
   public async setClothing(id: CharacterClothingId | null): Promise<void> {
     const request = ++this.clothingRequest;
     const texture = id === null ? null : await loadCharacterClothing(id);
@@ -164,19 +175,11 @@ export class CharacterModel {
   }
 
   private applyClothingMaterials(): void {
-    for (const [material, original] of this.clothingMaterials) {
-      material.map = this.clothingTexture ?? original.map;
-      material.color.copy(this.clothingTexture ? this.skinTone : original.color);
-      if (this.clothingTexture) {
-        const defines = material.defines ??= {};
-        if (defines[CLOTHING_OVERLAY] === undefined) {
-          defines[CLOTHING_OVERLAY] = 1;
-          material.needsUpdate = true;
-        }
-      } else if (material.defines?.[CLOTHING_OVERLAY] !== undefined) {
-        delete material.defines[CLOTHING_OVERLAY];
-        material.needsUpdate = true;
-      }
+    for (const material of this.clothingMaterials) {
+      // USE_MAP is compiled in, so the program must rebuild when the atlas appears or goes.
+      if (!material.map !== !this.clothingTexture) material.needsUpdate = true;
+      material.map = this.clothingTexture;
+      material.color.copy(this.skinTone);
     }
   }
 
@@ -444,7 +447,8 @@ export class CharacterModel {
     const baseFeetOffset = -(CHARACTER_CONFIG.CAPSULE_HALF_HEIGHT + CHARACTER_CONFIG.CAPSULE_RADIUS);
     cloned.position.set(0, baseFeetOffset - bounds.min.y * modelScale, 0);
 
-    // Swap glTF PBR materials for cheap Lambert ones (keeps texture, vertex colors and tint)
+    // Swap glTF PBR materials for cheap Lambert ones. The model carries no texture: body parts get
+    // skin tone + clothing atlas (setClothing), the cap under head_mesh is the hair (CharacterHair).
     this.materials = [];
     this.clothingMaterials.clear();
     cloned.traverse((child) => {
@@ -454,20 +458,20 @@ export class CharacterModel {
       mesh.receiveShadow = false;
 
       const origMat = (Array.isArray(mesh.material) ? mesh.material[0] : mesh.material) as THREE.MeshStandardMaterial;
+      const isHair = mesh.parent?.name === 'head_mesh';
       const lambertMat = new THREE.MeshLambertMaterial({
         vertexColors: !!mesh.geometry.attributes.color,
-        color: this.tintColor !== 0xffffff ? this.tintColor : origMat?.color?.getHex() ?? 0xffffff,
-        map: origMat?.map ?? null,
+        color: isHair ? (this.tintColor !== 0xffffff ? this.tintColor : origMat?.color?.getHex() ?? 0xffffff) : this.skinTone,
+        map: isHair ? null : this.clothingTexture,
       });
       mesh.material = lambertMat;
-      if (mesh.parent?.name === 'head_mesh' && !lambertMat.map) {
-        this.hair.bind(mesh as THREE.Mesh<THREE.BufferGeometry, THREE.MeshLambertMaterial>);
-      }
+      if (isHair) this.hair.bind(mesh as THREE.Mesh<THREE.BufferGeometry, THREE.MeshLambertMaterial>);
       this.materials.push(lambertMat);
       this.waterEffectsProjection?.applyProjectedCaustics(lambertMat);
       const face = mesh.name === 'head_mesh' ? this.faceAnimation.bind(mesh, lambertMat) : undefined;
-      if (lambertMat.map) {
-        this.clothingMaterials.set(lambertMat, { map: lambertMat.map, color: lambertMat.color.clone() });
+      if (!isHair) {
+        lambertMat.defines = { ...lambertMat.defines, [CLOTHING_OVERLAY]: 1 };
+        this.clothingMaterials.add(lambertMat);
         applyClothingShader(lambertMat);
       }
       this.npcParts.push({
@@ -1587,10 +1591,11 @@ export class CharacterModel {
       const material = head.mesh.material;
       applyFaceShader(material, head.face.texture, head.face.frame);
     }
-    for (const material of this.clothingMaterials.keys()) applyClothingShader(material);
+    for (const material of this.clothingMaterials) applyClothingShader(material);
   }
 }
 
 // Pre-trigger background load so assets are cached immediately
 CharacterModel.preload().catch(() => {});
+preloadCharacterAppearance().catch(() => {});
 

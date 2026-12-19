@@ -1788,7 +1788,7 @@ const BASE_BUILDING_PIECES = {
   },
 
   // =========================================================================
-  // RAILINGS & BALUSTRADES (WOOD_RAILING_2M, WOOD_RAILING_1M, WOOD_STAIR_RAILING_2X2)
+  // RAILINGS & BALUSTRADES (WOOD_RAILING_2M, WOOD_RAILING_1M, stair railings)
   // =========================================================================
   [BuildingPieceType.WOOD_RAILING_2M]: {
     type: BuildingPieceType.WOOD_RAILING_2M,
@@ -1800,7 +1800,7 @@ const BASE_BUILDING_PIECES = {
     stoneCost: 0,
     maxHealth: 80,
     iconName: 'Fence',
-    description: 'Прямі перила заввишки ~0.95м для відкритих терас, балконів та веранд. Запобігають падінню персонажа.',
+    description: 'Дубовий поручень і білі балясини, як у сходових перил. На стиках і кутах сусідні перила мають один спільний стовпчик.',
     sockets: [
       {
         id: 'bottom',
@@ -1839,7 +1839,7 @@ const BASE_BUILDING_PIECES = {
     stoneCost: 0,
     maxHealth: 60,
     iconName: 'Fence',
-    description: 'Короткі прямі перила заввишки ~0.95м для кутів, вузьких секцій або балконів. Запобігають падінню персонажа.',
+    description: 'Короткі перила 1 м у стилі сходових: дубовий поручень, білі балясини, спільний стовпчик на стиках.',
     sockets: [
       {
         id: 'bottom',
@@ -2062,6 +2062,27 @@ export function getPieceMeshTemplate(type: BuildingPieceType): PieceMeshTemplate
   return template;
 }
 
+
+const RAILING_VARIANTS = new Map<string, PieceMeshTemplate>();
+
+/** Straight oak railings whose shared joints carry one newel post (see buildStraightRailingGeometry). */
+export function isJoinedRailing(type: BuildingPieceType): boolean {
+  return type === BuildingPieceType.WOOD_RAILING_2M || type === BuildingPieceType.WOOD_RAILING_1M;
+}
+
+/** The railing's geometry with or without the newel at each end; both posts is the plain template. */
+export function getRailingVariantTemplate(type: BuildingPieceType, start: boolean, end: boolean): PieceMeshTemplate {
+  if (start && end) return getPieceMeshTemplate(type);
+  const key = `${type}:${start}:${end}`;
+  let template = RAILING_VARIANTS.get(key);
+  if (!template) {
+    template = buildStraightRailingGeometry(BUILDING_PIECES[type].dimensions.x, 0.95, { start, end });
+    template.geometry.computeBoundingBox();
+    template.boundingBox = template.geometry.boundingBox!.clone();
+    RAILING_VARIANTS.set(key, template);
+  }
+  return template;
+}
 
 function buildTemplateForPiece(type: BuildingPieceType): PieceMeshTemplate {
   const flight = stairFlight(type);

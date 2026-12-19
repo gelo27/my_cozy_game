@@ -1,106 +1,63 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { BUILDING_MATERIALS } from '../BuildingMaterials';
+import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import type { PieceMeshTemplate } from './PieceMeshTemplate';
+import { STAIR_RAIL_WIDTH } from '../StairDimensions';
+import { oakCreamTemplate } from './StairGeometry';
+
+/** Square cream newel at each joint of a straight railing; the handrails stop at its faces. */
+export const RAILING_POST_WIDTH = 0.13;
+const POST_CAP = 0.15;
+const CAP_HEIGHT = 0.045;
+const PLINTH_HEIGHT = 0.06;
+const HANDRAIL_THICKNESS = 0.055;
+const BALUSTER_WIDTH = 0.035;
+const BALUSTER_SPACING = 0.14;
+
+/** Which ends of a straight railing draw their own newel post. */
+export interface RailingPosts {
+  start: boolean;
+  end: boolean;
+}
 
 /**
- * Builds stylized straight wood railing geometry with end/center newel posts,
- * top handrail, bottom rail, and vertical baluster pickets.
+ * Straight railing in the stair-railing style: oak handrail over cream balusters, cream newels with
+ * a plinth and a cap. A newel sits centred on each end of the span, so railings that meet end to
+ * end or at a corner share one post: the piece that owns the joint draws it, the others leave that
+ * end open and their handrail and balusters stop at the shared post's faces. Nothing overlaps.
  */
-export function buildStraightRailingGeometry(width: number, height: number = 0.95): PieceMeshTemplate {
-  const woodGeos: THREE.BufferGeometry[] = [];
-  const darkGeos: THREE.BufferGeometry[] = [];
+export function buildStraightRailingGeometry(width: number, height = 0.95,
+  posts: RailingPosts = { start: true, end: true }): PieceMeshTemplate {
+  const floor = -height / 2;
+  const capBottom = height / 2 - CAP_HEIGHT;
+  const railCentre = capBottom - 0.035 - HANDRAIL_THICKNESS / 2;
+  const inner = width / 2 - RAILING_POST_WIDTH / 2;
 
-  const postThickness = 0.08;
-  const postHalfW = width / 2.0 - postThickness / 2.0;
+  const rail = new RoundedBoxGeometry(2 * inner, HANDRAIL_THICKNESS, STAIR_RAIL_WIDTH, 1, 0.008);
+  rail.translate(0, railCentre, 0);
 
-  // 1. End posts (newel posts)
-  const postLeft = new THREE.BoxGeometry(postThickness, height, postThickness);
-  postLeft.translate(-postHalfW, 0, 0);
-  darkGeos.push(postLeft);
-
-  const postRight = new THREE.BoxGeometry(postThickness, height, postThickness);
-  postRight.translate(postHalfW, 0, 0);
-  darkGeos.push(postRight);
-
-  // Decorative post caps
-  const capGeoL = new THREE.BoxGeometry(postThickness * 1.25, 0.03, postThickness * 1.25);
-  capGeoL.translate(-postHalfW, height / 2.0 + 0.015, 0);
-  darkGeos.push(capGeoL);
-
-  const capGeoR = new THREE.BoxGeometry(postThickness * 1.25, 0.03, postThickness * 1.25);
-  capGeoR.translate(postHalfW, height / 2.0 + 0.015, 0);
-  darkGeos.push(capGeoR);
-
-  // Center post if 2m railing
-  if (width >= 1.5) {
-    const postMid = new THREE.BoxGeometry(postThickness, height, postThickness);
-    darkGeos.push(postMid);
-    const capMid = new THREE.BoxGeometry(postThickness * 1.25, 0.03, postThickness * 1.25);
-    capMid.translate(0, height / 2.0 + 0.015, 0);
-    darkGeos.push(capMid);
+  const painted: THREE.BufferGeometry[] = [];
+  const balusterTop = railCentre - HANDRAIL_THICKNESS / 2;
+  const gaps = Math.max(2, Math.round(2 * inner / BALUSTER_SPACING));
+  for (let i = 1; i < gaps; i++) {
+    const baluster = new THREE.BoxGeometry(BALUSTER_WIDTH, balusterTop - floor, BALUSTER_WIDTH);
+    baluster.translate(-inner + i * 2 * inner / gaps, (floor + balusterTop) / 2, 0);
+    painted.push(baluster);
   }
 
-  // 2. Top handrail (поручень - profiled dark wood)
-  const handrailH = 0.06;
-  const handrailD = 0.10;
-  const topHandrail = new THREE.BoxGeometry(width, handrailH, handrailD);
-  topHandrail.translate(0, height / 2.0 - handrailH / 2.0, 0);
-  darkGeos.push(topHandrail);
-
-  // 3. Bottom rail (нижня балка - slightly raised off floor)
-  const bottomRailH = 0.04;
-  const bottomRailD = 0.06;
-  const bottomRailY = -height / 2.0 + 0.08;
-  const bottomRail = new THREE.BoxGeometry(width - 0.02, bottomRailH, bottomRailD);
-  bottomRail.translate(0, bottomRailY, 0);
-  woodGeos.push(bottomRail);
-
-  // 4. Vertical balusters (балясини)
-  const balusterH = (height / 2.0 - handrailH) - (bottomRailY + bottomRailH / 2.0);
-  const balusterY = bottomRailY + bottomRailH / 2.0 + balusterH / 2.0;
-  const balusterThick = 0.035;
-
-  if (width >= 1.5) {
-    // 3 balusters on left span, 3 on right span
-    const halfSpan = width / 2.0 - postThickness;
-    const subStep = halfSpan / 4.0;
-    for (let i = 1; i <= 3; i++) {
-      const bL = new THREE.BoxGeometry(balusterThick, balusterH, balusterThick);
-      bL.translate(-postThickness / 2.0 - i * subStep, balusterY, 0);
-      woodGeos.push(bL);
-
-      const bR = new THREE.BoxGeometry(balusterThick, balusterH, balusterThick);
-      bR.translate(postThickness / 2.0 + i * subStep, balusterY, 0);
-      woodGeos.push(bR);
-    }
-  } else {
-    // 3 balusters evenly spaced on 1m railing
-    const span = width - postThickness * 2;
-    const subStep = span / 4.0;
-    for (let i = 1; i <= 3; i++) {
-      const bx = -postHalfW + i * subStep;
-      const b = new THREE.BoxGeometry(balusterThick, balusterH, balusterThick);
-      b.translate(bx, balusterY, 0);
-      woodGeos.push(b);
-    }
+  for (const [x, drawn] of [[-width / 2, posts.start], [width / 2, posts.end]] as const) {
+    if (!drawn) continue;
+    const plinth = new THREE.BoxGeometry(POST_CAP, PLINTH_HEIGHT, POST_CAP);
+    plinth.translate(x, floor + PLINTH_HEIGHT / 2, 0);
+    const shaftBottom = floor + PLINTH_HEIGHT;
+    const shaft = new THREE.BoxGeometry(RAILING_POST_WIDTH, capBottom - shaftBottom, RAILING_POST_WIDTH);
+    shaft.translate(x, (shaftBottom + capBottom) / 2, 0);
+    const cap = new THREE.BoxGeometry(POST_CAP, CAP_HEIGHT, POST_CAP);
+    cap.translate(x, capBottom + CAP_HEIGHT / 2, 0);
+    painted.push(plinth, shaft, cap);
   }
-
-  const mergedWood = mergeGeometries(woodGeos)!;
-  woodGeos.forEach((g) => g.dispose());
-
-  const mergedDark = mergeGeometries(darkGeos)!;
-  darkGeos.forEach((g) => g.dispose());
-
-  const finalGeo = mergeGeometries([mergedWood, mergedDark], true)!;
-  mergedWood.dispose();
-  mergedDark.dispose();
-
-  return {
-    geometry: finalGeo,
-    materials: [BUILDING_MATERIALS.wood, BUILDING_MATERIALS.woodDark],
-    boundingBox: new THREE.Box3(),
-  };
+  return oakCreamTemplate([rail], painted);
 }
 
 /**

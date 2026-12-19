@@ -7,7 +7,7 @@ import type { PieceMeshTemplate } from './PieceMeshTemplate';
 
 const TREAD_THICKNESS = 0.045;
 
-function stairTemplate(oak: THREE.BufferGeometry[], painted: THREE.BufferGeometry[]): PieceMeshTemplate {
+export function oakCreamTemplate(oak: THREE.BufferGeometry[], painted: THREE.BufferGeometry[]): PieceMeshTemplate {
   const groups = [mergeGeometries(oak)!, mergeGeometries(painted)!];
   for (const group of groups) {
     if (!group.index) group.setIndex(Array.from({ length: group.getAttribute('position').count }, (_, i) => i));
@@ -46,7 +46,7 @@ export function buildStairGeometry({ rise, run, steps }: StairFlight): PieceMesh
   const width = STAIR_WIDTH - 0.055;
   const painted = new THREE.ExtrudeGeometry(profile, { depth: width, bevelEnabled: false });
   painted.rotateY(-Math.PI / 2).translate(width / 2, -rise / 2, -run / 2);
-  return stairTemplate(oak, [painted]);
+  return oakCreamTemplate(oak, [painted]);
 }
 
 export function buildStairRailingGeometry({ rise, run, steps }: StairFlight): PieceMeshTemplate {
@@ -84,5 +84,5 @@ export function buildStairRailingGeometry({ rise, run, steps }: StairFlight): Pi
       painted.push(plinth);
     }
   }
-  return stairTemplate([rail], painted);
+  return oakCreamTemplate([rail], painted);
 }

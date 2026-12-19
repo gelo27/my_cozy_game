@@ -1,5 +1,6 @@
 import { STORAGE_CHEST, STORAGE_CHEST_SPOT } from '../npc/FarmStorage';
 import * as THREE from 'three';
+import streetLamp from './assets/street-lamp.json';
 import { PineGarlands, pineGarlandPhase } from './PineGarlands';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
@@ -195,8 +196,9 @@ const M = {
   wood: new THREE.MeshLambertMaterial({ color: 0xa87444 }),
   darkWood: new THREE.MeshLambertMaterial({ color: 0x6e4a2c }),
   metal: new THREE.MeshLambertMaterial({ color: 0x3c4148 }),
+  enamel: new THREE.MeshLambertMaterial({ color: 0x1b4235 }),
   stone: new THREE.MeshLambertMaterial({ color: 0x9b958c }),
-  lamp: new THREE.MeshBasicMaterial({ color: 0xffe9a8 }),
+  lamp: new THREE.MeshLambertMaterial({ color: 0xffedbc, emissive: 0xffedbc, emissiveIntensity: 0 }),
   fire: new THREE.MeshBasicMaterial({ color: 0xff8a2a }),
   hay: new THREE.MeshLambertMaterial({ color: 0xe0c060 }),
   water: new THREE.MeshLambertMaterial({ color: 0x3fa7c9 }),
@@ -236,6 +238,12 @@ export class PropBuilder {
     if (!this.parts.has(mat)) this.parts.set(mat, []);
     this.parts.get(mat)!.push(g.index ? g.toNonIndexed() : g);
   }
+  triangles(mat: THREE.Material, model: { positions: number[]; normals: number[] }, indices: number[]) {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(model.positions, 3));
+    g.setAttribute('normal', new THREE.Float32BufferAttribute(model.normals, 3));
+    this.add(mat, g.setIndex(indices), 0, 0, 0);
+  }
   box(mat: THREE.Material, w: number, h: number, d: number, x = 0, y = 0, z = 0, ry = 0) {
     this.add(mat, new THREE.BoxGeometry(w, h, d), x, y, z, ry);
   }
@@ -266,7 +274,7 @@ export class PropBuilder {
     const baked: THREE.BufferGeometry[] = [];
     for (const [mat, list] of this.parts) {
       const lambert = mat as THREE.MeshLambertMaterial;
-      const bake = lambert.isMeshLambertMaterial && !lambert.flatShading && !lambert.map && !lambert.transparent;
+      const bake = lambert.isMeshLambertMaterial && !lambert.emissive.getHex() && !lambert.flatShading && !lambert.map && !lambert.transparent;
       const color = bake ? lambert.color : WHITE;
       for (const g of list) {
         g.deleteAttribute('uv');
@@ -427,10 +435,9 @@ export const PROP_DEFS: PropDef[] = [
     id: 'lamp', name: 'Ліхтар', icon: 'Lamp', category: 'decor',
     collider: { kind: 'cyl', r: 0.15, h: 2.4 },
     build: (b) => {
-      b.cyl(M.metal, 0.06, 0.08, 2.3, 0, 1.15, 0, 6);
-      b.box(M.metal, 0.32, 0.06, 0.32, 0, 2.3, 0);
-      b.box(M.lamp, 0.24, 0.3, 0.24, 0, 2.48, 0);
-      b.cone(M.metal, 0.24, 0.18, 0, 2.72, 0, 4);
+      // Material slots from exports/StreetLamp.blend. Only the panes follow NightLighting.
+      b.triangles(M.enamel, streetLamp, streetLamp.frame);
+      b.triangles(M.lamp, streetLamp, streetLamp.glass);
     },
   },
   {

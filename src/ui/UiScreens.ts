@@ -1,7 +1,7 @@
 /**
  * Every full-screen UI of the game, and the rule between them: one at a time.
  *
- * - inventory, map: React state in App;
+ * - inventory, map, vehicles: React state in App;
  * - build, paint: BuildAbility's modes;
  * - panel: GameplayManager's panels (cooking, shop, storage, farmhands, the worker's radial menu);
  * - pause: the pause menu; editor: the dev editor.
@@ -12,7 +12,7 @@
  * new screen: the pause menu and the editor stay on top until left, and nothing opens while the
  * player sleeps or a doorway fade plays.
  */
-export type UiScreen = 'inventory' | 'map' | 'build' | 'paint' | 'panel' | 'pause' | 'editor';
+export type UiScreen = 'inventory' | 'map' | 'vehicles' | 'build' | 'paint' | 'panel' | 'pause' | 'editor';
 
 interface ScreenHooks {
   isOpen(): boolean;

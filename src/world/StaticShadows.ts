@@ -82,7 +82,7 @@ export class StaticShadows {
   private readonly blockBuf = new Uint8Array(S * S);
   /** Per-chunk fingerprint of its casters at the last bake (NaN = never baked). */
   private readonly baked = new Float64Array(NCHUNKS).fill(NaN);
-  private readonly queue: number[] = [];
+  private readonly queue = new Set<number>();
   private readonly buf = new Uint8Array(S * S);
   private readonly fbuf = new Float32Array(S * S);
   private casterKey = '';
@@ -100,21 +100,25 @@ export class StaticShadows {
   ) {}
 
   /** Call once per frame with the player (or vehicle) position. */
-  public update(dt: number, focus: THREE.Vector3): void {
+  public update(dt: number, focus: THREE.Vector3, deadline: number, ensureProgress: boolean): void {
     if (!this.enabled) return;
     this.checkTimer -= dt;
+    if (this.checkTimer > 0 && !this.queue.size) return;
+    const t0 = performance.now();
+    if (!ensureProgress && t0 >= deadline) return;
     if (this.checkTimer <= 0) {
       this.checkTimer = 0.5;
       const key = this.computeCasterKey();
       if (key !== this.casterKey) {
         this.casterKey = key;
         this.collectCasters();
-        this.queueChanged(focus);
+        this.queueChanged();
       }
     }
-    if (!this.queue.length) return;
-    const t0 = performance.now();
-    for (let i = 0; i < this.perFrame && this.queue.length; i++) this.bakeChunk(this.queue.shift()!);
+    for (let i = 0; i < this.perFrame && this.queue.size; i++) {
+      if (!(ensureProgress && i === 0) && performance.now() >= deadline) break;
+      this.bakeNearest(focus);
+    }
     this.stats.ms = performance.now() - t0;
   }
 
@@ -147,19 +151,30 @@ export class StaticShadows {
     return h;
   }
 
-  /** Queues the chunks whose casters changed since their last bake, nearest to the player first. */
-  private queueChanged(focus: THREE.Vector3): void {
-    const order: { c: number; d: number }[] = [];
+  private queueChanged(): void {
     for (let c = 0; c < NCHUNKS; c++) {
       const f = this.fingerprint(c);
       if (f === this.baked[c]) continue;
       this.baked[c] = f;
+      this.queue.add(c);
+    }
+  }
+
+  /** Reprioritize pending chunks when the player moves or the editor camera jumps. */
+  private bakeNearest(focus: THREE.Vector3): void {
+    let nearest = -1;
+    let bestDistance = Infinity;
+    for (const c of this.queue) {
       const cx = c % TERRAIN_CHUNKS, cz = (c - cx) / TERRAIN_CHUNKS;
       const x = (cx + 0.5) * TERRAIN_CHUNK - WORLD_HALF, z = (cz + 0.5) * TERRAIN_CHUNK - WORLD_HALF;
-      order.push({ c, d: (x - focus.x) ** 2 + (z - focus.z) ** 2 });
+      const distance = (x - focus.x) ** 2 + (z - focus.z) ** 2;
+      if (nearest < 0 || distance < bestDistance) {
+        nearest = c;
+        bestDistance = distance;
+      }
     }
-    order.sort((a, b) => a.d - b.d);
-    for (const o of order) if (!this.queue.includes(o.c)) this.queue.push(o.c);
+    this.bakeChunk(nearest);
+    this.queue.delete(nearest);
   }
 
   private bucketRange(x0: number, z0: number, x1: number, z1: number, fn: (c: number) => void): void {

@@ -2,7 +2,8 @@ import * as THREE from 'three';
 import { isMobileDevice } from './WorldSettings';
 import { NOISE_SIZE, NOISE_TEX_GLSL, noiseTexUniform, sampleSharedNoise } from './NoiseTexture';
 import { auroraSettings } from './AuroraSettings';
-import { AURORA_MOBILE_ROWS, AURORA_ROWS, AURORA_VIEW_SPAN, auroraCurtainLookup } from './AuroraCurtains';
+import { AURORA_HEIGHT, AURORA_VIEW_SPAN, auroraCurtainLookup } from './AuroraCurtains';
+import { TWILIGHT_HORIZON_GLSL } from './TwilightFog';
 
 // The sky shader and the flare's single CPU sample use the same drifting cloud field.
 const CLOUD = {
@@ -17,6 +18,7 @@ export interface SkyParams {
   sunDir: THREE.Vector3;
   moonDir: THREE.Vector3;
   sunColor: THREE.Color;
+  sunVisibility: number;
   cloudLit: THREE.Color;
   cloudShade: THREE.Color;
   /** 0..1 share of the sky covered by clouds. */
@@ -68,6 +70,7 @@ export class SkyDome {
         uSunDir: { value: new THREE.Vector3(0, 1, 0) },
         uMoonDir: { value: new THREE.Vector3(0, -1, 0) },
         uSunColor: { value: new THREE.Color() },
+        uSunVisibility: { value: 1 },
         uCloudLit: { value: new THREE.Color() },
         uCloudShade: { value: new THREE.Color() },
         uCover: { value: 0.3 },
@@ -80,7 +83,7 @@ export class SkyDome {
         uAuroraColor: { value: new THREE.Color() },
         uAuroraDir: { value: new THREE.Vector2(0, -1) },
         uAuroraPhase: { value: 0 },
-        uAuroraHits: { value: null },
+        uAuroraProfile: { value: null },
         uMeteorA: { value: new THREE.Vector3(0, 1, 0) },
         uMeteorB: { value: new THREE.Vector3(0, 1, 0) },
         uMeteorT: { value: 0 },
@@ -101,13 +104,13 @@ export class SkyDome {
         }`,
       fragmentShader: `
         #define CLOUD_OCTAVES ${this.cloudOctaves}
-        #define AURORA_BRANCHES ${mobile ? AURORA_MOBILE_ROWS : AURORA_ROWS}
         uniform vec3 uZenith, uHorizon, uSunDir, uMoonDir, uSunColor, uCloudLit, uCloudShade;
+        uniform float uSunVisibility;
         uniform float uCover, uDay, uNight, uFlash, uMoonCloud, uTime, uRainbow, uSunset;
         uniform float uAurora, uAuroraPhase;
         uniform vec2 uAuroraDir;
         uniform vec3 uAuroraColor;
-        uniform sampler2D uAuroraHits;
+        uniform sampler2D uAuroraProfile;
         // Shooting star: path from uMeteorA to uMeteorB (unit dirs), uMeteorT = 0..1 progress
         uniform vec3 uMeteorA, uMeteorB;
         uniform float uMeteorT, uMeteorAmp;
@@ -154,36 +157,26 @@ export class SkyDome {
         vec3 aurora(vec3 d) {
           float forward = dot(d.xz, uAuroraDir);
           float across = dot(d.xz, vec2(-uAuroraDir.y, uAuroraDir.x));
-          if (forward < 0.1 || abs(across) >= forward * 2.4 || d.y >= forward * 3.1) return vec3(0.0);
+          if (forward <= 0.0 || abs(across) > forward * 1.8 || d.y > forward * 1.7) return vec3(0.0);
           vec2 ray = vec2(across, d.y) / forward;
-          float bend = sin(ray.y * 2.6 + ray.x * 1.65 + uAuroraPhase * 1.5707963);
-          float azimuth = (ray.x + bend * (0.022 + 0.033 * ray.y)) / ${AURORA_VIEW_SPAN.toFixed(2)};
-          if (abs(azimuth) >= 1.0) return vec3(0.0);
+          float phase = uAuroraPhase * 1.5707963;
+          float bend = sin(ray.y * 3.1 + ray.x * 2.2 + phase);
+          ray.x += bend * (0.023 + 0.046 * ray.y);
+          ray.y *= 1.0 + 0.048 * sin(ray.x * 5.0 - phase * 0.5);
+          vec2 uv = vec2(0.5 + ray.x / ${(2 * AURORA_VIEW_SPAN).toFixed(2)}, ray.y / ${AURORA_HEIGHT.toFixed(2)});
+          vec2 light = textureLod(uAuroraProfile, uv, 0.0).rg;
+          float halo = max(0.0, 1.0 - dot(ray * vec2(0.64, 0.72), ray * vec2(0.64, 0.72)));
+          vec3 haze = vec3(0.006, 0.043, 0.084) * halo * halo;
+          float fade = smoothstep(0.015, 0.14, d.y) * uAurora;
+          if (light.g < 0.001) return haze * fade;
 
-          vec2 light = vec2(0.0);
-          for (int i = 0; i < AURORA_BRANCHES; i++) {
-            vec2 uv = vec2(azimuth * 0.5 + 0.5, (float(i) + 0.5) / ${AURORA_ROWS.toFixed(1)});
-            vec4 hit = textureLod(uAuroraHits, uv, 0.0);
-            if (hit.z < 0.002) continue;
-            // Project the ray back into the space of the curtain. The same
-            // world-space profile becomes taller and broader on closer folds.
-            float y = ray.y / hit.x;
-            float rise = y - hit.w;
-            if (rise < -0.39 || rise > 1.36) continue;
-            vec4 noise = texNoise4(vec2(hit.y * 7.2 + uAuroraPhase * 2.0, y * 0.37 + uAuroraPhase));
-            // Keep the body connected along the curve. Finer variations are
-            // strongest in the translucent veil above it.
-            float lower = smoothstep(-0.35, 0.035, rise);
-            float body = lower * (1.0 - smoothstep(0.06, 0.32, rise));
-            float veil = lower * (1.0 - smoothstep(0.06, 0.91 + noise.g * 0.43, rise));
-            float shafts = smoothstep(0.25, 0.86, noise.r);
-            float depth = mix(0.62, 1.0, smoothstep(0.10, 0.56, hit.x));
-            light += vec2((0.017 + 0.105 * shafts) * veil, (0.25 + 0.12 * shafts) * body) * hit.z * depth;
-          }
-          vec3 veilColor = uAuroraColor * vec3(0.64, 0.82, 1.28);
-          vec3 edgeColor = uAuroraColor + max(uAuroraColor.r, uAuroraColor.g) * vec3(0.19, 0.035, 0.0);
-          float horizon = smoothstep(0.015, 0.12, d.y);
-          return (veilColor * light.x + edgeColor * light.y) * horizon * uAurora;
+          vec4 noise = texNoise4(vec2(ray.x * 13.0 + uAuroraPhase * 0.5, ray.y * 1.8 + uAuroraPhase));
+          float luminance = max(max(uAuroraColor.r, uAuroraColor.g), uAuroraColor.b);
+          vec3 core = uAuroraColor * 0.80 + luminance * vec3(0.095, 0.06, 0.085);
+          vec3 veil = luminance * vec3(0.18, 0.19, 0.32);
+          float mist = max(0.0, light.g - light.r * 0.84);
+          vec3 glow = core * light.r + veil * mist * (0.97 + 0.06 * noise.g);
+          return (glow + haze) * fade;
         }
 
         // t: 0 = violet (inner edge), 1 = red (outer edge)
@@ -191,6 +184,8 @@ export class SkyDome {
           float hue = (1.0 - t) * 0.78;
           return clamp(abs(mod(hue * 6.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
         }
+
+        ${TWILIGHT_HORIZON_GLSL}
 
         void main() {
           if (uFlat > 0.999) {
@@ -203,20 +198,23 @@ export class SkyDome {
           vec3 d = normalize(vDir);
           float h = d.y;
 
-          // Gradient: horizon colour equals the fog colour, so terrain melts into the sky
-          vec3 col = mix(uHorizon, uZenith, pow(clamp(h, 0.0, 1.0), 0.5));
+          // Use the same directional tint as the distance fog at the horizon.
+          vec3 horizon = uHorizon;
+          vec3 col;
 
-          // Sunrise / sunset: the low sky glows orange on the sun's side (deep orange at the horizon,
-          // gold above it, fading into the blue), with a faint pink band on the far side
           if (uSunset > 0.001) {
-            vec2 sxz = normalize(uSunDir.xz + vec2(1e-4, 0.0));
-            float toward = dot(normalize(d.xz + vec2(1e-4, 0.0)), sxz) * 0.5 + 0.5;
+            vec2 sxz = normalize(uSunDir.xz);
+            horizon = mix(horizon, twilightHorizonTint(d.xz, sxz), uSunset);
+            col = mix(horizon, uZenith, pow(clamp(h, 0.0, 1.0), 0.5));
+            // Rounding can put the dot product below -1 opposite the sun. Keep pow's base nonnegative.
+            float toward = clamp(dot(normalize(d.xz + vec2(1e-4, 0.0)), sxz) * 0.5 + 0.5, 0.0, 1.0);
             float low = exp(-max(h, 0.0) * 5.0);
+            float aboveHorizon = smoothstep(0.0, 0.12, h);
             float side = pow(toward, 2.5);
-            // (deep values: ACES tone mapping bleaches bright orange to cream)
             vec3 glow = mix(vec3(0.9, 0.42, 0.1), vec3(0.8, 0.22, 0.03), low);
-            col = mix(col, glow, clamp(uSunset * low * (0.2 + side * 0.8) * 1.15, 0.0, 1.0) * 0.9);
-            col = mix(col, vec3(0.93, 0.62, 0.66), uSunset * exp(-max(h, 0.0) * 9.0) * pow(1.0 - toward, 3.0) * 0.3);
+            col = mix(col, glow, uSunset * low * side * aboveHorizon);
+          } else {
+            col = mix(horizon, uZenith, pow(clamp(h, 0.0, 1.0), 0.5));
           }
 
           // The Milky Way raises the chance of a star in each cell of the same star field.
@@ -289,7 +287,7 @@ export class SkyDome {
           // At sunset the additive halo would wash out to white, so it gives way to an orange tint
           col += uSunColor * (pow(sdp, 900.0) * 1.5 * (1.0 - uSunset) + (pow(sdp, 64.0) * 0.35 + pow(sdp, 6.0) * 0.12) * (1.0 - uSunset * 0.75)) * uDay;
           // (uDay is only ~0.5 while the sun sits on the horizon, so the sunset parts use their own strength)
-          float sunVis = max(uDay, uSunset);
+          float sunVis = max(uDay, uSunset) * uSunVisibility;
           col = mix(col, vec3(0.8, 0.22, 0.03), clamp(uSunset * (pow(sdp, 900.0) * 1.5 + pow(sdp, 48.0) * 0.9 + pow(sdp, 8.0) * 0.45), 0.0, 1.0) * sunVis);
           // Near the horizon the disc itself turns orange (its light crosses much more air)
           vec3 discCol = mix(vec3(1.0, 0.98, 0.9), vec3(1.0, 0.55, 0.14), uSunset);
@@ -350,8 +348,7 @@ export class SkyDome {
           }
 
           col += vec3(0.75, 0.8, 1.0) * uFlash * 0.55;
-          // Below the horizon: plain horizon colour (matches the fog)
-          col = mix(uHorizon, col, smoothstep(-0.04, 0.02, h));
+          col = mix(horizon, col, smoothstep(-0.04, 0.02, h));
           gl_FragColor = vec4(col, 1.0);
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
@@ -400,6 +397,7 @@ export class SkyDome {
     u.uSunDir.value.copy(p.sunDir);
     u.uMoonDir.value.copy(p.moonDir);
     u.uSunColor.value.copy(p.sunColor);
+    u.uSunVisibility.value = p.sunVisibility;
     u.uCloudLit.value.copy(p.cloudLit);
     u.uCloudShade.value.copy(p.cloudShade);
     u.uCover.value = p.cover;
@@ -410,7 +408,7 @@ export class SkyDome {
     u.uRainbow.value = p.rainbow;
     u.uAurora.value = p.aurora;
     if (p.aurora > 0.001) {
-      u.uAuroraHits.value = auroraCurtainLookup(auroraSettings.seed);
+      u.uAuroraProfile.value = auroraCurtainLookup(auroraSettings.seed);
       u.uAuroraPhase.value = (u.uAuroraPhase.value + dt * auroraSettings.speed * 0.17) % NOISE_SIZE;
       if (this.auroraColor !== auroraSettings.color) {
         this.auroraColor = auroraSettings.color;

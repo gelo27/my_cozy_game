@@ -20,8 +20,9 @@ import type { PestKind, PestSystem } from '../gameplay/Pests';
 import { worldSettings } from '../world/WorldSettings';
 import { duckweed } from '../world/Duckweed';
 import { pondTint } from '../world/PondTint';
+import { FireworkEditTool } from './FireworkEditTool';
 
-export type EditorTool = 'select' | 'place' | 'sculpt' | 'paint' | 'river' | 'cave' | 'enemy' | 'duckweed' | 'scatter' | 'pondTint' | 'bridge';
+export type EditorTool = 'select' | 'place' | 'sculpt' | 'paint' | 'river' | 'cave' | 'enemy' | 'duckweed' | 'scatter' | 'pondTint' | 'bridge' | 'fireworks';
 
 /** Where the object brush may put things: dry land, under water, or both. */
 export type ScatterWhere = 'land' | 'water' | 'any';
@@ -218,6 +219,7 @@ export class EditorController {
   /** Cave network authoring (tool 6). */
   public readonly caves: CaveEditTool;
   public readonly bridges: BridgeEditTool;
+  public readonly fireworks: FireworkEditTool | null;
 
   constructor(
     private readonly scene: THREE.Scene,
@@ -230,7 +232,9 @@ export class EditorController {
     private readonly caveNetwork: CaveNetwork,
     private readonly physics: PhysicsWorld,
     bridges: BridgeSystem,
+    enableFireworks = false,
   ) {
+    this.fireworks = enableFireworks ? new FireworkEditTool(scene, terrain) : null;
     this.bridges = new BridgeEditTool(scene, bridges, () => this.touch(), (label, id, before) => {
       this.recordChange(label, () => bridges.get(id), (def) => this.bridges.restore(id, def), before);
     });
@@ -288,6 +292,7 @@ export class EditorController {
   private readonly riverSystem: RiverSystem;
 
   public dispose(): void {
+    this.fireworks?.dispose();
     this.rivers.dispose();
     this.caves.dispose();
     this.bridges.dispose();
@@ -324,6 +329,8 @@ export class EditorController {
     this.rivers.setVisible(active && this.state.tool === 'river');
     this.caves.setVisible(this.state.tool === 'cave', active);
     this.bridges.setVisible(active && this.state.tool === 'bridge');
+    this.fireworks?.setEditorActive(active);
+    this.fireworks?.setVisible(active && this.state.tool === 'fireworks');
     this.touch();
   }
 
@@ -338,6 +345,7 @@ export class EditorController {
       this.rivers.setVisible(this.active && value === 'river');
       this.caves.setVisible(value === 'cave', this.active);
       this.bridges.setVisible(this.active && value === 'bridge');
+      this.fireworks?.setVisible(this.active && value === 'fireworks');
     }
     this.touch();
   }
@@ -618,7 +626,7 @@ export class EditorController {
 
   private bridgePointer: number | null = null;
 
-  private bridgeCursor(e: PointerEvent): THREE.Vector2 | null {
+  private pointerCursor(e: PointerEvent): THREE.Vector2 | null {
     const rect = this.dom.getBoundingClientRect();
     return rect.width && rect.height
       ? new THREE.Vector2((e.clientX - rect.left) / rect.width * 2 - 1, 1 - (e.clientY - rect.top) / rect.height * 2)
@@ -659,7 +667,7 @@ export class EditorController {
     if (e.button !== 0 || this.gizmo.dragging || (this.gizmo.axis && this.state.tool === 'select')) return;
     const { tool } = this.state;
     if (tool === 'bridge') {
-      const cursor = this.bridgeCursor(e);
+      const cursor = this.pointerCursor(e);
       if (!cursor || this.bridgePointer !== null) return;
       if (this.bridges.picking) {
         const hit = this.bridgePlacementHit(cursor);
@@ -674,6 +682,15 @@ export class EditorController {
       } else if (!edit) {
         const hit = this.pickBridge(this.raycaster);
         if (hit && hit.id !== this.bridges.selected) this.bridges.select(hit.id);
+      }
+    } else if (tool === 'fireworks') {
+      if (!this.fireworks?.picking || this.looking) return;
+      const cursor = this.pointerCursor(e);
+      if (!cursor) return;
+      this.updatePlacementHit(cursor);
+      if (!this.hasHit || !this.fireworks.place(this.hit)) {
+        this.onNotify('Виберіть суху ділянку терейну.', 'warning');
+        return;
       }
     } else if (tool === 'cave') {
       this.raycaster.setFromCamera(this.input.mouseNDC, this.camera);
@@ -746,7 +763,7 @@ export class EditorController {
 
   private onPointerMove = (e: PointerEvent): void => {
     if (this.active && e.pointerId === this.bridgePointer) {
-      const cursor = this.bridgeCursor(e);
+      const cursor = this.pointerCursor(e);
       if (cursor) this.bridges.resize(cursor, this.camera.aspect);
       return;
     }
@@ -757,6 +774,11 @@ export class EditorController {
 
   private onKeyDown = (e: KeyboardEvent): void => {
     if (!this.active) return;
+    if (e.code === 'Escape' && this.fireworks?.picking) {
+      e.preventDefault();
+      this.fireworks.picking = false;
+      return;
+    }
     if (e.code === 'Escape' && this.npcRouteTest?.picking) {
       e.preventDefault();
       this.npcRouteTest.stop();
@@ -831,6 +853,14 @@ export class EditorController {
       this.bridges.update(aiming ? this.bridgePlacementHit(this.input.mouseNDC) : null, this.camera);
       this.sceneHover?.(null);
       this.updateCursor(false);
+      this.updateGhost(false);
+      return;
+    }
+    if (tool === 'fireworks') {
+      const aiming = !!this.fireworks?.picking && !this.looking;
+      if (aiming) this.updatePlacementHit(this.input.mouseNDC);
+      this.sceneHover?.(null);
+      this.updateCursor(aiming && this.hasHit);
       this.updateGhost(false);
       return;
     }
@@ -1194,10 +1224,11 @@ export class EditorController {
   private updateCursor(visible: boolean): void {
     this.cursor.visible = visible;
     if (!visible) return;
-    if (this.state.tool === 'enemy') {
+    if (this.state.tool === 'enemy' || this.state.tool === 'fireworks') {
       // A flat ring where the enemy goes: green where it can live, red where it cannot
       const kind = this.state.enemyKind;
-      const r = kind === 'shark' ? 1.8 : kind === 'dragon' ? 1 : 0.8;
+      const fireworks = this.state.tool === 'fireworks';
+      const r = fireworks ? 0.43 : kind === 'shark' ? 1.8 : kind === 'dragon' ? 1 : 0.8;
       const attr = this.cursor.geometry.getAttribute('position') as THREE.BufferAttribute;
       const a = attr.array as Float32Array;
       for (let i = 0; i <= 64; i++) {
@@ -1207,7 +1238,8 @@ export class EditorController {
         a[i * 3 + 2] = this.hit.z + Math.sin(t) * r;
       }
       attr.needsUpdate = true;
-      const ok = !!this.pests && !this.pests.placementError(kind, this.hit, this.hitOnTerrain, this.hitNormal);
+      const ok = fireworks ? this.fireworks?.isDry(this.hit.x, this.hit.y, this.hit.z)
+        : !!this.pests && !this.pests.placementError(kind, this.hit, this.hitOnTerrain, this.hitNormal);
       (this.cursor.material as THREE.LineBasicMaterial).color.setHex(ok ? 0x22c55e : 0xef4444);
       return;
     }

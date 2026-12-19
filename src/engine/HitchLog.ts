@@ -5,7 +5,7 @@
  * somewhere outside the game (GPU, browser, extensions).
  * No allocations unless a hitch is printed.
  */
-const STAGES = ['input+rides', 'physics', 'character', 'world', 'foliage', 'farm', 'rest', 'render', 'ui'] as const;
+const STAGES = ['input+rides', 'physics', 'character', 'world', 'foliage', 'farm', 'rest', 'render', 'ui', 'background'] as const;
 const THRESHOLD_MS = 35;
 
 const enabled = import.meta.env.DEV;

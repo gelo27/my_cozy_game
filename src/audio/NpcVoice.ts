@@ -1,3 +1,4 @@
+import { prepareLocalSong } from './voices/LocalSongPlayback';
 import type { DialogueDelivery } from './voices/DialogueProsody';
 import { characterVoice, type CharacterVoice } from './voices/CharacterVoice';
 import type { DialogueAct } from '../npc/dialogue/DialogueProtocol';
@@ -46,6 +47,7 @@ interface Voice {
 }
 
 interface SingingVoice extends Voice {
+  preparation: AbortController;
   position: SoundPos;
   onStop: () => void;
   lyrics?: readonly LyricCue[];
@@ -276,17 +278,11 @@ export class NpcVoice {
     }
     if (this.line?.name === speaker.name) this.clearSubtitle();
     const voice: SingingVoice = {
-      speaker, priority: true, onStop, position: { x: position.x, y: position.y + 0.45, z: position.z },
+      speaker, priority: true, onStop, preparation: new AbortController(), position: { x: position.x, y: position.y + 0.45, z: position.z },
     };
     this.song = voice;
     const lang = getNpcSpeechLanguage();
-    let rendered = await import('./voices/SongPlayback')
-      .then(({ prepareSong }) => prepareSong(id, lang)).catch(() => null);
-    if (!rendered && this.song === voice) {
-      // Keep unbaked scores playable during development or after a failed download.
-      rendered = await import('./voices/physical/renderStudioVoice')
-        .then(({ renderStudioSong }) => renderStudioSong(id, lang)).catch(() => null);
-    }
+    const rendered = await prepareLocalSong(id, lang, voice.preparation.signal).catch(() => null);
     if (this.song !== voice) return true;
     const singers = rendered ? await lineup : [];
     if (this.song !== voice) return true;
@@ -446,6 +442,7 @@ export class NpcVoice {
     if (this.song === voice) {
       const song = this.song;
       this.song = null;
+      song.preparation.abort();
       if (song.subtitle) this.publish();
       song.onStop();
     }

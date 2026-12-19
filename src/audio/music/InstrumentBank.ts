@@ -1,3 +1,4 @@
+import { queueAudioPrep } from '../AudioPrepQueue';
 import { getPatch } from './patches';
 import { synthesize, type SpaceName, type SynthRequest, type SynthResult } from './synth';
 
@@ -63,10 +64,9 @@ export class InstrumentBank {
     const missing = patches.filter((p) => !this.samples.has(p) && !this.pending.has(p) && getPatch(p));
     const waits = patches.map((p) => this.pending.get(p)).filter((p): p is Promise<void> => !!p);
     if (missing.length) {
-      const job = this.render(missing).then(() => {
-        for (const p of missing) this.pending.delete(p);
+      const job = queueAudioPrep('background', () => this.render(missing)).then(() => {
         this.evict(new Set([...inUse, ...patches]));
-      });
+      }).finally(() => { for (const p of missing) this.pending.delete(p); });
       for (const p of missing) this.pending.set(p, job);
       waits.push(job);
     }
@@ -75,6 +75,10 @@ export class InstrumentBank {
 
   /** Stereo reverb impulse for a space, at the context's rate (rendered alongside nothing else). */
   public async impulse(space: SpaceName = 'hall'): Promise<AudioBuffer> {
+    return queueAudioPrep('background', () => this.renderImpulse(space));
+  }
+
+  private async renderImpulse(space: SpaceName): Promise<AudioBuffer> {
     const res = await this.run({ patches: [], sr: this.sampleRate, irSr: this.ctx.sampleRate, space });
     const ir = res.ir!;
     const buf = this.ctx.createBuffer(2, ir[0].length, this.ctx.sampleRate);
