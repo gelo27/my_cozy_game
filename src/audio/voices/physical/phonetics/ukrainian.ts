@@ -5,6 +5,7 @@ import {
   resolveNumberToken,
   splitAccentedWord
 } from './numbers';
+import { contextStress, dictionaryStress } from './UkrainianStress';
 
 export const VOWELS = 'аоуеиіяюєї';
 export const APOSTROPHES = ["'", '’', 'ʼ', '`'];
@@ -21,14 +22,14 @@ export const WH_WORDS = new Set([
 ]);
 
 export const STRESS_DICT: Record<string, number> = {
-  'привіт': 1, 'сьогодні': 1, 'чудовий': 1, 'чудово': 1, 'усі': 1, 'всі': 0, 'модулі': 0, 'мовлення': 1,
-  'синтезатор': 2, 'працює': 1, 'система': 1, 'стабільно': 1, 'активовано': 1, 'дякую': 0, 'будь': 0,
+  'привіт': 1, 'сьогодні': 1, 'чудовий': 1, 'чудово': 1, 'усі': 1, 'всі': 0, 'модулі': 0, 'мовлення': 0,
+  'синтезатор': 2, 'працює': 1, 'система': 1, 'стабільно': 1, 'активовано': 2, 'дякую': 0, 'будь': 0,
   'ласка': 0, 'добрий': 0, 'добре': 0, 'справи': 0, 'твої': 1, 'мене': 1, 'тебе': 1, 'тобі': 1, 'мені': 1,
   'слова': 1, 'мова': 0, 'україна': 2, 'українською': 2, 'розумію': 2, 'багато': 1, 'завжди': 1, 'вмію': 0,
   'чітко': 0, 'вимовляти': 2, 'слово': 0, 'слів': 0, 'чуєш': 0, 'зараз': 0, 'питання': 1, 'інтонація': 2,
   'замок': 0, 'замку': 0, 'горіх': 1, 'горіхи': 1, 'знайшов': 1, 'знайшла': 1, 'відчинив': 2, 'відчинила': 2,
   'дверях': 0, 'бачу': 0, 'біля': 0, 'бурундук': 2, 'бурундуки': 3, 'люблю': 1, 'легкий': 1, 'джміль': 0,
-  'дзвін': 0, 'життя': 1, 'знання': 1, 'квітки': 0, 'базі': 0, 'сімя': 1, 'один': 1, 'веб': 0,
+  'дзвін': 0, 'життя': 1, 'знання': 1, 'квітки': 1, 'базі': 0, 'сімя': 1, 'один': 1, 'веб': 0,
   'аудіо': 0, 'день': 0, 'роботу': 1, 'готовий': 1, 'фразу': 0,
   'слухай': 0, 'можу': 0, 'повірити': 1, 'вийшло': 0, 'саме': 0,
   'доброго': 0, 'ранку': 0, 'вітаю': 1, 'вечір': 0, 'готово': 1, 'гаразд': 1, 'тобою': 1, 'зачекаю': 2, 'тут': 0
@@ -52,11 +53,56 @@ registerAccentedWords(STRESS_DICT, `
   Наді́єю Наза́р Наза́рові Окса́ною Оле́ною Оста́п Оста́пові Павла́ Павло́ Павло́м Павло́ві
   Петра́ Петро́ Петро́м Рома́н Рома́нові Соломі́єю Софі́єю Степа́н Степа́нові Тара́с Тара́сові
   Яри́ною І́гореві І́горем І́горю І́горя Іри́ною
+  бере́ться ва́ми ва́жко вдало́ся ви́бач відпочи́ти ву́дки ву́дку гада́єш гада́ю гово́рить
+  говори́ти да́лі да́ти дістава́й доре́чне за́раз займу́ся закида́й закінчі́мо залишу́ся запа́с запита́й
+  збира́тиму згада́ю зміни́ти знайо́млюся зна́ти зна́ю зна́єш зробі́мо його́ ма́ю ма́тимеш мо́же мо́жна можли́во
+  навчи́тися напе́вно наса́мперед насі́ння невда́лий невда́ло невели́ку нічо́го нія́к нови́ни ново́го новину́
+  о́бмаль одну́ пам’ята́ймо перепочи́нку перепочи́ну перепочи́ти перекуси́ти переказа́ли пере́рва пере́рву
+  пита́єш пізні́ше поговори́ти поговорі́мо поза́ду по́ки помі́чу попо́внити пориба́лю
+  поспіша́ймо поста́вити потрі́бна почу́ваюся приє́мно приєдна́юся принесу́ принеси́ продо́вжуй про́тягом профе́сію
+  ра́зом риболо́вля риболо́влі роби́ти роби́ли робо́та робо́ті розберемо́ся розповісти́ рюкзака́
+  своє́ю свої́й свої́ми свою́ скри́ні спра́ву спра́вах те́мпу тро́хи урожа́ю усіма́ фе́рма фе́рмі хвили́нка
+  бракува́ло бу́де вдає́ться ви́йде води́ всти́гли відпочи́немо ві́зьмеш га́рно годи́нку го́лодно гря́дку добува́ла
+  добува́ли до́сі ду́маю жа́ртів закі́нчити за́тінку зачепи́ло збира́ла збира́ли збира́тися зві́дки змо́жу знайти́
+  зро́бимо зроби́ти зу́стріч ка́жуть ка́мінь конкре́тного коро́тку кра́ще культу́ри ладна́ємо малува́то ма́єш мина́є
+  мно́ю мрі́ю мі́сце насіни́ни неда́вно нове́ нудьгува́ти ньо́го обіця́ю пам’ята́ю пам’ята́єш переку́сиш пла́нах плану́ю
+  поклади́ полива́ли пото́чну потрі́бно прига́дую пригоща́йся підкажі́ть ра́зу рані́ше ре́чі робо́ти розмо́ву руба́ла
+  руба́ли са́пці сказа́ти скри́ню слова́ми спе́ршу спро́буймо спро́буємо схо́же сі́яв таку́ твоя́ ти́хе ти́ху то́чно тре́ба
+  уже́ упійма́ти фе́рми часті́ше ча́су че́рез шокола́дну що́до і́ншим і́нших ї́сти
+  Андрі́ю Андрі́я Андрі́єм Богда́на Богда́не Богда́ном Ві́ктор Ві́ра Ві́ри Ві́ро Га́лю Га́ля Га́лі Дани́ла Дани́ле
+  Дани́ло Дани́лом Дари́на Дари́ни Дари́но Зла́та Зла́ти Зла́то Катери́на Катери́ни Катери́но Ле́ва Ле́ве Ле́вом Ле́сю
+  Ле́ся Ле́сі Лі́да Лі́ди Лі́до Макси́ма Макси́ме Макси́мом Марка́ Марко́ Марко́м Ма́рку Ма́рта Ма́рти Ма́рто Наді́я
+  Наза́ра Наза́ре Наза́ром Окса́на Оле́на Оле́ни Оле́но Оста́па Оста́пе Оста́пом Па́вле Пе́тре Рома́на Рома́не Рома́ном
+  Соломі́я Соломі́є Соломі́ї Софі́я Софі́є Софі́ї Степа́на Степа́не Степа́ном Тара́са Тара́се Тара́сом Яри́на Яри́ни
+  Яри́но І́гор Іри́на Іри́ни Іри́но
+  хвили́нку хви́льку хо́чеш хо́чу ході́мо ціка́во чого́сь
+  вона́ вони́ не́ї не́ю ньо́му ни́ми йому́ во́ду гро́ші гроше́й горі́ по́лі селі́ доро́га доро́гу доро́гою коро́ва коро́ву си́ру хлі́ба ставку́ птахи́ горо́д горо́ду горо́ді горо́дом обі́д грядки́
+  ку́ри гу́си го́ри ці́ни ду́шу кущі́ борщу́ си́ній була́ прийшла́ пішла́ зайшла́ ско́ро ніде́ я́кось ма́буть дя́кувати
+  ді́вчина ді́вчини ді́вчині ді́вчину ді́вчиною копа́ти копа́ю копа́єш копа́є копа́ємо копа́ють копа́в копа́ла копа́ли копа́й чу́ти яка́ яке́ які́ яку́
 `.trim().split(/\s+/));
 
 export function suffixStress(t: string, n: number): number {
   if (n < 2) return -1;
+  // The particle never carries the stress: запита́лася follows запита́ла.
+  const reflexive = /^(.*[аеєиіїоуюяйвлтш])(ся|сь)$/.exec(t);
+  if (reflexive && n >= 3 && /(в|л[аио]|[аяую]ю|[ая]є|[ая]єш|[ая]ємо|[аую]ють|ти)$/.test(reflexive[1])) {
+    const k = suffixStress(reflexive[1], n - (reflexive[2] === 'ся' ? 1 : 0));
+    if (k >= 0) return k;
+  }
+  // збира́тиму and збира́тимеш keep the stress of збира́ти.
+  const future = /^(.+ти)м(у|еш|е|емо|ете|уть)$/.exec(t);
+  if (future) {
+    const base = n - (/^(емо|ете)$/.test(future[2]) ? 2 : 1);
+    return Object.hasOwn(STRESS_DICT, future[1]) ? STRESS_DICT[future[1]] : suffixStress(future[1], base);
+  }
   const rules: Array<[RegExp, number]> = [
+    [/(ція|ції|цію|сія|сії|сію)$/, n - 3],
+    [/(ц|с)ією$/, n - 4],
+    [/іш(ий|а|е|і|у)$/, n - 2],
+    [/іш(ого|ому|ими|ою)$/, n - 3],
+    [/(а|я)ймо$|(а|я)йте$/, n - 2],
+    [/[аяую](ю|є|єш)$/, n - 2],
+    [/[аяую](ємо|єте)$/, n - 3],
     [/(ать|ять|ить|іть|ишся|ешся)$/, n - 1],
     [/(ування|ювання)$/, n - 2],
     [/(ання|яння)$/, n - 2],
@@ -78,6 +124,9 @@ export type IntentKey =
   | 'excited'
   | 'surprised'
   | 'angry'
+  | 'scared'
+  | 'laughing'
+  | 'crying'
   | 'sad'
   | 'tender'
   | 'confused'
@@ -91,6 +140,9 @@ export type ContourStyle =
   | 'excited'
   | 'surprised'
   | 'angry'
+  | 'scared'
+  | 'laughing'
+  | 'crying'
   | 'sad'
   | 'tender'
   | 'confused'
@@ -156,6 +208,28 @@ export const INTENTS: Record<IntentKey, IntentProfile> = {
     slopeMul: 1.35, stressLift: 1.75, crest: 0.22, end: -1.25, periodEndOverride: -3.4,
     decay: 0.03, vowelDur: 0.95, unstressedDur: 0.84, burstMul: 1.45, tiltMul: 1.44,
     jitterMul: 1.75, oqShift: -0.11, taShift: -0.008, reaction: 'lively', contourStyle: 'angry'
+  },
+  // Fear (CREMA-D): a high, narrow, slightly shaky voice at about the usual pace, louder but hardly brighter.
+  scared: {
+    pace: 1.04, comma: 0.9, pauseMul: 0.92, gain: 1.04, pitch: 2, range: 0.8,
+    slopeMul: 0.7, stressLift: 1.1, crest: 0.4, end: -0.3, periodEndOverride: -0.9,
+    decay: 0.06, vowelDur: 1.0, unstressedDur: 0.95, burstMul: 1.05, tiltMul: 1.05,
+    breathAdd: 0.03, tremor: 0.1, jitterMul: 1.4, oqShift: 0.02, taShift: 0, reaction: 'lively', contourStyle: 'scared'
+  },
+  // Words through laughter: slower, higher and breathy, the vowels stretched by the jerks of the laugh.
+  laughing: {
+    pace: 0.92, comma: 1.0, pauseMul: 1.0, gain: 1.04, pitch: 1.0, range: 1.25,
+    slopeMul: 0.6, stressLift: 1.3, crest: 0.45, end: -0.5, periodEndOverride: -1.3,
+    decay: 0.06, vowelDur: 1.15, unstressedDur: 1.0, burstMul: 1.0, tiltMul: 1.05,
+    breathAdd: 0.06, oqShift: 0.03, taShift: 0.004, reaction: 'lively', contourStyle: 'laughing'
+  },
+  // Words through tears: slow, high, shaking and breathy, with long pauses for the sobs.
+  crying: {
+    pace: 0.84, comma: 1.5, pauseMul: 1.6, gain: 0.9, pitch: 1.0, range: 1.1,
+    slopeMul: 1.2, stressLift: 0.9, crest: 0.55, end: -0.8, periodEndOverride: -2.4,
+    decay: 0.2, vowelDur: 1.2, unstressedDur: 1.05, burstMul: 0.75, tiltMul: 0.8,
+    breathAdd: 0.07, tremor: 0.2, jitterMul: 1.6, softOnset: true,
+    oqShift: 0.08, taShift: 0.012, reaction: 'trailing', contourStyle: 'crying'
   },
   sad: {
     pace: 0.82, comma: 1.45, pauseMul: 1.38, gain: 0.86, pitch: -2.2, range: 0.74,
@@ -241,6 +315,14 @@ export interface InterjectionProfile {
 
 export const REACTION_JOINER_SRC =
   /(?:м+(?:[-‑–]м+)+|а+(?:[-‑–]а+)+|о+(?:[-‑–]о+)+|у+(?:[-‑–]у+)+|е+(?:[-‑–]е+)+|і+(?:[-‑–]і+)+|о+-?г+о+(?:[-‑–]г+о+)*|е+-?г+е+(?:[-‑–]г+е+)*[-‑–]?й?|г+е+й[-‑–]г+е+й|о+й[-‑–]й+о+й(?:[-‑–]й+о+й)*|о+й(?:[-‑–]о+й)+|а+й[-‑–]я+й(?:[-‑–]я+й)*|а+й(?:[-‑–]а+й)+|н+у+[-‑–]н+у+|о+п+[-‑–]п+а+|о+в+[-‑–]в+а+|к+у+[-‑–]к+у+|т+у+к[-‑–]т+у+к|к+х+м+[-‑–]к+х+м+|к+х+е+(?:[-‑–]к+х+е+)*|г+[иі][-‑–]г+[иі](?:[-‑–]г+[иі])*|о+х[-‑–]о+х|а+х[-‑–]а+х|е+х[-‑–]е+х|у+х[-‑–]т[иы]+|т+с+[-‑–]с+|ш+[-‑–]ш+|п+ф+[-‑–]ф+|б+р+[-‑–]р+|а+(?:[-‑–][хг][аео])+|[іи]+(?:[-‑–][хг][іи])+|(?:м+у+а+|б+у+а+|у+а+)(?:[-‑–]?[хг]а+)+|(?:п+ф+|п+х+)[-‑–]?[хф]?[аео](?:[-‑–][хф]?[аео])*|(?:х[аіиеоє]|г[аіиео])(?:[-‑–](?:х[аіиеоє]|г[аіиео]))+)/u.source;
+
+/** Seconds for a letter written `run` times. A long call keeps growing past its usual limit, only slower. */
+export function drawnLength(duration: number, stretch: number, cap: number, run: number): number {
+  const wish = duration + stretch * (run - 1);
+  return wish <= cap || cap < 0.3 ? Math.min(cap, wish) : Math.min(cap * 1.7, cap + (wish - cap) * 0.45);
+}
+/** The same for a vowel inside an ordinary word, as a factor. */
+export const drawnFactor = (run: number): number => run <= 5 ? 1 + 0.58 * (run - 1) : Math.min(5, 3.32 + 0.22 * (run - 5));
 
 export const INTERJECTIONS: InterjectionProfile[] = [
   // Здивування, поклик та раптові вигуки (UK)
@@ -868,7 +950,7 @@ export const INTERJECTIONS: InterjectionProfile[] = [
     breathCurve: [0.05, 0.11, 0.25]
   },
   {
-    pattern: /^(а+)(х+)(а+)(х+)$/u,
+    pattern: /^(а+)(х{2,})(а+)(х+)$/u, // "Ахах" is a laugh.
     vowel: 2,
     duration: [0.115, 0.068, 0.140, 0.092],
     stretch: [0.032, 0.025, 0.045, 0.055],
@@ -1194,7 +1276,7 @@ export const INTERJECTIONS: InterjectionProfile[] = [
     tiltRange: [3900, 2600]
   },
   {
-    pattern: /^(?:х[еє]х+|к+х+е+(?:к+х+е+)*|х[еє](?:х[еє])+)$/u,
+    pattern: /^(?:х[еє]х+|к+х+е+(?:к+х+е+)*|(?:х+[еє]+){2,}х*)$/u,
     vowel: 1,
     duration: [0.050, 0.088],
     stretch: [0, 0.018],
@@ -1204,7 +1286,7 @@ export const INTERJECTIONS: InterjectionProfile[] = [
     trailing: [0.4, 0.9, -2.0],
     style: 'laugh',
     laughKind: 'chuckle',
-    syllablePattern: /(к?)(х+)([еє]+)(х*)/gu,
+    syllablePattern: /(к?)(х+)([еє]+)(х+$)?/gu,
     syllableDur: [0.042, 0.052, 0.084, 0.048],
     syllableStretch: [0.006, 0.010, 0.020, 0.008],
     oqRange: [0.54, 0.68],
@@ -1228,7 +1310,7 @@ export const INTERJECTIONS: InterjectionProfile[] = [
     tiltRange: [5400, 3900]
   },
   {
-    pattern: /^(?:му+а+|бу+а+)(?:[гх]а+){2,}$/u,
+    pattern: /^(?:му+а*|бу+а+)(?:[гх]+а+){2,}х*$/u,
     vowel: 2,
     duration: [0.062, 0.082, 0.135],
     stretch: [0.01, 0.02, 0.03],
@@ -1238,7 +1320,7 @@ export const INTERJECTIONS: InterjectionProfile[] = [
     trailing: [0.8, 1.8, -3.0],
     style: 'laugh',
     laughKind: 'deep',
-    syllablePattern: /(м|б)(у+)(а+)|([гх])(а+)/gu,
+    syllablePattern: /(м|б)(у+)(а+)?|([гх])(а+)/gu,
     syllableDur: [0.060, 0.084, 0.125, 0.058, 0.135],
     syllableStretch: [0.010, 0.018, 0.028, 0.012, 0.030],
     oqRange: [0.47, 0.63],
@@ -1281,7 +1363,7 @@ export const INTERJECTIONS: InterjectionProfile[] = [
     vibrato: true
   },
   {
-    pattern: /^(?:а+(?:[гх]а+){2,}|(?:[гх][аіео]){2,}[аіео]*)$/u,
+    pattern: /^(?:а+(?:[гх]+а+){2,}х*|а+(?:ха+)+х+|х+а+х*|(?:[гх]+[аіео]+){2,}х*)$/u,
     vowel: 1,
     duration: [0.048, 0.095],
     stretch: [0, 0.02],
@@ -1291,7 +1373,7 @@ export const INTERJECTIONS: InterjectionProfile[] = [
     trailing: [1.4, 2.0, -1.8],
     style: 'laugh',
     laughKind: 'open',
-    syllablePattern: /([гх])([аіео]+)|(а+)/gu,
+    syllablePattern: /([гх])([аіео]+)|(а+)|(х)х*$/gu,
     syllableDur: [0.048, 0.095, 0.082],
     syllableStretch: [0.010, 0.024, 0.020],
     oqRange: [0.48, 0.62],
@@ -1981,13 +2063,25 @@ export const isStressMark = (ch: string) => ch === STRESS_MARK || ch === '´';
 
 const HUM_WORD = /м+(?:[-‑–]м+)+/u.source;
 const FOCUS_WORD = HUM_WORD + '|' + /(?:\d+(?:[-‑–][\p{L}]+)?|[\p{L}\p{M}'’ʼ´]+)/u.source;
-const FOCUS_MARK = /\*\*/u.source + '(' + FOCUS_WORD + ')' + /\*\*/u.source;
+// **слово** from the editor, or *слово* written by hand.
+const FOCUS_MARK = /(?<!\*)\*\*?/u.source + '(' + FOCUS_WORD + ')' + /\*\*?(?!\*)/u.source;
 export const focusMatches = (text: string) => text.matchAll(new RegExp(FOCUS_MARK, 'giu'));
+/** Where each marked word begins in the text. */
+export const focusStarts = (text: string) => new Set(Array.from(focusMatches(text), m => (m.index ?? 0) + m[0].indexOf(m[1])));
+// ~these words~ are whispered.
+export const whisperedLetters = (text: string) => {
+  const marked = new Set<number>();
+  let k = 0, open = -1;
+  for (const ch of text) { if (ch === '~') open = open < 0 ? k : -1; else if (open >= 0) marked.add(k); k++; }
+  // An unclosed ~ marks nothing.
+  if (open >= 0) for (const i of [...marked]) if (i > open) marked.delete(i);
+  return marked;
+};
 
 export function toggleTextFocus(text: string, start: number, end: number) {
   for (const word of text.matchAll(new RegExp(FOCUS_MARK + '|' + FOCUS_WORD, 'giu'))) {
-    const marked = word[0].startsWith('**');
-    const plain = marked ? word[0].slice(2, -2) : word[0];
+    const marked = word[0].startsWith('*');
+    const plain = marked ? word[1] : word[0];
     const from = word.index ?? 0;
     const to = from + word[0].length;
     if (start < from || end > to || !/\p{L}/u.test(plain)) continue;
@@ -2276,10 +2370,16 @@ export interface Segment {
   isFocus?: boolean;
   isReactionCore?: boolean;
   isFinalVowel?: boolean;
+  /** The phrase asks with a question word or offers a last choice, so it falls at the end. */
+  settles?: boolean;
   isTail?: boolean;
   wordInitial?: boolean;
   wordFinal?: boolean;
   phraseKind?: string;
+  /** On a pause: two or more exclamation marks, so the sentence before it is shouted. */
+  shout?: boolean;
+  /** Written between ~ marks: said without voice. */
+  whisper?: boolean;
   phrase?: PhraseMeta;
   p?: number;
   level?: number;
@@ -2481,7 +2581,7 @@ function interjectionSegments(letters: string[], tk: RawToken, allowContextual =
       sounds.push(mkPh(baseKey, tkSrc[first], {
         w,
         char: run[0],
-        dur0: Math.min(capVal, durVal + stretchVal * (run.length - 1)),
+        dur0: drawnLength(durVal, stretchVal, capVal, run.length),
         repeatSrc: run.length > 1 ? tkSrc.slice(first, at) : undefined
       }));
     }
@@ -2498,7 +2598,7 @@ function interjectionSegments(letters: string[], tk: RawToken, allowContextual =
   return null;
 }
 
-function wordToSegments(tk: RawToken, allowContextual = false, isSong = false): Segment[] {
+function wordToSegments(tk: RawToken, allowContextual = false, isSong = false, context = -1): Segment[] {
   let orig = (tk.letters ?? []).slice();
   let letters = orig.map(c => Array.from(c.toLowerCase())[0] || c);
   let src = (tk.src as number[]).slice();
@@ -2626,7 +2726,7 @@ function wordToSegments(tk: RawToken, allowContextual = false, isSong = false): 
       }
       const runLen = j - i;
       if ((isSong && runLen >= 2) || runLen >= 3) {
-        cur.durMul = Math.min(3.4, cur.durMul + 0.58 * (runLen - 1));
+        cur.durMul = isSong ? Math.min(3.4, cur.durMul + 0.58 * (runLen - 1)) : cur.durMul * drawnFactor(runLen);
         cur.repeatSrc = out.slice(i, j).map(s => s.srcIdx);
         cur.letterWidth = ((out[j - 1].li ?? cur.li ?? 0) - (cur.li ?? 0)) + 1;
         if (!isSong && runLen >= 3) cur.isStressed = true;
@@ -2663,10 +2763,12 @@ function wordToSegments(tk: RawToken, allowContextual = false, isSong = false): 
     if (stressK < 0) {
       const forcedK = vIdx.findIndex(idx => out[idx].isStressed);
       if (forcedK >= 0) stressK = forcedK;
+      else if (context >= 0 && !isLatin) stressK = Math.min(n - 1, context);
       else if (!isLatin && Object.hasOwn(STRESS_DICT, text)) stressK = Math.min(n - 1, STRESS_DICT[text]);
       else if (isFunc) stressK = -1;
       else {
-        const sk = isLatin ? -1 : suffixStress(text, n);
+        const known = isLatin || isSong ? -1 : dictionaryStress(text, n);
+        const sk = isLatin || known >= 0 ? known : suffixStress(text, n);
         stressK = sk >= 0 ? Math.min(n - 1, sk) : (n <= 2 ? 0 : n - 2);
       }
     }
@@ -2682,7 +2784,7 @@ function wordToSegments(tk: RawToken, allowContextual = false, isSong = false): 
 export function textToSegments(rawText: string, options: { isSong?: boolean } = {}): Segment[] {
   const isSong = Boolean(options.isSong);
   const raw = Array.from(rawText);
-  const focusStarts = new Set(Array.from(focusMatches(rawText), m => (m.index ?? 0) + 2));
+  const focused = focusStarts(rawText);
   const humJoiners = new Set<number>();
   for (const match of rawText.matchAll(new RegExp(/(?<![\p{L}\p{M}])/u.source + REACTION_JOINER_SRC + /(?![\p{L}\p{M}])/u.source, 'giu'))) {
     for (let i = 0; i < match[0].length; i++) {
@@ -2710,7 +2812,7 @@ export function textToSegments(rawText: string, options: { isSong?: boolean } = 
       offset += ch.length;
       k++;
     } else if (isLetter(ch) && !isApos(ch)) {
-      if (!cur) cur = { type: 'word', letters: [], src: [], mark: -1, focus: focusStarts.has(offset) };
+      if (!cur) cur = { type: 'word', letters: [], src: [], mark: -1, focus: focused.has(offset) };
       cur.letters!.push(ch);
       (cur.src as number[]).push(k);
       offset += ch.length;
@@ -2770,7 +2872,7 @@ export function textToSegments(rawText: string, options: { isSong?: boolean } = 
         suffix,
         srcFrom: startK,
         srcTo: k - 1,
-        focus: focusStarts.has(startOff)
+        focus: focused.has(startOff)
       });
     } else if (ch === '-' || ch === '–' || ch === '—') {
       const joiner = cur && raw[k + 1] && isLetter(raw[k + 1]) && (cur.letters?.length ?? 0) > 0;
@@ -2867,17 +2969,27 @@ export function textToSegments(rawText: string, options: { isSong?: boolean } = 
     else if (s.includes('…') || (s.match(/\./g) || []).length >= 3) kind = 'ellipsis';
     else if (s.includes('.')) kind = 'period';
     if (segs.length && segs[segs.length - 1].type !== 'pause') {
-      segs.push({ type: 'pause', kind, char: s[0], srcIdx: pending.src, dur: 0, durMul: 1, t0: 0, t1: 0 });
+      segs.push({ type: 'pause', kind, shout: (s.match(/!/g) || []).length >= 2, char: s[0], srcIdx: pending.src, dur: 0, durMul: 1, t0: 0, t1: 0 });
     }
     pending = null;
   };
 
+  const plain = resolvedTokens.map(tk => tk.type === 'word' ? tk.letters!.filter(c => !APOSTROPHES.includes(c)).join('').toLowerCase() : '');
+  const sentenceAt = (idx: number) => {
+    const ends = (i: number) => i < 0 || i >= plain.length || '.!?…'.includes(resolvedTokens[i].ch || ' ');
+    let from = idx, to = idx;
+    while (!ends(from - 1)) from--;
+    while (!ends(to + 1)) to++;
+    return plain.slice(from, to + 1).filter(Boolean);
+  };
   for (let idx = 0; idx < resolvedTokens.length; idx++) {
     const tk = resolvedTokens[idx];
     if (tk.type === 'word') {
       const nextTk = resolvedTokens[idx + 1];
       const allowCtx = nextTk?.type === 'punct' && '!?…'.includes(nextTk.ch || '');
-      const phs = wordToSegments(tk, allowCtx, isSong);
+      const vowels = Array.from(plain[idx]).filter(c => VOWELS.includes(c)).length;
+      const context = isSong || vowels < 2 ? -1 : contextStress(plain[idx], vowels, plain[idx - 1], plain[idx + 1], sentenceAt(idx));
+      const phs = wordToSegments(tk, allowCtx, isSong, context);
       if (!phs.length) continue;
       flushPunct();
       if (prevWasWord) segs.push({ type: 'gap', char: ' ', srcIdx: phs[0].srcIdx, func: prevFunc || phs[0].w?.isFunc, dur: 0, durMul: 1, t0: 0, t1: 0 });

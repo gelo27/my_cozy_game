@@ -11,6 +11,7 @@ import { BridgePanel } from './BridgePanel';
 import { MusicPanel } from './MusicPanel';
 import { NpcVoicePanel } from './NpcVoicePanel';
 import { CharacterVoicePanel } from './CharacterVoicePanel';
+import { AirwayVoicePanel } from './AirwayVoicePanel';
 import { CavePanel } from './CavePanel';
 import { FireworksPanel } from './FireworksPanel';
 import { ScenePanel } from './ScenePanel';
@@ -277,6 +278,7 @@ export const EditorUI: React.FC<EditorUIProps> = (props) => {
         </React.Suspense>}
         {tab === 'music' && <MusicPanel />}
         {tab === 'voice' && <>
+          <AirwayVoicePanel voice={world.gameplay.npcVoice} />
           <CharacterVoicePanel gameplay={world.gameplay} />
           <NpcVoicePanel voice={world.gameplay.npcVoice} />
         </>}
@@ -2133,10 +2135,10 @@ const DebugTab: React.FC<EditorUIProps> = ({ engine, stats, isWireframe, onToggl
             value={playerModel.hair.style ?? ''}
             disabled={hairLoading}
             onChange={async (event) => {
-              const id = event.currentTarget.value as Hairstyle | '';
+              const id = event.currentTarget.value as Hairstyle;
               setHairLoading(true);
               try {
-                await playerModel.hair.setStyle(id || null);
+                await playerModel.hair.setStyle(id);
               } catch {
                 notify('Не вдалося завантажити зачіску', 'warn');
               } finally {
@@ -2144,7 +2146,6 @@ const DebugTab: React.FC<EditorUIProps> = ({ engine, stats, isWireframe, onToggl
               }
             }}
           >
-            <option value="">Оригінальна</option>
             {Object.entries(hairstyles).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
           </select>
         </label>

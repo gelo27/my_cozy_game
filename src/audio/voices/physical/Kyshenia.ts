@@ -73,13 +73,16 @@ export const bars: Bar[] = [
   ['C', '- 4'],
 ];
 
+/** How strong the singer is beside the band. */
+export const KYSHENIA_VOICE = 0.56;
+
 export function kysheniaScore() {
   const score = bars.flatMap(([, ...lead]) => lead).join('\n');
   return { ...parseSong(score, bpm, 0, true), style: 'dance', legato: true };
 }
 
 export function mixKyshenia(ctx: OfflineAudioContext, vocal: AudioNode, output: AudioNode, start: number): void {
-  const instrument = createSongMix(ctx, vocal, output, 0.56);
+  const instrument = createSongMix(ctx, vocal, output, KYSHENIA_VOICE);
   const bass = instrument('upright', Object.values(chords).flatMap(c => c.slice(0, 2)));
   const mandolin = instrument('mandolin', [...Object.values(chords).flatMap(c => c.slice(2)), 71, 72, 74, 76]);
   const shaker = instrument('shaker', [60]);

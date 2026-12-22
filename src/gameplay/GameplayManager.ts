@@ -255,6 +255,7 @@ export class GameplayManager {
     terrain: ConstructorParameters<typeof FishingSystem>[1],
     private readonly particles?: ConstructorParameters<typeof PetSystem>[2]
   ) {
+    window.setTimeout(() => void this.npcVoice.warmUp(), 1500);
     this.fishing = new FishingSystem(scene, terrain, particles);
     this.fishing.algae = props.algae;
     this.pets = new PetSystem(scene, terrain, particles);
@@ -1146,7 +1147,7 @@ export class GameplayManager {
     void this.npcVoice.sing(worker, worker.model.group.position, song, () => {
       group.stop();
       this.songGroup = undefined;
-    }, lineup).then((started) => {
+    }, lineup, group.backing).then((started) => {
       if (!started) this.onNotify(t('workers.songUnavailable'), 'info');
     });
   }

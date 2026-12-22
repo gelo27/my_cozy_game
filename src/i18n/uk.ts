@@ -13,6 +13,7 @@ export const uk: Record<TKey, string> = {
   'pause.voice': 'Голоси NPC',
   'pause.voiceLanguage': 'Мова NPC',
   'pause.voiceLanguageAuto': 'Як в інтерфейсі',
+  'pause.voiceCredits': 'Наголоси й вимова: OpenRussian.org (CC BY-SA 4.0), CMU Pronouncing Dictionary, lang-uk',
   'dozer.lowerBlade': 'Опустити відвал',
   'dozer.bladeMouse': 'ЛКМ',
   'dozer.raiseBlade': 'Підняти відвал',

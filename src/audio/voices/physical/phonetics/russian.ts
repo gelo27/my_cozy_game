@@ -10,6 +10,8 @@ import {
   EN_RULES,
   EN_WORDS,
   INTERJECTIONS,
+  drawnFactor,
+  drawnLength,
   IOT_GLIDE_MIN,
   InterjectionProfile,
   LaughKind,
@@ -19,9 +21,10 @@ import {
   REACTION_JOINER_SRC,
   Segment,
   WordMeta,
-  focusMatches,
+  focusStarts,
   isStressMark
 } from './ukrainian';
+import { russianStress } from './RussianStress';
 
 export const RU_VOWELS = 'аоуэыияюеё';
 export const RU_DIGIT_WORDS = ['ноль', 'один', 'два', 'три', 'четыре', 'пять', 'шесть', 'семь', 'восемь', 'девять'];
@@ -35,7 +38,9 @@ export const RU_FUNC_WORDS = new Set([
 
 export const RU_WH_WORDS = new Set([
   'где', 'куда', 'откуда', 'когда', 'почему', 'зачем', 'кто', 'что', 'какой', 'какая',
-  'какое', 'какие', 'чей', 'чья', 'чьё', 'чьи', 'сколько', 'как'
+  'какое', 'какие', 'чей', 'чья', 'чьё', 'чьи', 'сколько', 'как',
+  'кого', 'кому', 'кем', 'ком', 'чего', 'чему', 'чем', 'чём', 'какого', 'какому', 'каким', 'каком', 'какую', 'каких', 'какими',
+  'чьего', 'чьему', 'чьим', 'чьём', 'чьей', 'чью', 'чьих', 'отчего', 'насколько', 'который', 'которая', 'которое', 'которые', 'которую'
 ]);
 
 export const RU_FULL_SOFT = new Set(['т', 'д', 'н', 'с', 'з', 'л', 'р', 'ч', 'щ']);
@@ -66,7 +71,8 @@ export const RU_MIN_DURATION: Record<string, number> = {
 export const RU_PHONEMES: Record<string, PhonemeSpec> = {
   // Гласные (ударные и редуцированные)
   'а': PHONEMES['а'],
-  'ɐ': { ...PHONEMES['а'], f1: 615, f2: 1320, f3: 2520, f4: 3480, dur: 0.086, jaw: 0.68, tongueX: 0.42, tongueY: 0.25 },
+  // A live Moscow-norm speaker (Lingua Libre) opens the first pretonic [ɐ] as wide as a stressed а, a little further forward.
+  'ɐ': { ...PHONEMES['а'], f1: 740, f2: 1400, f3: 2520, f4: 3480, dur: 0.096, jaw: 0.68, tongueX: 0.42, tongueY: 0.25 },
   'ə': { ...PHONEMES['а'], f1: 490, f2: 1380, f3: 2500, f4: 3450, dur: 0.064, jaw: 0.46, tongueX: 0.50, tongueY: 0.46 },
   'о': { ...PHONEMES['о'], f1: 485, f2: 860, f3: 2440, f4: 3400, dur: 0.115 },
   'у': { ...PHONEMES['у'], f1: 315, f2: 690, f3: 2300, f4: 3300, dur: 0.112 },
@@ -75,10 +81,11 @@ export const RU_PHONEMES: Record<string, PhonemeSpec> = {
   // Безударное финальное -е после мягких согласных (на по́лке, в ко́мнате, мо́ре): передний [e̽]
   'ɛ': { ...PHONEMES['е'], f1: 435, f2: 1910, f3: 2630, f4: 3540, dur: 0.082, jaw: 0.44, tongueX: 0.78, tongueY: 0.68 },
   'и': { ...PHONEMES['і'], dur: 0.110 },
-  'ɪ': { ...PHONEMES['и'], f1: 395, f2: 1960, f3: 2740, f4: 3550, dur: 0.074, jaw: 0.36, tongueX: 0.78, tongueY: 0.74 },
+  // Иканье lands almost on [i] (лиса, пятно), not on the Ukrainian и.
+  'ɪ': { ...PHONEMES['і'], f1: 300, f2: 2200, f3: 2850, f4: 3650, dur: 0.074, jaw: 0.26, tongueX: 0.88, tongueY: 0.86 },
   'ы': {
     ...PHONEMES['и'],
-    f1: 355, f2: 1380, f3: 2320, f4: 3380, dur: 0.105, cIdx: 13,
+    f1: 355, f2: 1460, f3: 2320, f4: 3380, dur: 0.105, cIdx: 13,
     areas: [1.35, 1.15, 0.98, 0.92, 0.95, 1.08, 1.32, 1.65, 2.02, 2.25, 2.15, 1.65, 1.05, 0.78, 0.82, 1.05, 1.35, 1.55, 1.65, 1.65, 1.55, 1.45, 1.32, 1.18],
     jaw: 0.38, tongueX: 0.42, tongueY: 0.74, tongueTip: 0.15, lips: 0.05
   },
@@ -562,7 +569,7 @@ const RU_INTERJECTIONS: InterjectionProfile[] = [
     tiltRange: [3900, 2600]
   },
   {
-    pattern: /^(?:х[еэ]х+|к+х+[еэ]+(?:к+х+[еэ]+)*|х[еэ](?:х[еэ])+)$/u,
+    pattern: /^(?:х[еэ]х+|к+х+[еэ]+(?:к+х+[еэ]+)*|(?:х+[еэ]+){2,}х*)$/u,
     vowel: 1,
     duration: [0.050, 0.088],
     stretch: [0, 0.018],
@@ -572,7 +579,7 @@ const RU_INTERJECTIONS: InterjectionProfile[] = [
     trailing: [0.4, 0.9, -2.0],
     style: 'laugh',
     laughKind: 'chuckle',
-    syllablePattern: /(к?)(х+)([еэ]+)(х*)/gu,
+    syllablePattern: /(к?)(х+)([еэ]+)(х+$)?/gu,
     syllableDur: [0.042, 0.052, 0.084, 0.048],
     syllableStretch: [0.006, 0.010, 0.020, 0.008],
     oqRange: [0.54, 0.68],
@@ -596,7 +603,7 @@ const RU_INTERJECTIONS: InterjectionProfile[] = [
     tiltRange: [5400, 3900]
   },
   {
-    pattern: /^(?:му+а+|бу+а+)(?:[гх]а+){2,}$/u,
+    pattern: /^(?:му+а*|бу+а+)(?:[гх]+а+){2,}х*$/u,
     vowel: 2,
     duration: [0.062, 0.082, 0.135],
     stretch: [0.01, 0.02, 0.03],
@@ -606,7 +613,7 @@ const RU_INTERJECTIONS: InterjectionProfile[] = [
     trailing: [0.8, 1.8, -3.0],
     style: 'laugh',
     laughKind: 'deep',
-    syllablePattern: /(м|б)(у+)(а+)|([гх])(а+)/gu,
+    syllablePattern: /(м|б)(у+)(а+)?|([гх])(а+)/gu,
     syllableDur: [0.060, 0.084, 0.125, 0.058, 0.135],
     syllableStretch: [0.010, 0.018, 0.028, 0.012, 0.030],
     oqRange: [0.47, 0.63],
@@ -649,7 +656,7 @@ const RU_INTERJECTIONS: InterjectionProfile[] = [
     vibrato: true
   },
   {
-    pattern: /^(?:а+(?:ха+){2,}|(?:х[аиео]){2,}[аиео]*)$/u,
+    pattern: /^(?:а+(?:х+а+){2,}х*|а+(?:ха+)+х+|х+а+х*|(?:х+[аиео]+){2,}х*)$/u,
     vowel: 1,
     duration: [0.048, 0.095],
     stretch: [0, 0.02],
@@ -659,7 +666,7 @@ const RU_INTERJECTIONS: InterjectionProfile[] = [
     trailing: [1.4, 2.0, -1.8],
     style: 'laugh',
     laughKind: 'open',
-    syllablePattern: /(х)([аиео]+)|(а+)/gu,
+    syllablePattern: /(х)([аиео]+)|(а+)|(х)х*$/gu,
     syllableDur: [0.048, 0.095, 0.082],
     syllableStretch: [0.010, 0.024, 0.020],
     oqRange: [0.48, 0.62],
@@ -892,7 +899,7 @@ function ruInterjectionSegments(letters: string[], tk: RawToken, allowContextual
       sounds.push(mkRuPh(phKey, tkSrc[first], {
         w,
         char: rawCh,
-        dur0: Math.min(capVal, durVal + stretchVal * (run.length - 1)),
+        dur0: drawnLength(durVal, stretchVal, capVal, run.length),
         repeatSrc: run.length > 1 ? tkSrc.slice(first, at) : undefined
       }));
     }
@@ -919,7 +926,7 @@ const RU_CHN_TO_SHN = new Set(['конечно', 'скучно', 'нарочно
 
 const RU_IOT_MAP: Record<string, string> = { 'я': 'а', 'ю': 'у', 'е': 'е', 'ё': 'о' };
 
-function ruWordToSegments(tk: RawToken, allowContextual = false, isSong = false): Segment[] {
+function ruWordToSegments(tk: RawToken, allowContextual = false, isSong = false, previous = ''): Segment[] {
   let orig = (tk.letters ?? []).slice();
   let letters = orig.map(c => Array.from(c.toLowerCase())[0] || c);
   let src = (tk.src as number[]).slice();
@@ -956,6 +963,9 @@ function ruWordToSegments(tk: RawToken, allowContextual = false, isSong = false)
   }
   const nSyll = vowelLetterIdxs.length;
   const isFunc = (!isSong && mark < 0 && nSyll <= 1 && RU_FUNC_WORDS.has(spelling)) || nSyll === 0;
+  const known = isLatin || isSong || mark >= 0 || letters.includes('ё') ? undefined : russianStress(spelling, nSyll, previous);
+  // «Идет» is read as «идёт».
+  if (known?.yo && letters[vowelLetterIdxs[known.index]] === 'е') letters[vowelLetterIdxs[known.index]] = 'ё';
   let stressedLetterIdx = -1;
 
   if (nSyll > 0) {
@@ -970,6 +980,8 @@ function ruWordToSegments(tk: RawToken, allowContextual = false, isSong = false)
       stressedLetterIdx = vowelLetterIdxs[k];
     } else if (isFunc) {
       stressedLetterIdx = -1;
+    } else if (known) {
+      stressedLetterIdx = vowelLetterIdxs[known.index];
     } else {
       const sk = isLatin ? -1 : ruSuffixStress(spelling, nSyll);
       const k = sk >= 0 ? Math.min(nSyll - 1, sk) : (nSyll <= 2 ? 0 : nSyll - 2);
@@ -1195,7 +1207,7 @@ function ruWordToSegments(tk: RawToken, allowContextual = false, isSong = false)
       }
       const runLen = j - i;
       if ((isSong && runLen >= 2) || runLen >= 3) {
-        cur.durMul = Math.min(3.4, cur.durMul + 0.58 * (runLen - 1));
+        cur.durMul = isSong ? Math.min(3.4, cur.durMul + 0.58 * (runLen - 1)) : cur.durMul * drawnFactor(runLen);
         cur.repeatSrc = out.slice(i, j).map(s => s.srcIdx);
         cur.letterWidth = ((out[j - 1].li ?? cur.li ?? 0) - (cur.li ?? 0)) + 1;
         cur.isStressed = out.slice(i, j).some(s => s.isStressed) || (!isSong && runLen >= 3);
@@ -1324,7 +1336,7 @@ function ruWordToSegments(tk: RawToken, allowContextual = false, isSong = false)
 export function ruTextToSegments(rawText: string, options: { isSong?: boolean } = {}): Segment[] {
   const isSong = Boolean(options.isSong);
   const raw = Array.from(rawText);
-  const focusStarts = new Set(Array.from(focusMatches(rawText), m => (m.index ?? 0) + 2));
+  const focused = focusStarts(rawText);
   const humJoiners = new Set<number>();
   const RU_REACTION_JOINER = '(?:' + REACTION_JOINER_SRC + '|' + /(?:ы+(?:[-‑–]ы+)+|э+(?:[-‑–]э+)+|о+й[-‑–]ё+й(?:[-‑–]ё+й)*|э+-?г+е+(?:[-‑–]г+е+)*[-‑–]?й?|и+(?:[-‑–]х[и]+)+|х[еэ](?:[-‑–]х[еэ])+)/.source + ')';
   for (const match of rawText.matchAll(new RegExp(/(?<![\p{L}\p{M}])/u.source + RU_REACTION_JOINER + /(?![\p{L}\p{M}])/u.source, 'giu'))) {
@@ -1354,7 +1366,7 @@ export function ruTextToSegments(rawText: string, options: { isSong?: boolean } 
       offset += ch.length;
       k++;
     } else if (isLetter(ch) && !isApos(ch)) {
-      if (!cur) cur = { type: 'word', letters: [], src: [], mark: -1, focus: focusStarts.has(offset) };
+      if (!cur) cur = { type: 'word', letters: [], src: [], mark: -1, focus: focused.has(offset) };
       cur.letters!.push(ch);
       (cur.src as number[]).push(k);
       offset += ch.length;
@@ -1414,7 +1426,7 @@ export function ruTextToSegments(rawText: string, options: { isSong?: boolean } 
         suffix,
         srcFrom: startK,
         srcTo: k - 1,
-        focus: focusStarts.has(startOff)
+        focus: focused.has(startOff)
       });
     } else if (ch === '-' || ch === '–' || ch === '—') {
       const joiner = cur && raw[k + 1] && isLetter(raw[k + 1]) && (cur.letters?.length ?? 0) > 0;
@@ -1503,7 +1515,8 @@ export function ruTextToSegments(rawText: string, options: { isSong?: boolean } 
     if (tk.type === 'word') {
       const nextTk = resolvedTokens[idx + 1];
       const allowCtx = nextTk?.type === 'punct' && '!?…'.includes(nextTk.ch || '');
-      const phs = ruWordToSegments(tk, allowCtx, isSong);
+      const before = resolvedTokens[idx - 1]?.letters?.join('').toLowerCase();
+      const phs = ruWordToSegments(tk, allowCtx, isSong, before);
       if (phs.length) wordSegGroups.push({ kind: 'word', phs });
     } else {
       wordSegGroups.push({ kind: 'punct', ch: tk.ch!, src: tk.src as number });
@@ -1562,7 +1575,7 @@ export function ruTextToSegments(rawText: string, options: { isSong?: boolean } 
     else if (s.includes('…') || (s.match(/\./g) || []).length >= 3) kind = 'ellipsis';
     else if (s.includes('.')) kind = 'period';
     if (segs.length && segs[segs.length - 1].type !== 'pause') {
-      segs.push({ type: 'pause', kind, char: s[0], srcIdx: pending.src, dur: 0, durMul: 1, t0: 0, t1: 0 });
+      segs.push({ type: 'pause', kind, shout: (s.match(/!/g) || []).length >= 2, char: s[0], srcIdx: pending.src, dur: 0, durMul: 1, t0: 0, t1: 0 });
     }
     pending = null;
   };

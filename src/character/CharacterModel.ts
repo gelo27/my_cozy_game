@@ -8,7 +8,7 @@ import { createTool, loadToolModel, type ToolModelId } from './ToolModels';
 import { FarmingMeshGenerator } from '../farming/FarmingMeshGenerator';
 import { BakedLocomotion } from './BakedLocomotion';
 import { applyFaceShader, FaceAnimation } from './FaceAnimation';
-import { CharacterHair } from './CharacterHair';
+import { applyHairShader, CharacterHair } from './CharacterHair';
 import { applyClothingShader, CLOTHING_OVERLAY, loadCharacterClothing, type CharacterClothingId } from './CharacterClothing';
 import type { NpcAtlasRegion, NpcRenderPart } from './NpcAppearance';
 import { preloadCharacterAppearance, type CharacterAppearance } from './CharacterAppearance';
@@ -37,8 +37,22 @@ export interface AnimationState {
   velocity3D?: THREE.Vector3;
 }
 
+/** Handlebar the rider holds: both grips in world space and the bars' turn (rad, + towards +X). */
+export interface BarHold {
+  right: THREE.Vector3;
+  left: THREE.Vector3;
+  steer: number;
+}
+
 /** Blocky character (6-bone rig, clips named in CAPS: locomotion, jump phases, swimming, tool use). */
 const MODEL_URL = `${import.meta.env.BASE_URL}models/character.glb`;
+
+/** Riding with a handlebar: torso pitch (rad), shares of the bar angle the torso and head turn by. */
+const RIDE_TORSO_LEAN = 0.1;
+const RIDE_TORSO_TWIST = 0.55;
+const RIDE_HEAD_TURN = 0.35;
+/** Where the palm sits along the arm, shoulder 0 to fingertips 1. */
+const RIDE_PALM = 0.9;
 
 /** Bone that holds tools in the source rig (the Axe/Pickaxe previews are parented to it). */
 const TOOL_HAND_BONE = 'arm_1_left';
@@ -244,6 +258,8 @@ export class CharacterModel {
 
   /** Seated on a scooter: thighs forward, hands on the handlebar (layered over IDLE). */
   public isRiding = false;
+  /** Set while the hands are on a handlebar; the arms then follow its grips. */
+  public barHold: BarHold | null = null;
   private skatePhase = 0;
   private skatePoseWeight = 0;
   private skatePushWeight = 0;
@@ -308,13 +324,20 @@ export class CharacterModel {
    * of each part's box along its long axis. False until the model has loaded.
    */
   public limbTips(out: THREE.Vector3[]): boolean {
+    const tips = this.limbTipRefs();
+    if (!tips) return false;
+    for (let i = 0; i < 4; i++) out[i].copy(tips[i].tip).applyMatrix4(tips[i].bone.matrixWorld);
+    return true;
+  }
+
+  private limbTipRefs(): { bone: THREE.Object3D; tip: THREE.Vector3 }[] | null {
     if (!this.limbTipCache) {
       const parts = this.bodyParts();
-      if (!parts) return false;
+      if (!parts) return null;
       const tips: { bone: THREE.Object3D; tip: THREE.Vector3 }[] = [];
       for (const name of ['arm_1_right', 'arm_1_left', 'leg_1_right', 'leg_1_left']) {
         const p = parts.find((q) => q.bone.name === name);
-        if (!p) return false;
+        if (!p) return null;
         const size = p.max.clone().sub(p.min);
         const axis = size.x >= size.y && size.x >= size.z ? 'x' : size.y >= size.z ? 'y' : 'z';
         const tip = p.min.clone().add(p.max).multiplyScalar(0.5);
@@ -323,8 +346,7 @@ export class CharacterModel {
       }
       this.limbTipCache = tips;
     }
-    for (let i = 0; i < 4; i++) out[i].copy(this.limbTipCache[i].tip).applyMatrix4(this.limbTipCache[i].bone.matrixWorld);
-    return true;
+    return this.limbTipCache;
   }
 
   // Squash & Stretch Spring Physics (Feet-anchored, Mario Odyssey style)
@@ -469,13 +491,15 @@ export class CharacterModel {
       this.materials.push(lambertMat);
       this.waterEffectsProjection?.applyProjectedCaustics(lambertMat);
       const face = mesh.name === 'head_mesh' ? this.faceAnimation.bind(mesh, lambertMat) : undefined;
-      if (!isHair) {
+      if (isHair) {
+        applyHairShader(lambertMat, this.skinTone, this.hair.tail);
+      } else {
         lambertMat.defines = { ...lambertMat.defines, [CLOTHING_OVERLAY]: 1 };
         this.clothingMaterials.add(lambertMat);
         applyClothingShader(lambertMat);
       }
       this.npcParts.push({
-        mesh, face,
+        mesh, face, skin: isHair ? this.skinTone : undefined, tail: isHair ? this.hair.tail : undefined,
         batchableHook: !this.waterEffectsProjection ? lambertMat.onBeforeCompile : undefined,
       });
     });
@@ -1271,8 +1295,8 @@ export class CharacterModel {
       this.axeSwingProgress = Math.max(0, this.axeSwingProgress - dt * 3.8);
     }
     this.weaponRecoilKick = THREE.MathUtils.lerp(this.weaponRecoilKick, 0, 1.0 - Math.exp(-22.0 * dt));
-    // Nothing is held while swimming or diving: the item in hand is put away until back on foot
-    const handFree = !!state.isSwimming;
+    // Nothing is held while swimming, diving or steering: the item in hand is put away until back on foot
+    const handFree = !!state.isSwimming || this.barHold !== null;
     if (this.weaponPivot.visible === handFree) this.weaponPivot.visible = !handFree;
     if (handFree) {
       this.axeSwingProgress = 0;
@@ -1436,16 +1460,57 @@ export class CharacterModel {
   private restoreLimbPose(): void {
     for (const bone of this.posedLimbs) bone.quaternion.copy(this.limbBase.get(bone)!);
     this.posedLimbs.clear();
+    for (const arm of this.reachingArms) arm.bone.scale.copy(arm.scale);
+    this.reachingArms.length = 0;
   }
 
   private applyRidingPose(): void {
     if (!this.rig) return;
-    this.rig.updateMatrixWorld(true);
+    // The seat has just moved the whole model: refresh its parents too, or the hands lag a frame
+    this.rig.updateWorldMatrix(true, true);
     const root = this.group.getWorldQuaternion(CharacterModel._rootQ);
-    this.poseLimb('leg_1_right', root, -1.05, 0, 0);
-    this.poseLimb('leg_1_left', root, -1.05, 0, 0);
+    const hold = this.barHold;
+    // Shoulders lean to the bars and turn with them; the legs (children of the torso) stay put and
+    // the head looks a little further into the turn
+    const lean = hold ? RIDE_TORSO_LEAN : 0;
+    const twist = hold ? hold.steer * RIDE_TORSO_TWIST : 0;
+    if (hold) {
+      this.poseLimb('body', root, lean, twist, 0);
+      this.rig.updateWorldMatrix(false, true);
+      this.poseLimb('head_1', root, -lean, hold.steer * RIDE_HEAD_TURN, 0);
+    }
+    this.poseLimb('leg_1_right', root, -1.05 - lean, -twist, 0);
+    this.poseLimb('leg_1_left', root, -1.05 - lean, -twist, 0);
     this.poseLimb('arm_1_right', root, -1.15, 0, 0);
     this.poseLimb('arm_1_left', root, -1.15, 0, 0);
+    const tips = hold && this.limbTipRefs();
+    if (!tips) return;
+    this.reachGrip(tips[0], hold.right);
+    this.reachGrip(tips[1], hold.left);
+  }
+
+  private readonly reachingArms: { bone: THREE.Object3D; scale: THREE.Vector3 }[] = [];
+  private static readonly _shoulder = new THREE.Vector3();
+  private static readonly _palm = new THREE.Vector3();
+
+  /**
+   * Aims a one-piece arm at a grip and closes the fist on it. The arm has no elbow, so what is left
+   * of the distance is taken up by its length, within limits that do not read as stretching.
+   */
+  private reachGrip(arm: { bone: THREE.Object3D; tip: THREE.Vector3 }, grip: THREE.Vector3): void {
+    const { bone, tip } = arm;
+    if (!bone.parent) return;
+    bone.updateWorldMatrix(false, false);
+    const shoulder = CharacterModel._shoulder.setFromMatrixPosition(bone.matrixWorld);
+    const palm = CharacterModel._palm.copy(tip).multiplyScalar(RIDE_PALM).applyMatrix4(bone.matrixWorld).sub(shoulder);
+    const toGrip = shoulder.subVectors(grip, shoulder);
+    const stretch = THREE.MathUtils.clamp(toGrip.length() / palm.length(), 0.8, 1.25);
+    const turn = CharacterModel._poseQ.setFromUnitVectors(palm.normalize(), toGrip.normalize());
+    const parent = bone.parent.getWorldQuaternion(CharacterModel._parentQ);
+    bone.quaternion.premultiply(parent).premultiply(turn).premultiply(parent.invert());
+    this.reachingArms.push({ bone, scale: bone.scale.clone() });
+    const x = Math.abs(tip.x), y = Math.abs(tip.y), z = Math.abs(tip.z);
+    bone.scale[x >= y && x >= z ? 'x' : y >= z ? 'y' : 'z'] *= stretch;
   }
 
   private updateGroundRestPose(dt: number, state: AnimationState, applyLimbs: boolean): void {
@@ -1592,6 +1657,10 @@ export class CharacterModel {
       applyFaceShader(material, head.face.texture, head.face.frame);
     }
     for (const material of this.clothingMaterials) applyClothingShader(material);
+    // The caustics hook above replaced the hair one (shaved-side fade and ponytail bend).
+    for (const { mesh, skin, tail } of this.npcParts) {
+      if (skin && mesh.material instanceof THREE.MeshLambertMaterial) applyHairShader(mesh.material, skin, tail);
+    }
   }
 }
 

@@ -19,6 +19,12 @@ const EMITTER_SPACING = 0.85;
 const RAIN_THRESHOLD = 0.025;
 const MAX_SPAWNS_PER_FRAME = 4;
 const GRAVITY = 9.81;
+/** Seconds of rain that soak a roof, and seconds it keeps dripping once the rain stops. */
+const SOAK_TIME = 20;
+const DRAIN_TIME = 180;
+/** Share of drip spots on the ground that hollow out into a little pool once the roof is soaked. */
+const POOL_SHARE = 0.45;
+const POOL_WETNESS = 0.35;
 const DOWN = new THREE.Vector3(0, -1, 0);
 const UP = new THREE.Vector3(0, 1, 0);
 const RAY_FLAGS =
@@ -78,6 +84,8 @@ interface Emitter {
   groundY: number;
   solidY: number;
   distanceSq: number;
+  /** Water gathers under this spot: after a good rain its drops splash. */
+  pool: boolean;
 }
 
 interface Drop {
@@ -95,6 +103,10 @@ export class RoofDrips {
   private emitters = new WeakMap<BuiltPiece, Emitter[]>();
   private count = 0;
   private rainTime = 0;
+  /** 0..1 water still held by roofs (and, for the drip audio, by leaves). */
+  private wet = 0;
+  /** Told where each drop lands and on what. */
+  public onLand: ((x: number, y: number, z: number, surface: 'water' | 'wood' | 'ground') => void) | null = null;
   private scanTimer = 0;
   private roofRevision = -1;
   private buildingRevision = -1;
@@ -127,13 +139,21 @@ export class RoofDrips {
     scene.add(this.mesh);
   }
 
+  public get wetness(): number {
+    return this.wet;
+  }
+
   public update(dt: number, cameraPosition: THREE.Vector3, rain: number, night: number, inCave: boolean, obstacleRevision: number): void {
+    const raining = rain > RAIN_THRESHOLD;
+    this.wet = raining ? Math.min(1, this.wet + (dt * rain) / SOAK_TIME) : Math.max(0, this.wet - dt / DRAIN_TIME);
+    // After the rain the eaves drain: drops come rarer and rarer
+    const flow = raining ? rain : this.wet * this.wet * 0.1;
     if (inCave) {
       this.clear();
       this.scanTimer = 0;
       return;
     }
-    if (rain <= RAIN_THRESHOLD && this.count === 0) {
+    if (flow <= 0.001 && this.count === 0) {
       this.scanTimer = 0;
       return;
     }
@@ -156,8 +176,8 @@ export class RoofDrips {
     }
 
     this.scanTimer -= dt;
-    if (rain > RAIN_THRESHOLD) {
-      this.rainTime += dt * rain;
+    if (flow > 0.001) {
+      this.rainTime += dt * flow;
       if (this.scanTimer <= 0) this.scan(cameraPosition);
       if (this.physics.stepCount >= this.readyAtStep) this.spawn(cameraPosition);
     }
@@ -173,9 +193,13 @@ export class RoofDrips {
       const size = drop.size * Math.min(1, drop.age / drop.growTime);
       const halfHeight = size * (1.15 + Math.min(4, fallTime * 5));
       if (y - halfHeight * 2 <= Math.max(solidY, surfaceY)) {
-        if (surfaceY > solidY && surfaceY < origin.y) {
+        const onWater = surfaceY > solidY && surfaceY < origin.y;
+        const onGround = !onWater && solidY <= groundY + 0.025;
+        const puddle = onGround && this.terrain.hasPuddleAt(origin.x, origin.z, this.terrain.getTile(Math.floor(origin.x), Math.floor(origin.z)));
+        this.onLand?.(origin.x, onWater ? surfaceY : solidY, origin.z, onWater || puddle || (onGround && drop.emitter!.pool && this.wet > POOL_WETNESS) ? 'water' : onGround ? 'ground' : 'wood');
+        if (onWater) {
           emitWaterRipple(origin.x, origin.z, 0.25, 0.42, 0.55);
-        } else if (solidY <= groundY + 0.025 && this.terrain.hasPuddleAt(origin.x, origin.z, this.terrain.getTile(Math.floor(origin.x), Math.floor(origin.z)))) {
+        } else if (puddle) {
           emitWaterRipple(origin.x, origin.z, 0.18, 0.28, 0.4);
         }
         this.drops[i] = this.drops[--this.count];
@@ -211,7 +235,7 @@ export class RoofDrips {
             const origin = a.clone().lerp(b, (i + THREE.MathUtils.randFloat(0.2, 0.8)) / stations)
               .addScaledVector(out, 0.03).addScaledVector(UP, 0.015)
               .applyQuaternion(piece.quaternion).add(piece.position);
-            emitters.push({ origin, nextDrop: this.rainTime + Math.random() * 1.25, surfaceVersion: -1, groundY: 0, solidY: 0, distanceSq: 0 });
+            emitters.push({ origin, nextDrop: this.rainTime + Math.random() * 1.25, surfaceVersion: -1, groundY: 0, solidY: 0, distanceSq: 0, pool: Math.random() < POOL_SHARE });
           }
         }
         this.emitters.set(piece, emitters);

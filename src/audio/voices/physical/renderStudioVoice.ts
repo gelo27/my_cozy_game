@@ -2,16 +2,23 @@ import type { PreparedSongPlan } from './SongPlanner';
 import type { NpcSpeechLanguage } from '../../../config/userSettings';
 import { versions, singWords, vocalCaption } from './SongTranslations';
 import { NPC_SONGS, type NpcSongId } from '../npcSongs';
-import { chyiaTinScore, mixChyiaTin, lyrics as tinLyrics } from './ChyiaTin';
-import { kysheniaScore, mixKyshenia, lyrics as kysheniaLyrics } from './Kyshenia';
+import { chyiaTinScore, mixChyiaTin, TIN_VOICE, lyrics as tinLyrics } from './ChyiaTin';
+import { kysheniaScore, mixKyshenia, KYSHENIA_VOICE, lyrics as kysheniaLyrics } from './Kyshenia';
 import { shapeLionCall } from './LionTrio';
 import { shapeOiia } from './Oiia';
 import { danceTrio } from './DanceTrios';
 import { classicTrio } from './ClassicTrios';
 import { birthdayLyrics, birthdayScore, pamPamScore, lyrics as pamLyrics } from './PamPam';
 import { planUtterance, registerInfo, type UtterancePlan } from './articulatory/planner';
+import { loadSpeechWords } from './phonetics/loadSpeechWords';
 import type { DialogueDelivery } from '../DialogueProsody';
 import type { CharacterVoice } from '../CharacterVoice';
+import { airwayTuning, npcVoiceEngine, type NpcVoiceEngine } from '../AirwayTuning';
+import { airwayPerson } from '../AirwayVoices';
+import { speakInWorker } from './AirwayVoiceClient';
+import { lyricCues, renderAirwaySong } from './airwaySong';
+import { scheduleWhistle } from './Whistle';
+import type { VoiceStream } from '../VoiceStream';
 import type { SpeechProsody } from './articulatory/SpeechProsody';
 import { CHOIR_SONGS, choirScore, type IntentKey, type ParsedSong } from './phonetics/ukrainian';
 import { speechVisemes, type VisemeCue } from '../SpeechViseme';
@@ -58,41 +65,6 @@ function createNoiseBuffer(ctx: OfflineAudioContext): AudioBuffer {
   const d = buf.getChannelData(0);
   for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
   return buf;
-}
-
-// Whistling replaces the rounded vowel on the same breath. Retain the mouth
-// animation and let the singer switch back to normal phonation for the verse.
-function scheduleWhistle(ctx: OfflineAudioContext, out: AudioNode, plan: UtterancePlan) {
-  const { curves, cr } = plan;
-  const whistle = ctx.createOscillator();
-  const volume = ctx.createGain();
-  volume.gain.value = 0;
-  whistle.connect(volume).connect(out);
-  let prevEnd = -1, prevHz = 0;
-  for (const seg of plan.segs) {
-    if (seg.key !== 'у' || seg.songMidi === undefined) continue;
-    const { t0, t1 } = seg;
-    const hz = 1760 * 2 ** ((seg.songMidi - 69) / 12);
-    const connected = t0 - prevEnd < 0.015;
-    const glide = Math.min(0.044, (t1 - t0) * 0.2);
-    whistle.frequency.setValueAtTime(connected ? prevHz : hz * 0.969, t0);
-    whistle.frequency.exponentialRampToValueAtTime(hz, t0 + glide);
-    for (let t = t0 + 0.17; t < t1 - 0.04; t += 0.04) {
-      whistle.frequency.linearRampToValueAtTime(hz * (1 + 0.005 * Math.sin(31 * (t - t0))), t);
-    }
-    volume.gain.setValueAtTime(0, t0);
-    volume.gain.linearRampToValueAtTime(0.245, t0 + glide);
-    volume.gain.linearRampToValueAtTime(0.19, t1 - glide);
-    volume.gain.linearRampToValueAtTime(0, t1);
-    for (let i = Math.ceil(t0 * cr); i < t1 * cr; i++) {
-      curves.av[i] = 0;
-      curves.ah[i] *= 0.3;
-    }
-    prevEnd = t1;
-    prevHz = hz;
-  }
-  whistle.start();
-  whistle.stop(plan.total);
 }
 
 function scheduleVoice(ctx: OfflineAudioContext, destination: AudioNode, plan: UtterancePlan, timbre: number, chipmunk: boolean, oqBase = 0.58): void {
@@ -237,6 +209,8 @@ export interface BackingPerformance {
 export interface RenderedStudioVoice {
   readonly backingParts?: BackingPerformance[];
   readonly speechEnd?: number;
+  /** Present while `buffer` is still being filled. */
+  readonly stream?: VoiceStream;
   readonly buffer: AudioBuffer;
   readonly visemes: readonly VisemeCue[];
   readonly songExpressions?: SingingTrack;
@@ -285,7 +259,7 @@ type ScoreIndex = { song: number; lines: number; lang: NpcSpeechLanguage; backin
 type ScoreLibrary = { scores: Record<NpcSongId, Record<NpcSpeechLanguage, ScoreIndex>>; pool: unknown[] };
 
 export async function renderStudioSong(id: NpcSongId, language: NpcSpeechLanguage = NPC_SONGS[id].lang,
-  signal?: AbortSignal): Promise<RenderedStudioVoice | null> {
+  signal?: AbortSignal, cast?: readonly (CharacterVoice | undefined)[]): Promise<RenderedStudioVoice | null> {
   const [data, { planSongInWorker }] = await Promise.all([
     import('../npcSongScores.json'), import('./SongPlannerClient'),
   ]);
@@ -296,15 +270,24 @@ export async function renderStudioSong(id: NpcSongId, language: NpcSpeechLanguag
   const song = pool[entry.song] as ParsedSong;
   const lines = pool[entry.lines] as string[];
   const backing = entry.backing === undefined ? undefined : pool[entry.backing] as ParsedSong[];
+  const mix = id === 'uk_tin' ? mixChyiaTin : id === 'uk_kyshenia' ? mixKyshenia : undefined;
+  if (npcVoiceEngine() === 'airway') {
+    const band = mix && { play: mix, voice: id === 'uk_tin' ? TIN_VOICE : KYSHENIA_VOICE };
+    const sung = await renderAirwaySong({ song, lang: entry.lang, lines, backing, band, cast, signal }).catch(() => null);
+    if (sung || signal?.aborted) return sung;
+  }
   const prepared = await planSongInWorker({ song, lang: entry.lang, backing }, signal);
   if (signal?.aborted) return null;
-  const mix = id === 'uk_tin' ? mixChyiaTin : id === 'uk_kyshenia' ? mixKyshenia : undefined;
   return renderStudioVoice(song.text, entry.lang, true, { song, lines, backing, mix, prepared, signal });
 }
 
 export async function renderStudioVoice(
   text: string, lang: NpcSpeechLanguage, chipmunk: boolean,
-  { song, intent, intonation, prosody, dialogue, character = dialogue?.character, mix, lines, backing, prepared, signal }: {
+  { song, intent, intonation, prosody, dialogue, character = dialogue?.character, mix, lines, backing, prepared, signal,
+    engine = npcVoiceEngine(), stream = false }: {
+    /** Return as soon as playback can begin instead of when the whole line is ready. */
+    stream?: boolean;
+    engine?: NpcVoiceEngine;
     character?: CharacterVoice;
     backing?: ParsedSong[];
     prepared?: PreparedSongPlan; signal?: AbortSignal;
@@ -313,16 +296,38 @@ export async function renderStudioVoice(
     lines?: readonly string[];
   } = {},
 ): Promise<RenderedStudioVoice | null> {
-  const basePitch = (chipmunk ? 278 : 154) * 2 ** ((dialogue?.pitch ?? character?.pitch ?? 0) / 12);
-  const timbre = (chipmunk ? 1.24 : 1) * (character?.resonance ?? 1);
-  const plan = prepared?.lead ?? planUtterance(text, {
-    basePitch, timbre, speed: dialogue?.speed ?? character?.pace ?? 1, expressiveness: chipmunk ? 1.35 : 1, robotMode: false, chipmunkMode: chipmunk,
-    oqBase: character?.oqBase ?? 0.58, breathiness: character?.breathiness ?? 1, nasalBias: 0,
-  }, { lang, song, intent: dialogue?.intent ?? intent,
-    intonation: (dialogue?.intonation ?? intonation ?? 1) * (character?.expression ?? 1), prosody, dialogue });
-  if (plan.empty) return null;
+  if (!song) await loadSpeechWords(lang);
+  const planned = (character?: CharacterVoice, delivery = dialogue) => {
+    const basePitch = (chipmunk ? 278 : 154) * 2 ** ((delivery?.pitch ?? character?.pitch ?? 0) / 12);
+    const timbre = (chipmunk ? 1.24 : 1) * (character?.resonance ?? 1), oqBase = character?.oqBase ?? 0.58;
+    const plan = prepared?.lead ?? planUtterance(text, {
+      basePitch, timbre, speed: delivery?.speed ?? character?.pace ?? 1, expressiveness: chipmunk ? 1.35 : 1, robotMode: false, chipmunkMode: chipmunk,
+      oqBase, breathiness: character?.breathiness ?? 1, nasalBias: 0,
+    }, { lang, song, intent: delivery?.intent ?? intent,
+      intonation: (delivery?.intonation ?? intonation ?? 1) * (character?.expression ?? 1), prosody, dialogue: delivery });
+    return { plan, timbre, basePitch, oqBase, bass: registerInfo(basePitch, timbre).bass };
+  };
 
   const sampleRate = 24000;
+  // Songs of the airway go through renderStudioSong. The deeper studio voice keeps the filter engine.
+  if (engine === 'airway' && chipmunk && !song) {
+    const person = airwayPerson(character, airwayTuning());
+    const take = planned(person.character, dialogue && {
+      ...dialogue, character: person.character,
+      pitch: person.character.pitch + dialogue.pitch - dialogue.character.pitch,
+      speed: dialogue.speed * person.character.pace / dialogue.character.pace,
+    });
+    if (take.plan.empty) return null;
+    const spoken = await speakInWorker(take, person.tuning).catch(() => null);
+    if (signal?.aborted) return null;
+    if (spoken) {
+      if (!stream && !await spoken.stream.complete) return null;
+      const end = spoken.segs.at(-1);
+      return { buffer: spoken.stream.buffer, stream: spoken.stream, speechEnd: end?.type === 'pause' ? end.t0 : end?.t1, visemes: speechVisemes(spoken.segs) };
+    }
+  }
+  const { plan, timbre, basePitch } = planned(character);
+  if (plan.empty) return null;
   const ctx = new OfflineAudioContext(1, Math.ceil((plan.total + 0.05) * sampleRate), sampleRate);
   const highPass = ctx.createBiquadFilter();
   highPass.type = 'highpass';
@@ -383,20 +388,6 @@ export async function renderStudioVoice(
     level.connect(offset).connect(highPass);
     scheduleVoice(ctx, level, harmony, tone, chipmunk);
   }
-  // Each sung line is separated by a rest. Use the actual phoneme clock for captions.
-  const cues: LyricCue[] = [];
-  if (lines) {
-    let start: number | undefined;
-    for (const seg of plan.segs) {
-      if (seg.type !== 'pause') {
-        start ??= seg.t0;
-      } else if (start !== undefined) {
-        cues.push({ start, end: Math.min(seg.t1, seg.t0 + 0.6), text: lines[cues.length] });
-        start = undefined;
-      }
-    }
-    if (start !== undefined) cues.push({ start, end: plan.segs.at(-1)!.t1, text: lines[cues.length] });
-  }
   if (signal?.aborted) return null;
   const buffer = await ctx.startRendering();
   if (signal?.aborted) return null;
@@ -408,5 +399,5 @@ export async function renderStudioVoice(
       face: singingExpressions(plan.segs),
       gestures: singingGestures(song, plan.segs[0].t0),
     } : undefined,
-    lyrics: lines ? cues : undefined };
+    lyrics: lines && lyricCues(plan.segs, lines) };
 }

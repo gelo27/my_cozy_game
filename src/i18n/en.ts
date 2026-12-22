@@ -648,6 +648,7 @@ export const en = {
   'pause.invertY': 'Invert Y',
   'pause.voiceLanguage': 'NPC speech language',
   'pause.voiceLanguageAuto': 'Match interface',
+  'pause.voiceCredits': 'Word stress and pronunciation: OpenRussian.org (CC BY-SA 4.0), CMU Pronouncing Dictionary, lang-uk',
   'pause.hint': 'Esc — resume',
   'pause.reset': 'Defaults',
 } as const;

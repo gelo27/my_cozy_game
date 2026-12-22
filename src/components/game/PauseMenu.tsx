@@ -159,6 +159,7 @@ export const PauseMenu: React.FC<{ onResume(): void; onSave(): void; onRespawn()
               {VOICE_LANGUAGES.map(({ id, label }) => <option key={id} value={id}>{label ?? t('pause.voiceLanguageAuto')}</option>)}
             </select>
           </label>
+          <a href={`${import.meta.env.BASE_URL}licenses/speech-dictionaries.txt`} target="_blank" rel="noreferrer" className="block text-xs underline opacity-70">{t('pause.voiceCredits')}</a>
         </div>
 
         <label className="flex items-center justify-between gap-3 mb-4 text-sm font-semibold">

@@ -11,10 +11,12 @@ import classicTimings from './voices/classic-timings.json';
 import chipmunkTimings from './voices/chipmunk-timings.json';
 import NPC_PHRASES from './voices/phrases.json';
 import { defaultStressText, getStressOverride, loadSynthesizedVoice, type NpcPhrase } from './voices/NpcStress';
+import { npcVoiceEngine } from './voices/AirwayTuning';
 import type { NpcSongId } from './voices/npcSongs';
 import type { SpeechViseme, VisemeCue } from './voices/SpeechViseme';
 import { singingPoseAt, type SingingTrack } from './voices/SingingExpression';
 import type { LyricCue } from './voices/physical/renderStudioVoice';
+import { RELEASE, playBuffer, playStream, type VoiceStream } from './voices/VoiceStream';
 import type { FaceAnimation, SpeakingMood } from '../character/FaceAnimation';
 
 export { NPC_PHRASES };
@@ -41,7 +43,7 @@ interface Speaker {
 interface Voice {
   speaker: Speaker | null;
   priority: boolean;
-  source?: AudioBufferSourceNode;
+  source?: Pick<AudioBufferSourceNode, 'onended' | 'stop' | 'disconnect' | 'context'>;
   panner?: PannerNode;
   stopMouth?: () => void;
 }
@@ -56,6 +58,7 @@ interface SingingVoice extends Voice {
 }
 
 const SONG_RADIUS = 18;
+const QUICK_REPLY = 0.1;
 
 const speechMoods: Partial<Record<NpcPhrase, SpeakingMood>> = {
   morning: 'happy', hello: 'happy', hi: 'happy', evening: 'happy', thanks: 'happy',
@@ -131,6 +134,16 @@ export class NpcVoice {
   private dialogueSubtitle: Subtitle | null = null;
   private readonly listeners = new Set<() => void>();
 
+  /** The first lines of the simulated voice take several times longer than the next ones, so a few are spoken silently. */
+  public async warmUp(): Promise<void> {
+    if (npcVoiceEngine() !== 'airway') return;
+    const lang = getNpcSpeechLanguage();
+    for (const phrase of ['wait', 'morning', 'follow'] as const) {
+      const voice = await loadSynthesizedVoice(phrase, lang, NPC_GAME_VOICE_STYLE, defaultStressText(phrase, lang));
+      await voice?.stream?.complete;
+    }
+  }
+
   public readonly getSubtitle = (): Subtitle | null => this.line ?? this.song?.subtitle ?? null;
   public readonly subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -189,13 +202,15 @@ export class NpcVoice {
     this.renderingDialogue = true;
     try {
       const { renderStudioVoice } = await import('./voices/physical/renderStudioVoice');
-      const rendered = await renderStudioVoice(text, lang, true, { dialogue: delivery });
+      const rendered = await renderStudioVoice(text, lang, true, { dialogue: delivery, stream: true });
       if (this.dialogueVoice !== voice || !this.playing.has(voice) || !rendered || document.hidden || !audioEngine.canPlayVoice) return;
       // Count synthesis, the previous buffer's tail and any simulation wait towards the pause.
-      const delay = Math.max(0, replyFrom + delivery.responseDelay - ctx.currentTime);
+      // A player who has just chosen a line expects the answer at once.
+      const pause = direct ? Math.min(QUICK_REPLY, delivery.responseDelay) : delivery.responseDelay;
+      const delay = Math.max(0, replyFrom + pause - ctx.currentTime);
       if (this.startVoice(voice, ctx, rendered.buffer, {
         delay,
-        offset: 0, duration: rendered.buffer.duration, rate: 1, mood, visemes: rendered.visemes,
+        offset: 0, duration: rendered.buffer.duration, rate: 1, mood, visemes: rendered.visemes, stream: rendered.stream,
         position: { x: pos.x, y: pos.y + 0.45, z: pos.z }, radius, cheap,
       })) {
         this.lastDialogueEnd = ctx.currentTime + delay + (rendered.speechEnd ?? rendered.buffer.duration);
@@ -265,7 +280,7 @@ export class NpcVoice {
   }
 
   public async sing(speaker: Speaker, position: SoundPos, id: NpcSongId, onStop: () => void,
-    lineup: Promise<(Speaker | null)[]>): Promise<boolean> {
+    lineup: Promise<(Speaker | null)[]>, backing: readonly Speaker[] = []): Promise<boolean> {
     const ctx = audioEngine.context;
     if (!ctx || !audioEngine.canPlayVoice) {
       onStop();
@@ -282,7 +297,8 @@ export class NpcVoice {
     };
     this.song = voice;
     const lang = getNpcSpeechLanguage();
-    const rendered = await prepareLocalSong(id, lang, voice.preparation.signal).catch(() => null);
+    const cast = [speaker, ...backing].map(s => s.slot === undefined ? undefined : characterVoice(s.slot + 1, s.cognition?.speechProfile));
+    const rendered = await prepareLocalSong(id, lang, voice.preparation.signal, cast).catch(() => null);
     if (this.song !== voice) return true;
     const singers = rendered ? await lineup : [];
     if (this.song !== voice) return true;
@@ -293,7 +309,7 @@ export class NpcVoice {
     voice.startedAt = ctx.currentTime;
     if (rendered && audioEngine.canPlayVoice && this.startVoice(voice, ctx, rendered.buffer, {
       offset: 0, duration: rendered.buffer.duration, rate: 1, mood: 'happy',
-      visemes: rendered.visemes, songExpressions: rendered.songExpressions,
+      visemes: rendered.visemes, songExpressions: rendered.songExpressions, stream: rendered.stream,
       position: voice.position, radius: SONG_RADIUS, cheap: this.mobile || userSettings.graphicsQuality === 'performance',
     })) {
       const stopLead = voice.stopMouth;
@@ -369,13 +385,13 @@ export class NpcVoice {
     const requestedAt = performance.now();
     let [offset, duration] = voiceTimings[style][lang === 'ru' ? 'uk' : lang][phrase];
     let buffer: AudioBuffer | null = null;
-    let visemes: readonly VisemeCue[] | undefined;
+    let visemes: readonly VisemeCue[] | undefined, stream: VoiceStream | undefined;
     const override = style !== 'classic' ? getStressOverride(phrase, lang) : undefined;
     if (style !== 'classic' || lang === 'ru') {
       const character = speaker?.slot === undefined ? previewCharacter : characterVoice(speaker.slot + 1, speaker.cognition?.speechProfile);
       const rendered = await loadSynthesizedVoice(phrase, lang, style, override ?? defaultStressText(phrase, lang), character);
       if (rendered) {
-        ({ buffer, visemes } = rendered);
+        ({ buffer, visemes, stream } = rendered);
         offset = 0;
         duration = buffer.duration;
       } else if (!speaker && override !== undefined) {
@@ -393,7 +409,7 @@ export class NpcVoice {
     }
 
     const started = this.startVoice(voice, ctx, buffer, {
-      offset, duration, rate, position, radius, cheap, mood: speechMoods[phrase] ?? 'calm', visemes,
+      offset, duration, rate, position, radius, cheap, mood: speechMoods[phrase] ?? 'calm', visemes, stream,
     });
     if (started) onStart?.(duration);
     return started;
@@ -401,7 +417,8 @@ export class NpcVoice {
 
   private startVoice(
     voice: Voice, ctx: AudioContext, buffer: AudioBuffer,
-    { offset, duration, rate, position, radius, cheap, mood, visemes, songExpressions, delay = 0 }: {
+    { offset, duration, rate, position, radius, cheap, mood, visemes, songExpressions, stream, delay = 0 }: {
+      stream?: VoiceStream;
       delay?: number;
       offset: number; duration: number; rate: number; position?: SoundPos; radius: number; cheap: boolean; mood: SpeakingMood;
       visemes?: readonly VisemeCue[];
@@ -414,14 +431,12 @@ export class NpcVoice {
       this.stop(voice);
       return false;
     }
-    const source = ctx.createBufferSource();
-    voice.source = source;
-    source.buffer = buffer;
-    source.playbackRate.value = rate;
-    source.connect(output);
-    source.onended = () => this.stop(voice, true);
     const start = ctx.currentTime + delay;
-    source.start(start, offset, duration);
+    if (stream && !stream.finished) voice.source = playStream(ctx, stream, output, start);
+    else {
+      voice.source = playBuffer(ctx, buffer, output, start, offset, duration, rate);
+    }
+    voice.source.onended = () => this.stop(voice, true);
     if (voice.speaker?.model) {
       const expression = songExpressions && singingPoseAt(songExpressions, () => offset + (ctx.currentTime - start) * rate);
       voice.stopMouth = voice.speaker.model.faceAnimation.speak(mood,
@@ -433,12 +448,13 @@ export class NpcVoice {
   private stop(voice: Voice, ended = false): void {
     this.playing.delete(voice);
     voice.stopMouth?.();
-    if (voice.source) {
-      voice.source.onended = null;
-      if (!ended) voice.source.stop();
-      voice.source.disconnect();
-    }
-    voice.panner?.disconnect();
+    const { source, panner } = voice;
+    if (source) source.onended = null;
+    const unplug = () => { source?.disconnect(); panner?.disconnect(); };
+    if (source && !ended) {
+      source.stop();
+      window.setTimeout(unplug, RELEASE * 3000); // The voice still has to fade out.
+    } else unplug();
     if (this.song === voice) {
       const song = this.song;
       this.song = null;

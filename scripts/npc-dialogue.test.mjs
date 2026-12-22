@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
+import { gunzipSync } from 'node:zlib';
 import { Vector3 } from 'three';
 import { createServer } from 'vite';
 
@@ -236,6 +238,125 @@ test('dialogue delivery follows the question, speaker and phrase boundaries', as
   assert.equal(render(english, offer, 'en').find(s => s.isFocus)?.w.text, 'apple');
 });
 
+test('Ukrainian melody follows the structure of sentences it has never seen', async () => {
+  const { DialogueProsody } = await server.ssrLoadModule('/src/audio/voices/DialogueProsody.ts');
+  const { planUtterance } = await server.ssrLoadModule('/src/audio/voices/physical/articulatory/planner.ts');
+  function speak(text, intent = Intent.Answer) {
+    const dialogue = new DialogueProsody().prepare({ conversation: 1, id: 2, speaker: 1, replyTo: 1, intent, style: 'plain' }, text);
+    const plan = planUtterance(text, { basePitch: 278, timbre: 1.24, speed: dialogue.speed, expressiveness: 1.35,
+      robotMode: false, chipmunkMode: true, oqBase: 0.58, breathiness: 1, nasalBias: 0 },
+      { lang: 'uk', dialogue, intent: dialogue.intent, intonation: dialogue.intonation });
+    const pitch = t => 12 * Math.log2(plan.curves.f0[Math.round(t * plan.cr)] / 278);
+    const top = word => Math.max(...plan.segs.filter(s => s.isVowel && s.w?.text === word)
+      .flatMap(s => [0.1, 0.3, 0.5, 0.7, 0.9].map(u => pitch(s.t0 + s.dur * u))));
+    const last = plan.segs.findLast(s => s.isVowel);
+    return { plan, top, end: pitch(last.t0 + last.dur * 0.95), focus: plan.segs.filter(s => s.isFocus).map(s => s.w.text) };
+  }
+  for (const [text, first, last] of [
+    ['Стари́й рудий ко́тик спить бі́ля те́плої пе́чі.', 'старий', 'печі'],
+    ['Су́сіди вчо́ра привезли́ но́ві до́шки для парка́ну.', 'сусіди', 'паркану'],
+    ['Ми́ша схова́ла зе́рно під ґа́нком.', 'миша', 'ґанком'],
+  ]) {
+    const said = speak(text);
+    assert.ok(said.top(first) > said.top(last) + 0.5, `${text} descends`);
+    assert.ok(said.end < -1.5, `${text} closes low`);
+  }
+  const statement = speak('Сусі́ди полагодили парка́н.');
+  const question = speak('Сусі́ди полагодили парка́н?');
+  assert.ok(question.top('паркан') > statement.top('паркан') + 2);
+  assert.ok(question.end > statement.end + 2);
+  for (const [text, word] of [['Зві́дки прилеті́ли ці пта́шки?', 'звідки'], ['А про що ду́має твій ко́тик?', 'що'], ['Яко́ї фа́рби бракує́ для парка́ну?', 'якої']]) {
+    const said = speak(text);
+    assert.equal(said.plan.segs[0].phrase.wh, true, text);
+    assert.ok(said.top(word) > said.top(said.focus.at(-1)) + 0.5, text);
+    assert.ok(said.end < -0.5, text);
+  }
+  assert.deepEqual(speak('Побудуємо новий міст?').focus, ['побудуємо']);
+  const choice = speak('Вари́ти ка́шу чи борщ?');
+  assert.ok(choice.top('кашу') > choice.top('борщ') + 1 && choice.end < -0.5);
+  const long = speak('Мій молодший брат сьогодні знайшов великий білий гриб біля старого дуба за нашою хатою.');
+  assert.ok(long.plan.segs.some(s => s.type === 'gap' && s.dur > 0.05));
+});
+
+test('Ukrainian replies weigh new words against the conversation and keep a spoken rhythm', async () => {
+  const { DialogueProsody } = await server.ssrLoadModule('/src/audio/voices/DialogueProsody.ts');
+  const { planUtterance } = await server.ssrLoadModule('/src/audio/voices/physical/articulatory/planner.ts');
+  const act = { conversation: 1, id: 2, speaker: 1, replyTo: 1, intent: Intent.Answer, style: 'plain' };
+  function render(speech, act, text, previous) {
+    const dialogue = speech.prepare(act, text, previous);
+    const plan = planUtterance(text, { basePitch: 278, timbre: 1.24, speed: dialogue.speed, expressiveness: 1.35,
+      robotMode: false, chipmunkMode: true, oqBase: 0.58, breathiness: 1, nasalBias: 0 },
+      { lang: 'uk', dialogue, intent: dialogue.intent, intonation: dialogue.intonation });
+    const vowels = word => plan.segs.filter(s => s.isVowel && (!word || s.w.text === word));
+    const top = word => Math.max(...vowels(word).flatMap(s => [0.2, 0.4, 0.6, 0.8]
+      .map(u => 12 * Math.log2(plan.curves.f0[Math.round((s.t0 + s.dur * u) * plan.cr)] / 278))));
+    return { vowels, top, focus: plan.segs.find(s => s.isFocus).w.text, length: word => vowels(word).reduce((n, s) => n + s.dur, 0) };
+  }
+  const line = 'Сусі́дка прине́сла я́блука.';
+  const fresh = render(new DialogueProsody(), act, line);
+  const known = render(new DialogueProsody(), act, line, 'А що роблять сусідки?');
+  assert.ok(known.top('сусідка') < fresh.top('сусідка') - 0.8);
+  assert.ok(known.length('сусідка') < fresh.length('сусідка'));
+  assert.ok(known.top('яблука') > fresh.top('яблука') + 0.3);
+  assert.equal(render(new DialogueProsody(), act, line, 'Хто бачив яблуко?').focus !== 'яблука', true);
+
+  const speech = new DialogueProsody();
+  render(speech, { ...act, id: 1, speaker: 2 }, 'Сусі́дка прийшла́.');
+  render(speech, act, 'До́бре.');
+  const later = render(speech, { ...act, id: 3, speaker: 2, replyTo: 2 }, line);
+  const unrelated = render(new DialogueProsody(), { ...act, id: 3, speaker: 2, replyTo: 2 }, line);
+  assert.ok(later.top('сусідка') < unrelated.top('сусідка') - 0.4);
+
+  const mean = list => list.reduce((n, s) => n + s.dur, 0) / list.length;
+  const said = render(new DialogueProsody(), act, 'На́ша ма́ма вчора купи́ла вели́ку ка́чку та мале́ньке каченя́тко.');
+  const inner = said.vowels().filter(s => s.w.text !== 'каченятко' && !s.w.isFunc);
+  assert.ok(mean(inner.filter(s => s.isStressed)) > mean(inner.filter(s => !s.isStressed)) * 1.3);
+  assert.ok(inner.every(s => s.dur > 0.045));
+  const ending = said.vowels('каченятко').at(-1), middle = said.vowels('купила').at(-1);
+  assert.ok(ending.dur > middle.dur * 1.15);
+});
+
+test('every reachable Ukrainian line uses words with a known stress', async () => {
+  const { STRESS_DICT, textToSegments } = await server.ssrLoadModule('/src/audio/voices/physical/phonetics/ukrainian.ts');
+  const unknown = new Set(), checked = new Set();
+  const voices = [undefined];
+  for (const talkative of [0.2, 0.5, 0.8]) for (const favorite of [0, 1, 2, 3]) for (const high of [0.2, 0.9])
+    voices.push({ talkative, favorite, direct: 1 - high, polite: high, humor: high, expressive: high });
+  const intents = Object.values(Intent).filter(value => typeof value === 'number');
+  const names = [undefined, ...Array.from({ length: 30 }, (_, i) => t(`worker.name${i}`, undefined, 'uk'))];
+  function check(act, name) {
+    const spoken = ukSpeechText(dialogueText({ speaker: 1, listener: 2, topic: Topic.Work, ...act }, 'uk', name, 0) ?? '');
+    if (checked.has(spoken)) return;
+    checked.add(spoken);
+    const marked = new Set([...spoken.matchAll(/[\p{L}\u0301’']+/gu)].filter(([w]) => w.includes('\u0301'))
+      .map(([w]) => w.toLowerCase().replace(/[\u0301’']/g, '')));
+    for (const { w } of textToSegments(spoken)) {
+      if (w && !w.reaction && w.nSyll > 1 && !marked.has(w.text) && !Object.hasOwn(STRESS_DICT, w.text)) unknown.add(w.text);
+    }
+  }
+  for (const intent of intents) for (const voice of voices) for (const style of ['plain', 'warm', 'playful']) for (const phrasing of [0, 1, 2]) {
+    const act = { intent, voice, style, phrasing };
+    check(act, () => undefined);
+    for (const replyToIntent of [Intent.Tease, Intent.Boast, Intent.Apologize, Intent.AcceptFishing]) check({ ...act, replyToIntent }, () => 'Оксана');
+    check({ ...act, audience: [2, 3], reconciliation: true, proactive: true, promised: true, due: 2040 }, () => undefined);
+    for (const actor of [1, 3]) for (const confidence of [150, 255])
+      check({ ...act, evidence: { actor, detail: 1 + phrasing, minute: 0, source: 3, confidence } }, () => 'Петро');
+  }
+  for (const intent of intents) {
+    for (const status of ['hunger', 'working', 'rest', 'idle']) for (const style of ['plain', 'warm']) check({ intent, status, style }, () => 'Петро');
+    for (const plan of ['fish', 'break', 'work', 'rest', 'explore', 'social', 'idle']) for (const due of [undefined, 600, 2040, 8000]) check({ intent, plan, due }, () => 'Оксана');
+    for (const affinity of ['friend', 'tense', 'neutral']) check({ intent, affinity, person: 3 }, () => 'Оксана');
+    for (const amount of [1, 2, 5]) check({ intent, amount }, () => 'Оксана');
+  }
+  for (const name of names) for (const detail of [1, 2, 3, 4, 5]) for (const phrasing of [0, 1, 2]) {
+    const evidence = { actor: 3, detail, minute: 0, source: 4, confidence: 150 };
+    for (const confidence of [150, 255]) for (const voice of [undefined, voices[1]])
+      check({ intent: Intent.Report, phrasing, voice, evidence: { ...evidence, confidence } }, () => name);
+    for (const intent of [Intent.Greeting, Intent.ExplainSource, Intent.PlayerFriends]) check({ intent, phrasing, evidence, person: 3 }, () => name);
+  }
+  assert.deepEqual([...unknown].sort(), [], 'Add these words with their stress mark to STRESS_DICT');
+});
+
 test('English dialogue carries pitch movement on the audible part of the final syllable', async () => {
   const { DialogueProsody } = await server.ssrLoadModule('/src/audio/voices/DialogueProsody.ts');
   const { planUtterance } = await server.ssrLoadModule('/src/audio/voices/physical/articulatory/planner.ts');
@@ -275,6 +396,245 @@ test('English speech links words while preserving focus and phrase boundaries', 
   const linked = plan('Got it.');
   assert.ok(linked.some(s => s.key === 'dx'));
   assert.ok(linked.find(s => s.type === 'gap').dur < 0.005);
+});
+
+test('Ukrainian stress follows the dictionary and the neighbouring words', async () => {
+  const { installUkrainianStress } = await server.ssrLoadModule('/src/audio/voices/physical/phonetics/UkrainianStress.ts');
+  const { textToSegments } = await server.ssrLoadModule('/src/audio/voices/physical/phonetics/ukrainian.ts');
+  installUkrainianStress(gunzipSync(readFileSync(new URL('../src/audio/voices/physical/phonetics/ukrainian-stress.bin', import.meta.url))));
+  const marked = text => {
+    const words = new Map();
+    for (const s of textToSegments(text)) if (s.w) {
+      if (!words.has(s.w)) words.set(s.w, []);
+      if (s.isVowel) words.get(s.w).push(s.isStressed);
+    }
+    return [...words].map(([w, flags]) => {
+      let i = -1;
+      return [...w.text].map(c => 'аеєиіїоуюя'.includes(c) && flags[++i] && flags.length > 1 ? `${c}\u0301` : c).join('');
+    }).join(' ');
+  };
+  for (const expected of [
+    // Words the game never uses today.
+    'за́втра посаджу́ помідо́ри огірки́ гарбузи́ та со́няшники',
+    'трактори́стка переко́чувала старе́зний холоди́льник че́рез картопли́ння',
+    'коро́ва дала́ молоко́ качки́ пла́вають у ставку́',
+    // One spelling, several stresses.
+    'полива́ю грядки́ бі́ля гря́дки', 'мої́ ру́ки бі́ля пра́вої руки́', 'у ме́не є я́блуко', 'мене́ ніхто́ не ба́чив',
+    'до цьо́го ча́су', 'цього́ ро́ку', 'у то́му лі́сі', 'тому́ й прийшо́в', 'на душі́ те́пло', 'на́ші ду́ші',
+    'посере́д по́ля', 'широ́кі поля́', 'дві кни́жки', 'старі́ книжки́', 'мої́ се́стри', 'у сестри́',
+    'на мосту́', 'бі́ля мо́сту', 'набери́ води́', 'стари́й за́мок', 'замо́к на две́рі',
+    'ні́чого роби́ти', 'не хо́чу нічо́го роби́ти', 'одинадцяти́ рокі́в',
+  ]) assert.equal(marked(expected.replaceAll('\u0301', '')), expected);
+  // A mark written by hand always wins.
+  assert.equal(marked('за́мок на две́рі'), 'за́мок на две́рі');
+});
+
+const speechTable = name => gunzipSync(readFileSync(new URL(`../src/audio/voices/physical/phonetics/${name}.bin`, import.meta.url)));
+
+test('Russian stress and ё come from the dictionary', async () => {
+  const { installRussianStress } = await server.ssrLoadModule('/src/audio/voices/physical/phonetics/RussianStress.ts');
+  const { ruTextToSegments } = await server.ssrLoadModule('/src/audio/voices/physical/phonetics/russian.ts');
+  installRussianStress(speechTable('russian-stress'));
+  const stressed = text => {
+    const words = new Map();
+    for (const s of ruTextToSegments(text)) if (s.w && s.isVowel) words.set(s.w, [...words.get(s.w) ?? [], s.isStressed]);
+    return [...words.values()].filter(v => v.length > 1).map(v => v.indexOf(true) + 1).join(' ');
+  };
+  assert.equal(stressed('завтра посажу помидоры огурцы и подсолнухи'), '1 3 3 3 2');
+  assert.equal(stressed('щука плавает в чистой реке куст вырос у реки'), '1 1 1 2 1 2');
+  assert.equal(stressed('мои руки чистые'), '2 1 1');
+  assert.equal(stressed('нет правой руки'), '1 2');
+  // «Идет» and «лед» are read with ё.
+  for (const text of ['идет', 'лед']) assert.ok(ruTextToSegments(text).some(s => s.key === 'о' && s.isStressed), text);
+  // A mark written by hand always wins.
+  assert.equal(stressed('за́мок'), '1');
+  assert.equal(stressed('замо́к'), '2');
+});
+
+test('English words, names, clocks and numbers are pronounced from the dictionary', async () => {
+  const { installEnglishWords } = await server.ssrLoadModule('/src/audio/voices/physical/phonetics/EnglishWords.ts');
+  const { enTextToSegments } = await server.ssrLoadModule('/src/audio/voices/physical/phonetics/english.ts');
+  installEnglishWords(speechTable('english-words'));
+  const said = text => enTextToSegments(text).filter(s => s.type === 'ph').map(s => (s.isStressed ? '*' : '') + s.key).join(' ');
+  assert.equal(said('house'), 'hh *aw s');
+  assert.equal(said('some'), 's *ah m');
+  assert.equal(said('enough'), 'ih n *ah f');
+  assert.match(said('cucumbers'), /^k y \*uw k ax m b axr z$/);
+  assert.equal(said("Solomiya's"), said('Solomiya') + ' z');
+  for (const [digits, words] of [['7:30', 'seven thirty'], ['10:00', "ten o'clock"], ['10:05', 'ten oh five'], ['14:30', 'two thirty'],
+    ['12', 'twelve'], ['1,250', 'one thousand two hundred fifty'], ['21st', 'twenty first'], ['2.5', 'two point five'], ['007', 'zero zero seven']]) {
+    assert.equal(said(digits), said(words), digits);
+  }
+});
+
+test('the simulated voice has a sparkling girl and a teenage boy and keeps every worker apart', async () => {
+  const { airwayPerson } = await server.ssrLoadModule('/src/audio/voices/AirwayVoices.ts');
+  const { characterVoice } = await server.ssrLoadModule('/src/audio/voices/CharacterVoice.ts');
+  const people = Array.from({ length: 30 }, (_, i) => airwayPerson(characterVoice(i + 1), {}));
+  const tone = gender => people.filter(p => p.character.gender === gender).map(p => 278 * 2 ** (p.character.pitch / 12));
+  const girls = tone('feminine'), boys = tone('masculine');
+  assert.equal(girls.length, 15);
+  assert.equal(boys.length, 15);
+  assert.ok(Math.min(...girls) > 1.3 * Math.max(...boys));
+  assert.equal(new Set(people.map(p => JSON.stringify(p))).size, 30);
+  // A slider moved in the editor wins over the voice.
+  assert.equal(airwayPerson(characterVoice(1), { speech: { fall: 1 } }).tuning.speech.fall, 1);
+});
+
+test('English and Russian sentence tunes tell statements from questions', async () => {
+  const { planUtterance } = await server.ssrLoadModule('/src/audio/voices/physical/articulatory/planner.ts');
+  const { translate } = await server.ssrLoadModule('/src/audio/voices/physical/airway/languages.mjs');
+  const { lively } = await server.ssrLoadModule('/src/audio/voices/physical/airway/lively.mjs');
+  const tune = (text, lang) => {
+    const plan = planUtterance(text, { basePitch: 278, timbre: 1.24, speed: 1, expressiveness: 1.35, robotMode: false, chipmunkMode: true, oqBase: 0.58, breathiness: 1, nasalBias: 0 }, { lang });
+    const spoken = lively(translate({ plan, timbre: 1.24, basePitch: 278, oqBase: 0.58 })).plan;
+    const vowels = spoken.segs.filter(s => s.isVowel), at = t => 12 * Math.log2(spoken.curves.f0[Math.round(t * spoken.cr)] / 278);
+    assert.ok(spoken.curves.f0.every(Number.isFinite));
+    const nucleus = vowels.findLast(s => s.isFocus) ?? vowels.findLast(s => s.isStressed), last = vowels.at(-1);
+    return { turn: at(nucleus.t1) - at(nucleus.t0), end: at(last.t1) - at(nucleus.t0) };
+  };
+  assert.ok(tune('You have a minute to talk.', 'en').turn < -2);
+  assert.ok(tune('Do you have a minute to talk?', 'en').end > 3);
+  assert.ok(tune('What job should I choose?', 'en').end < -2);
+  assert.ok(tune('Это шоколадную медаль подарили.', 'ru').end < -2);
+  const question = tune('А медаль можно шоколадную?', 'ru');
+  assert.ok(question.turn > 3 && question.end < question.turn - 3);
+  assert.ok(tune('Какую работу выбрать?', 'ru').end < -1);
+});
+
+test('the simulated voice calls, laughs, hums and screams in three languages', async () => {
+  const load = path => server.ssrLoadModule(path);
+  const { planUtterance } = await load('/src/audio/voices/physical/articulatory/planner.ts');
+  const { airwayPerson } = await load('/src/audio/voices/AirwayVoices.ts');
+  const { characterVoice } = await load('/src/audio/voices/CharacterVoice.ts');
+  const { translate } = await load('/src/audio/voices/physical/airway/languages.mjs');
+  const { lively } = await load('/src/audio/voices/physical/airway/lively.mjs');
+  const { speakAirway } = await load('/src/audio/voices/physical/airway/voice.mjs'), { OUT_RATE: RATE } = await load('/src/audio/voices/physical/airway/dsp.mjs');
+  const say = (text, lang = 'uk', sound = false) => {
+    const { character: v, tuning } = airwayPerson(characterVoice(2), {}), basePitch = 278 * 2 ** (v.pitch / 12), timbre = 1.24 * v.resonance;
+    const plan = planUtterance(text, { basePitch, timbre, speed: v.pace, expressiveness: 1.35 * v.expression, robotMode: false, chipmunkMode: true, oqBase: v.oqBase, breathiness: v.breathiness, nasalBias: 0 }, { lang });
+    const take = { plan, timbre, basePitch, oqBase: v.oqBase, bass: 0 }, spoken = lively(translate(take), tuning.speech).plan;
+    const vowels = spoken.segs.filter(s => s.isVowel), at = t => 12 * Math.log2(spoken.curves.f0[Math.round(t * spoken.cr)] / basePitch);
+    const longest = vowels.reduce((a, b) => !a || b.t1 - b.t0 > a.t1 - a.t0 ? b : a, null);
+    const x = sound && speakAirway(take, tuning).samples;
+    const level = (a, b) => { let sum = 1e-12; for (let i = Math.round(a * RATE); i < b * RATE; i++) sum += x[i] ** 2; return 10 * Math.log10(sum / ((b - a) * RATE)); };
+    return { spoken, vowels, longest, at, x, level, length: longest && longest.t1 - longest.t0, kind: spoken.segs.find(s => s.w?.reaction)?.w.laughKind };
+  };
+  for (const [text, lang, kind, syllables] of [['Хаха!', 'uk', 'open', 2], ['Мухаха!', 'uk', 'deep', 3], ['Мухахаха!', 'ru', 'deep', 4], ['Хехехе.', 'uk', 'chuckle', 3], ['Хехехе.', 'ru', 'chuckle', 3],
+    ['Хіхіхі!', 'uk', 'giggle', 3], ['Ахах!', 'uk', 'open', 2], ['Hehehe.', 'en', 'chuckle', 3], ['Muhahaha!', 'en', 'deep', 4], ['Хахахахахаха!', 'uk', 'maniacal', 6]]) {
+    const laugh = say(text, lang);
+    assert.equal(laugh.kind, kind, text);
+    assert.equal(laugh.vowels.length, syllables, text);
+  }
+  // A laugh is short bursts of voice on a stream of breath: slower than speech, sinking, and never quite even.
+  for (const [text, lang, breathIn] of [['Хахаха!', 'uk', 0], ['Хахахахаха!', 'ru', 1], ['Hahahaha!', 'en', 1], ['Хо-хо-хо!', 'uk', 0]]) {
+    const { spoken, vowels, at, x, level } = say(text, lang, true), breaths = spoken.segs.filter(s => s.laugh?.breath);
+    assert.equal(breaths.filter(s => s.laugh.breath === 'in').length, breathIn, text);
+    const beats = vowels.slice(1).map((v, i) => v.t0 - vowels[i].t0), rate = beats.length / beats.reduce((a, b) => a + b, 0);
+    assert.ok(rate > 3 && rate < 5.8 && (beats.length < 3 || Math.max(...beats) - Math.min(...beats) > 0.008), `${text} ${rate.toFixed(1)} bursts a second`);
+    assert.ok(at(vowels.at(-1).t0 + 0.03) < at(vowels[1].t0 + 0.03) - 1.5, `${text} comes down`);
+    const voice = level(vowels[1].t0, vowels[1].t1), puff = spoken.segs[spoken.segs.indexOf(vowels[1]) + 1], air = level(puff.t0 + 0.02, puff.t1 - 0.02);
+    assert.ok(voice - air > 6 && voice - air < 24, `${text} breath ${(voice - air).toFixed(1)} dB under the voice`);
+  }
+  // Two exclamation marks: the sentence is shouted, and only that sentence.
+  const voiceOf = (line, from = 0, to = Infinity) => {
+    const own = line.vowels.slice(from, to), mean = f => own.reduce((sum, v) => sum + f(v), 0) / own.length;
+    return { height: mean(v => line.at((v.t0 + v.t1) / 2)), loud: mean(v => line.level(v.t0 + 0.01, v.t1 - 0.01)), peak: line.x.reduce((top, v) => Math.max(top, Math.abs(v)), 0) };
+  };
+  for (const [text, lang] of [['Гей, ходи сюди', 'uk'], ['Стій', 'uk'], ['Get out of my garden', 'en'], ['Помогите', 'ru']]) {
+    const calm = voiceOf(say(`${text}!`, lang, true)), loud = voiceOf(say(`${text}!!`, lang, true));
+    assert.ok(loud.height - calm.height > 2.5 && loud.loud - calm.loud > 2.5 && loud.peak < 0.9, `${text}!! ${(loud.height - calm.height).toFixed(1)} st ${(loud.loud - calm.loud).toFixed(1)} dB`);
+  }
+  assert.deepEqual(say('Добрий день. Гей, вовки!! Тікай звідси.').vowels.map(v => Boolean(v.shouted)), [false, false, false, true, true, true, false, false, false, false]);
+  assert.ok(say('Тссс!!').spoken.segs.every(s => !s.shouted), 'nobody shouts a shh');
+  assert.equal(say('Муха сіла на хату.').kind, undefined);
+  for (const text of ['Ого!', 'Агов!', 'Ура!', 'Ауу!']) { // The voice leaps up on the last vowel.
+    const { vowels, at } = say(text), last = vowels.at(-1);
+    assert.ok(at((last.t0 + last.t1) / 2) - at(last.t0 + 0.01) > 3, text);
+  }
+  for (const [call, longer, lang] of [['Аууу!', 'Аууууууу!'], ['Привііііт!', 'Привіііііііііт!'], ['Heeey!', 'Heeeeeeeey!', 'en']]) assert.ok(say(longer, lang).length > say(call, lang).length * 1.15, longer);
+  for (const [drawn, plain] of [['Heeey!', 'Hey!'], ['Sooooo.', 'So.'], ['Hellooo!', 'Hello!']]) {
+    assert.deepEqual(say(drawn, 'en').spoken.segs.filter(s => s.type === 'ph').map(s => s.spoken), say(plain, 'en').spoken.segs.filter(s => s.type === 'ph').map(s => s.spoken), drawn);
+  }
+  const usual = say('Ааа!', 'uk', true), scream = say('Ааааа!', 'uk', true), middle = ({ longest: v }) => v.t0 + (v.t1 - v.t0) * 0.45;
+  assert.ok(scream.at(middle(scream)) - usual.at(middle(usual)) > 4);
+  const held = (line, a, b) => line.level(line.longest.t0 + line.length * a, line.longest.t0 + line.length * b);
+  assert.ok(held(scream, 0.3, 0.6) - held(usual, 0.3, 0.6) > 4);
+  assert.ok(held(scream, 0.3, 0.6) - held(scream, 0.7, 0.8) < 8, 'a scream is held');
+  for (const text of ['Ммм...', 'Хм...', 'Бррр!', 'Тссс!']) { // Without a vowel there is nothing to compare the loudness with.
+    const { spoken, level, x } = say(text, 'uk', true), core = spoken.segs.find(s => s.isReactionCore), loud = level(core.t0 + 0.04, core.t1 - 0.04);
+    assert.ok(loud > -33 && loud < -15 && x.every(v => Math.abs(v) < 0.8), `${text} ${loud.toFixed(1)} dB`);
+  }
+});
+
+test('the simulated voice stresses a marked word, hesitates, smiles and whispers', async () => {
+  const load = path => server.ssrLoadModule(path);
+  const { planUtterance } = await load('/src/audio/voices/physical/articulatory/planner.ts');
+  const { airwayPerson } = await load('/src/audio/voices/AirwayVoices.ts');
+  const { characterVoice } = await load('/src/audio/voices/CharacterVoice.ts');
+  const { translate } = await load('/src/audio/voices/physical/airway/languages.mjs');
+  const { lively } = await load('/src/audio/voices/physical/airway/lively.mjs');
+  const { speakAirway } = await load('/src/audio/voices/physical/airway/voice.mjs'), { OUT_RATE: RATE } = await load('/src/audio/voices/physical/airway/dsp.mjs');
+  const say = (text, lang = 'uk', intent = 'auto', who = 2) => {
+    const { character: v, tuning } = airwayPerson(characterVoice(who), {}), basePitch = 278 * 2 ** (v.pitch / 12), timbre = 1.24 * v.resonance;
+    const plan = planUtterance(text, { basePitch, timbre, speed: v.pace, expressiveness: 1.35 * v.expression, robotMode: false, chipmunkMode: true, oqBase: v.oqBase, breathiness: v.breathiness, nasalBias: 0 }, { lang, intent });
+    const take = { plan, timbre, basePitch, oqBase: v.oqBase, bass: 0 }, spoken = lively(translate(take), tuning.speech).plan, x = speakAirway(take, tuning).samples;
+    const pitch = s => { let sum = 0, n = 0; for (let k = Math.round(s.t0 * spoken.cr); k < s.t1 * spoken.cr; k++, n++) sum += 12 * Math.log2(spoken.curves.f0[k] / basePitch); return sum / n; };
+    const level = (a, b) => { let sum = 1e-12; for (let i = Math.round(a * RATE); i < b * RATE; i++) sum += x[i] ** 2; return 10 * Math.log10(sum / ((b - a) * RATE)); };
+    const loud = s => level(s.t0 + (s.t1 - s.t0) * 0.25, s.t1 - (s.t1 - s.t0) * 0.25);
+    // How periodic the middle of a sound is: near 1 with voice, low for air alone.
+    const voiced = s => {
+      const c = Math.round((s.t0 + s.t1) / 2 * RATE), n = Math.round(0.015 * RATE);
+      let best = 0;
+      for (let lag = Math.round(RATE / 800); lag < RATE / 80; lag++) { let uv = 0, uu = 0, vv = 0; for (let i = c - n; i < c; i++) { uv += x[i] * x[i + lag]; uu += x[i] ** 2; vv += x[i + lag] ** 2; } best = Math.max(best, uv / Math.sqrt(uu * vv + 1e-12)); }
+      return best;
+    };
+    const vowels = spoken.segs.filter(s => s.isVowel), plain = vowels.filter(s => !s.marked && !s.filler && !s.whispered), median = list => list.map(loud).sort((a, b) => a - b)[list.length >> 1];
+    return { spoken, x, vowels, plain, pitch, loud, level, voiced, median };
+  };
+  // *word*: higher and stronger than the same word unmarked, and what follows it stays low.
+  for (const [marked, plainText, lang] of [['Я *сам* приніс тобі ці яблука.', 'Я сам приніс тобі ці яблука.', 'uk'], ['*Я* це зробив, а не він.', 'Я це зробив, а не він.', 'uk'],
+    ['I did it *myself*, you know.', 'I did it myself, you know.', 'en'], ['Это **моя** корова.', 'Это моя корова.', 'ru']]) {
+    const a = say(marked, lang), b = say(plainText, lang), word = a.vowels.find(s => s.marked), same = b.vowels[a.vowels.indexOf(word)];
+    assert.ok(word, marked);
+    // It stands out above the other accents of its phrase far more than it did.
+    const others = (line, v) => Math.max(...line.vowels.filter(s => s !== v && s.isStressed && !line.spoken.segs.slice(Math.min(line.spoken.segs.indexOf(s), line.spoken.segs.indexOf(v)), Math.max(line.spoken.segs.indexOf(s), line.spoken.segs.indexOf(v))).some(n => n.type === 'pause')).map(line.pitch));
+    const rest = [others(a, word), others(b, same)], gain = rest.every(Number.isFinite) ? a.pitch(word) - rest[0] - (b.pitch(same) - rest[1]) : a.pitch(word) - b.pitch(same);
+    assert.ok(a.pitch(word) > b.pitch(same) - 0.5 && gain > (rest.every(Number.isFinite) ? 2 : 1), `${marked} ${(a.pitch(word) - b.pitch(same)).toFixed(1)} st, ${gain.toFixed(1)} st above the rest`);
+    // Louder against the rest of the line. Where it was the loudest already, the limit for peaks holds it.
+    const stands = (line, v) => line.loud(v) - line.median(line.vowels.filter(s => s !== v));
+    assert.ok(stands(a, word) - stands(b, same) > 1.5 && a.loud(word) >= b.loud(same), `${marked} ${(stands(a, word) - stands(b, same)).toFixed(1)} dB`);
+    const after = a.vowels.filter(s => s.afterMark && s.isStressed);
+    for (const s of after) assert.ok(a.pitch(s) < a.pitch(word) - 3, `${marked}: after the marked word`);
+  }
+  // е-е… and ну… are long, low and level.
+  for (const [text, lang] of [['Е-е… я не знаю.', 'uk'], ['Ну… може завтра.', 'uk'], ['Uh… I don\'t know.', 'en'], ['Um, maybe tomorrow.', 'en'], ['Э-э… не знаю.', 'ru']]) {
+    const line = say(text, lang), filler = line.vowels.find(s => s.filler);
+    assert.ok(filler && filler.t1 - filler.t0 > 0.3, text);
+    const start = line.pitch({ t0: filler.t0, t1: filler.t0 + 0.1 }), end = line.pitch({ t0: filler.t1 - 0.1, t1: filler.t1 });
+    assert.ok(start < 0 && start - end > 0 && start - end < 2.5, `${text}: ${start.toFixed(1)} to ${end.toFixed(1)} st`);
+  }
+  assert.ok(!say('Ну, добре.').vowels.some(s => s.filler), 'ну before a comma is a word');
+  // Joy spreads the lips and brightens the voice, sadness darkens it.
+  // Only the vowels count, heard below 12 kHz: the breath of a sad voice hisses higher, which is no brightness of the voice.
+  const centroid = ({ x, vowels }) => {
+    let low = 0, high = 0;
+    for (const s of vowels) for (let i = Math.round(s.t0 * RATE) + 2; i < s.t1 * RATE; i += 2) { const v = x[i] + x[i + 1], d = v - x[i - 2] - x[i - 1]; high += d * d; low += v * v; }
+    return high / low;
+  };
+  for (const who of [2, 1]) {
+    const text = 'Дякую за яблуко, воно дуже смачне.', joy = centroid(say(text, 'uk', 'joyful', who)), calm = centroid(say(text, 'uk', 'auto', who)), sad = centroid(say(text, 'uk', 'sad', who));
+    assert.ok(joy > calm && calm > sad, `voice ${who}: ${joy.toFixed(3)} ${calm.toFixed(3)} ${sad.toFixed(3)}`);
+  }
+  // ~words~ and a whispered line have no voice and stay well under it.
+  const mixed = say('Привіт. ~Тихо, вони сплять.~ Ходімо.'), quiet = mixed.vowels.filter(s => s.whispered);
+  assert.equal(quiet.length, 5);
+  for (const s of quiet) assert.ok(mixed.voiced(s) < 0.5, 'whispered vowels have no voice');
+  for (const s of mixed.plain) assert.ok(mixed.voiced(s) > 0.8, 'the rest is voiced');
+  const under = mixed.median(mixed.plain) - mixed.median(quiet);
+  assert.ok(under > 5 && under < 14, `whisper ${under.toFixed(1)} dB under the voice`);
+  const whisper = say('Тихо, вони вже сплять.', 'uk', 'whisper');
+  assert.ok(whisper.vowels.every(s => whisper.voiced(s) < 0.5) && whisper.x.every(v => Math.abs(v) < 0.5), 'a whispered line');
 });
 
 test('Ukrainian dialogue stresses the correct vowel after phonetic conversion', async () => {
@@ -1244,4 +1604,46 @@ test('translated lyrics retain the score and sing one vowel per note', async () 
     assert.equal(texts.size, 3);
   }
   assert.match(localizedArrangement('uk_lion', 'en').lines.join(' '), /A-wim-ma-we/);
+});
+
+test('the simulated voice sings every part in tune, clearly and without thumps', async () => {
+  const load = path => server.ssrLoadModule(path);
+  const { prepareSongPlan } = await load('/src/audio/voices/physical/SongPlanner.ts');
+  const { airwaySinger } = await load('/src/audio/voices/AirwayVoices.ts');
+  const { characterVoice } = await load('/src/audio/voices/CharacterVoice.ts');
+  const { lively } = await load('/src/audio/voices/physical/airway/lively.mjs');
+  const { speakAirway } = await load('/src/audio/voices/physical/airway/voice.mjs'), { OUT_RATE: RATE } = await load('/src/audio/voices/physical/airway/dsp.mjs');
+  const { scores, pool } = JSON.parse(readFileSync('src/audio/voices/npcSongScores.json', 'utf8'));
+  const boy = airwaySinger(characterVoice(1), {}), girl = airwaySinger(characterVoice(2), {});
+  assert.ok(girl.character.pitch > boy.character.pitch + 8);
+  const take = (plan, { character: c }) => ({ plan, timbre: 1.24 * c.resonance, basePitch: 278 * 2 ** (c.pitch / 12), oqBase: c.oqBase, bass: 0 });
+
+  for (const id of ['uk_axel', 'uk_ieva', 'uk_tin']) {
+    const { song, lang, backing } = scores[id].uk, { lead, parts } = prepareSongPlan({ song: pool[song], lang, backing: backing === undefined ? undefined : pool[backing] });
+    for (const plan of [lead, ...(parts ?? [])]) {
+      const { curves, cr } = lively(take(plan, girl), girl.tuning.speech).plan;
+      for (const s of plan.segs) if (s.isVowel) {
+        const sung = curves.f0[Math.round((s.t0 + (s.t1 - s.t0) * 0.6) * cr)], cents = 1200 * Math.log2(sung / (440 * 2 ** ((s.songMidi - 69) / 12)));
+        assert.ok(Math.abs(cents) < 45, `${id}: ${s.key} at ${s.t0.toFixed(2)} s is ${cents.toFixed(0)} cents off`);
+      }
+    }
+  }
+
+  // Clipped notes before a rest, voiced stops on deep notes and hissing sounds.
+  const bass = prepareSongPlan({ song: pool[scores.uk_happy.uk.song], lang: 'uk', backing: pool[scores.uk_happy.uk.backing] }).parts[1];
+  const { samples, segs } = speakAirway(take(bass, boy), boy.tuning), rate = RATE;
+  const level = (a, b) => { let sum = 1e-12; const i = Math.round(a * rate), j = Math.round(b * rate); for (let n = i; n < j; n++) sum += samples[n] ** 2; return 10 * Math.log10(sum / (j - i)); };
+  const body = s => level(s.t0 + (s.t1 - s.t0) * 0.35, s.t0 + (s.t1 - s.t0) * 0.75);
+  const vowels = segs.filter(s => s.isVowel).map(body), usual = vowels.toSorted((a, b) => a - b)[vowels.length >> 1];
+  assert.ok(Math.min(...vowels) > usual - 8, 'a sung syllable is lost');
+  // Whistled notes have no voice. Their silence must not be raised until the sounds beside it overload.
+  const whistled = prepareSongPlan({ song: pool[scores.uk_happy.uk.song], lang: 'uk' }).lead;
+  for (const s of whistled.segs) if (s.key === 'у') whistled.curves.av.fill(0, Math.ceil(s.t0 * whistled.cr), Math.ceil(s.t1 * whistled.cr));
+  const quiet = speakAirway(take(whistled, boy), boy.tuning).samples;
+  for (let n = RATE / 24000; n < quiet.length; n++) assert.ok(Math.abs(quiet[n] - quiet[n - RATE / 24000]) < 0.45, `a crack at ${(n / rate).toFixed(3)} s`);
+  segs.forEach((s, i) => {
+    if (s.key !== 'д' || !segs[i + 1]?.isVowel) return;
+    const over = Math.max(level(s.t0 + 0.004, s.t1 - 0.004), level(s.t1 - 0.005, s.t1 + 0.015)) - body(segs[i + 1]);
+    assert.ok(over < 5, `д at ${s.t0.toFixed(2)} s thumps ${over.toFixed(1)} dB above its vowel`);
+  });
 });

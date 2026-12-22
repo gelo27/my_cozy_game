@@ -23,6 +23,21 @@ export interface SoundPos {
  * the watering can etc. come from where they happen and fade with distance. Calls without `at()`
  * stay flat (UI clicks, inventory). HRTF on desktop, cheaper equal-power panning on phones.
  */
+/** Voices, music and sounds together can pass full scale, and the browser then chops the wave off, which crackles.
+ * Everything up to 0.8 passes untouched, and higher peaks are bent instead of cut. */
+function createCeiling(ctx: AudioContext): AudioNode {
+  const reach = 4, knee = 0.8, size = 4097, curve = new Float32Array(size);
+  for (let i = 0; i < size; i++) {
+    const x = (i / (size - 1) * 2 - 1) * reach, high = Math.abs(x) - knee;
+    curve[i] = high <= 0 ? x : Math.sign(x) * (knee + (0.99 - knee) * Math.tanh(high / (0.99 - knee)));
+  }
+  const input = ctx.createGain(), shaper = ctx.createWaveShaper();
+  input.gain.value = 1 / reach;
+  shaper.curve = curve;
+  input.connect(shaper);
+  return Object.assign(input, { connect: shaper.connect.bind(shaper) });
+}
+
 class AudioEngine {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
@@ -74,7 +89,7 @@ class AudioEngine {
       this.muffle.frequency.value = 20000;
       this.muffle.Q.value = 0.5;
       this.volume = this.ctx.createGain();
-      this.master.connect(this.muffle).connect(this.volume).connect(this.ctx.destination);
+      this.master.connect(this.muffle).connect(this.volume).connect(createCeiling(this.ctx)).connect(this.ctx.destination);
       for (const ch of ['sfx', 'ambient', 'music', 'sfxDry', 'voice'] as const) {
         const g = this.ctx.createGain();
         // Music is not part of the world: it skips the underwater muffle (the director turns it down instead)

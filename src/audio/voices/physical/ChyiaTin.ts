@@ -65,6 +65,9 @@ export const bars: Bar[] = [
   ['Dm', '- 4'],
 ];
 
+/** How strong the singer is beside the guitar. */
+export const TIN_VOICE = 0.65;
+
 export function chyiaTinScore() {
   const score = bars.flatMap(([, ...lead]) => lead).join('\n');
   return { ...parseSong(score, bpm, 0, true), style: 'lullaby', legato: true };
@@ -73,7 +76,7 @@ export function chyiaTinScore() {
 /** Keep the singer, room reflections and strings in one positional buffer. */
 export function mixChyiaTin(ctx: OfflineAudioContext, vocal: AudioNode, output: AudioNode, start: number): void {
   const roots = [...new Set(Object.values(chords).flat())];
-  const instrument = createSongMix(ctx, vocal, output);
+  const instrument = createSongMix(ctx, vocal, output, TIN_VOICE);
   const guitar = instrument('guitar', roots);
   const eighth = 30 / bpm;
   bars.forEach(([chord], bar) => {

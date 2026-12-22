@@ -1,5 +1,7 @@
 export interface WordProsody {
   readonly focus?: boolean;
+  /** Relative strength of the word's pitch accent in Ukrainian dialogue, 1 by default. */
+  readonly prominence?: number;
   readonly vowels?: {
     readonly scale?: number;
     readonly stressed?: number;

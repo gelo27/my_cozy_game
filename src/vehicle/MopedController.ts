@@ -2,10 +2,12 @@ import * as THREE from 'three';
 import { interactionFocus } from '../gameplay/InteractionFocus';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { PhysicsWorld } from '../physics/PhysicsWorld';
+import type { MopedAsset } from './MopedAsset';
 import { MopedModel, MOPED_WHEEL_RADIUS } from './MopedModel';
 import { InputManager } from '../input/InputManager';
 import { ThirdPersonCamera } from '../camera/ThirdPersonCamera';
 import { CharacterController } from '../character/CharacterController';
+import type { BarHold } from '../character/CharacterModel';
 import { COLLISION_GROUPS } from '../config/constants';
 import { worldSettings } from '../world/WorldSettings';
 import type { TerrainSystem } from '../world/TerrainSystem';
@@ -30,6 +32,8 @@ export const MOPED_CONFIG = {
   MAX_CLIMB_DEG: 38, // steeper ground slows the scooter to a crawl
   RIDE_RADIUS: 0.28, // capsule radius; the capsule lies along the scooter
   RIDE_HALF_LENGTH: 0.42,
+  SUSPENSION_RATE: 16, // 1/s: how fast the visible height follows the body
+  SUSPENSION_TRAVEL: 0.04, // m: the model never strays further from the body than this
   INTERACT_RADIUS: 2.6,
   CAMERA_FOLLOW_DELAY: 1.0,
   CALL_COOLDOWN: 4,
@@ -42,7 +46,7 @@ export const MOPED_CONFIG = {
  * The rider is the real character model, posed on the saddle.
  */
 export class MopedController {
-  public readonly model = new MopedModel();
+  public readonly model: MopedModel;
   public body!: RAPIER.RigidBody;
   public collider!: RAPIER.Collider;
   public isPlayerInside = false;
@@ -50,6 +54,8 @@ export class MopedController {
   public speedKmh = 0;
 
   private character: CharacterController | null = null;
+  /** Where the rider's hands are this frame (world space) and how far the bars are turned. */
+  private readonly barHold: BarHold = { right: new THREE.Vector3(), left: new THREE.Vector3(), steer: 0 };
   private speed = 0; // signed m/s along the heading
   private yaw: number;
   private steer = 0;
@@ -61,6 +67,10 @@ export class MopedController {
   private lastMouseTime = -Infinity;
   private elapsed = 0;
   private callCooldown = 0;
+  /** Body centre between the last two physics ticks: what the model and the camera follow. */
+  private readonly renderPos = new THREE.Vector3();
+  private rideY: number | null = null; // suspension: the smoothed height, null = take the body's
+  private rideVy = 0;
   private readonly lastSafe = new THREE.Vector3();
   private lastSafeYaw = 0;
   private safeTimer = 0;
@@ -80,10 +90,12 @@ export class MopedController {
   constructor(
     private readonly physics: PhysicsWorld,
     scene: THREE.Scene,
+    asset: MopedAsset,
     private readonly terrain: TerrainSystem,
     spawn: THREE.Vector3,
     spawnYaw = 0
   ) {
+    this.model = new MopedModel(asset);
     this.yaw = spawnYaw;
     this.lastSafe.copy(spawn);
     this.lastSafeYaw = spawnYaw;
@@ -102,6 +114,7 @@ export class MopedController {
         .setCcdEnabled(true)
     );
     this.body.userData = { isVehicle: true, type: 'moped' };
+    this.physics.registerInterpolatedBody(this.body);
     // The capsule lies along Z: Rapier capsules stand along Y, so turn it on its side
     const q = MopedController._q.setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI / 2);
     this.collider = world.createCollider(
@@ -128,6 +141,11 @@ export class MopedController {
     return target.set(t.x, t.y, t.z);
   }
 
+  /** Smooth between physics ticks; gameplay and collision checks use getPosition(). */
+  public getRenderPosition(): THREE.Vector3 {
+    return this.renderPos;
+  }
+
   public getYaw(): number {
     return this.yaw;
   }
@@ -143,6 +161,8 @@ export class MopedController {
     this.velX = this.velZ = 0;
     this.body.setTranslation({ x: pos.x, y: pos.y, z: pos.z }, true);
     this.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
+    this.physics.resetBodyInterpolation(this.body);
+    this.rideY = null;
     this.applyYaw();
     this.lastSafe.copy(pos);
     this.lastSafeYaw = yaw;
@@ -376,10 +396,29 @@ export class MopedController {
     camera.targetYaw += delta * (1 - Math.exp(-2.4 * dt));
   }
 
+  /**
+   * Suspension, visual only: the capsule hops 1-2 cm on the seams between ground triangles. The
+   * height is tracked together with its rate of change, so steady slopes are followed without lag.
+   */
+  private suspend(y: number, dt: number): number {
+    if (this.rideY === null) {
+      this.rideVy = 0;
+      return (this.rideY = y);
+    }
+    if (dt <= 0) return this.rideY;
+    const a = 1 - Math.exp(-MOPED_CONFIG.SUSPENSION_RATE * dt);
+    const predicted = this.rideY + this.rideVy * dt;
+    const miss = y - predicted;
+    this.rideVy += ((a * a) / (2 - a)) * (miss / dt);
+    const travel = MOPED_CONFIG.SUSPENSION_TRAVEL;
+    return (this.rideY = THREE.MathUtils.clamp(predicted + a * miss, y - travel, y + travel));
+  }
+
   /** Call once per frame AFTER physics.step(). */
   public syncVisuals(dt: number): void {
     if (this.isPlayerInside) this.reconcileSpeed();
-    const t = this.body.translation();
+    const t = this.physics.getInterpolatedBodyPosition(this.body, this.renderPos);
+    t.y = this.suspend(t.y, dt);
     const fwd = MopedController._fwd.set(Math.sin(this.yaw), 0, Math.cos(this.yaw));
     const slopePitch = this.rayPitch ?? Math.asin(THREE.MathUtils.clamp(this.groundNormal.dot(fwd), -1, 1));
     const targetPitch = this.grounded ? slopePitch : this.pitch * 0.98;
@@ -390,13 +429,18 @@ export class MopedController {
     g.position.set(t.x, t.y - MOPED_CONFIG.RIDE_RADIUS, t.z);
     g.quaternion.setFromEuler(MopedController._e.set(this.pitch, this.yaw, this.lean));
     this.spin += (this.speed / MOPED_WHEEL_RADIUS) * dt;
-    this.model.setRig(-this.steer * 0.45 * (1 - Math.min(Math.abs(this.speed) / 14, 0.7)), this.spin);
+    const barAngle = -this.steer * 0.45 * (1 - Math.min(Math.abs(this.speed) / 14, 0.7));
+    this.model.setRig(barAngle, this.spin);
 
     if (this.isPlayerInside && this.character) {
       const rider = this.character.model;
       g.updateMatrixWorld(true);
       this.model.seatAnchor.getWorldPosition(rider.group.position);
       rider.group.quaternion.copy(g.quaternion);
+      const hold = this.barHold;
+      hold.steer = barAngle;
+      this.model.gripAnchors.right.getWorldPosition(hold.right);
+      this.model.gripAnchors.left.getWorldPosition(hold.left);
       rider.updateAnimation(dt, RIDER_STATE, null);
     }
   }
@@ -414,6 +458,7 @@ export class MopedController {
     character.body.setBodyType(this.physics.rapier.RigidBodyType.KinematicPositionBased, true);
     character.body.setTranslation({ x: 0, y: -200, z: 0 }, true);
     character.model.isRiding = true;
+    character.model.barHold = this.barHold;
     character.model.weaponPivot.visible = false;
     this.body.wakeUp();
     const lv = this.body.linvel();
@@ -430,6 +475,7 @@ export class MopedController {
     this.character = null;
     this.model.setBrakeLight(false);
     character.model.isRiding = false;
+    character.model.barHold = null;
     character.model.weaponPivot.visible = true;
     character.model.setFacingAngleInstant(this.yaw);
     character.model.group.rotation.set(0, this.yaw, 0);
@@ -449,8 +495,9 @@ export class MopedController {
   }
 
   public dispose(): void {
+    this.physics.unregisterInterpolatedBody(this.body);
     this.physics.removeRigidBody(this.body);
-    this.model.group.removeFromParent();
+    this.model.dispose();
   }
 }
 

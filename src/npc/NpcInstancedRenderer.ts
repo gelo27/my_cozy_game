@@ -1,14 +1,22 @@
 import * as THREE from 'three';
 import type { CharacterModel } from '../character/CharacterModel';
 import { applyClothingShader, CLOTHING_OVERLAY } from '../character/CharacterClothing';
+import { applyHairShader, HAIR_OVERLAY, HAIR_TAIL_BEND } from '../character/CharacterHair';
+import { HAIR_TAIL_OFFSETS, hasHairTail, type HairTail } from '../character/HairTail';
 import { applyFaceShader, isFaceNear, type FaceAnimation } from '../character/FaceAnimation';
 import type { NpcAtlasRegion, NpcRenderPart } from '../character/NpcAppearance';
 import type { WorkerNPC } from './WorkerNPC';
 
 const IDENTITY_UV = new THREE.Vector4(0, 0, 1, 1);
+const ZERO = new THREE.Vector3();
+/** Beyond this distance (m) a visible NPC's ponytail is not simulated and hangs at rest. */
+const TAIL_LOD_DISTANCE_SQ = 25 * 25;
 
 class NpcMeshBatch {
   private readonly material: THREE.MeshLambertMaterial;
+  private readonly usesSkin: boolean;
+  private readonly usesTail: boolean;
+  private tailActive = false;
   public mesh: THREE.InstancedMesh;
 
   constructor(
@@ -21,6 +29,7 @@ class NpcMeshBatch {
     capacity: number,
   ) {
     this.material = source.clone();
+    this.usesSkin = !!source.defines?.[HAIR_OVERLAY];
     this.material.color.setHex(0xffffff);
     this.material.map = map;
     if (usesAtlas) {
@@ -36,6 +45,13 @@ class NpcMeshBatch {
       this.material.defines = { ...this.material.defines, [CLOTHING_OVERLAY]: 1 };
       applyClothingShader(this.material);
     }
+    this.usesTail = this.usesSkin && hasHairTail(this.geometry);
+    if (this.usesSkin) {
+      const defines = { ...this.material.defines };
+      if (this.usesTail) defines[HAIR_TAIL_BEND] = 1; else delete defines[HAIR_TAIL_BEND];
+      this.material.defines = defines;
+      applyHairShader(this.material);
+    }
     this.mesh = this.createMesh(capacity);
   }
 
@@ -44,12 +60,14 @@ class NpcMeshBatch {
     const material = this.material;
     return this.map === map && this.usesAtlas === usesAtlas && this.faceTexture === faceTexture &&
       material.defines?.[CLOTHING_OVERLAY] === source.defines?.[CLOTHING_OVERLAY] &&
+      this.usesSkin === !!source.defines?.[HAIR_OVERLAY] &&
       material.side === source.side && material.vertexColors === source.vertexColors &&
       material.alphaTest === source.alphaTest && material.fog === source.fog &&
       material.alphaToCoverage === source.alphaToCoverage && material.toneMapped === source.toneMapped;
   }
 
-  public append(matrix: THREE.Matrix4, color: THREE.Color, atlas: NpcAtlasRegion | undefined, faceFrame: THREE.Vector4 | undefined): void {
+  public append(matrix: THREE.Matrix4, color: THREE.Color, atlas: NpcAtlasRegion | undefined, faceFrame: THREE.Vector4 | undefined,
+    skin: THREE.Color | undefined, tail: HairTail | undefined): void {
     const index = this.mesh.count;
     if (index === this.mesh.instanceMatrix.count) this.grow();
     this.mesh.setMatrixAt(index, matrix);
@@ -60,6 +78,17 @@ class NpcMeshBatch {
     }
     if (faceFrame) {
       this.mesh.geometry.getAttribute('characterFaceFrame').setXYZW(index, faceFrame.x, faceFrame.y, faceFrame.z, faceFrame.w);
+    }
+    if (this.usesSkin) {
+      const { r, g, b } = skin ?? color;
+      this.mesh.geometry.getAttribute('characterSkin').setXYZ(index, r, g, b);
+      if (this.usesTail) {
+        if (tail?.enabled) this.tailActive = true;
+        for (let i = 0; i < HAIR_TAIL_OFFSETS; i++) {
+          const offset = tail?.enabled ? tail.offsets[i] : ZERO;
+          this.mesh.geometry.getAttribute(`hairTail${i}`).setXYZ(index, offset.x, offset.y, offset.z);
+        }
+      }
     }
     this.mesh.count++;
   }
@@ -73,6 +102,16 @@ class NpcMeshBatch {
     if (mesh.instanceColor) this.upload(mesh.instanceColor, mesh.count);
     if (this.usesAtlas) this.upload(mesh.geometry.getAttribute('npcAtlasRegion') as THREE.InstancedBufferAttribute, mesh.count);
     if (this.faceTexture) this.upload(mesh.geometry.getAttribute('characterFaceFrame') as THREE.InstancedBufferAttribute, mesh.count);
+    if (this.usesSkin) {
+      this.upload(mesh.geometry.getAttribute('characterSkin') as THREE.InstancedBufferAttribute, mesh.count);
+      // Only batches of tail styles carry non-zero bend data, so the rest skip the upload.
+      if (this.usesTail && this.tailActive) {
+        for (let i = 0; i < HAIR_TAIL_OFFSETS; i++) {
+          this.upload(mesh.geometry.getAttribute(`hairTail${i}`) as THREE.InstancedBufferAttribute, mesh.count);
+        }
+        this.tailActive = false;
+      }
+    }
   }
 
   public dispose(): void {
@@ -87,13 +126,21 @@ class NpcMeshBatch {
   }
 
   private createMesh(capacity: number): THREE.InstancedMesh {
-    const geometry = this.usesAtlas || this.faceTexture ? this.geometry.clone() : this.geometry;
+    const geometry = this.usesAtlas || this.faceTexture || this.usesSkin ? this.geometry.clone() : this.geometry;
     if (this.usesAtlas) geometry.setAttribute('npcAtlasRegion', new THREE.InstancedBufferAttribute(
       new Float32Array(capacity * 4), 4,
     ).setUsage(THREE.DynamicDrawUsage));
     if (this.faceTexture) geometry.setAttribute('characterFaceFrame', new THREE.InstancedBufferAttribute(
       new Uint16Array(capacity * 4), 4,
     ).setUsage(THREE.DynamicDrawUsage));
+    if (this.usesSkin) {
+      geometry.setAttribute('characterSkin', new THREE.InstancedBufferAttribute(
+        new Float32Array(capacity * 3), 3,
+      ).setUsage(THREE.DynamicDrawUsage));
+      if (this.usesTail) for (let i = 0; i < HAIR_TAIL_OFFSETS; i++) geometry.setAttribute(`hairTail${i}`, new THREE.InstancedBufferAttribute(
+        new Float32Array(capacity * 3), 3,
+      ).setUsage(THREE.DynamicDrawUsage));
+    }
     const mesh = new THREE.InstancedMesh(geometry, this.material, capacity);
     mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 3), 3).setUsage(THREE.DynamicDrawUsage);
@@ -121,13 +168,19 @@ class NpcMeshBatch {
     if (this.faceTexture) this.mesh.geometry.getAttribute('characterFaceFrame').array.set(
       old.geometry.getAttribute('characterFaceFrame').array,
     );
+    if (this.usesSkin) {
+      this.mesh.geometry.getAttribute('characterSkin').array.set(old.geometry.getAttribute('characterSkin').array);
+      if (this.usesTail) for (let i = 0; i < HAIR_TAIL_OFFSETS; i++) {
+        this.mesh.geometry.getAttribute(`hairTail${i}`).array.set(old.geometry.getAttribute(`hairTail${i}`).array);
+      }
+    }
     this.disposeMesh(old);
   }
 
   private disposeMesh(mesh: THREE.InstancedMesh): void {
     mesh.removeFromParent();
     mesh.dispose();
-    if (this.usesAtlas || this.faceTexture) mesh.geometry.dispose();
+    if (this.usesAtlas || this.faceTexture || this.usesSkin) mesh.geometry.dispose();
   }
 }
 
@@ -140,6 +193,7 @@ export class NpcInstancedRenderer {
   private readonly frustum = new THREE.Frustum();
   private readonly viewProjection = new THREE.Matrix4();
   private readonly bounds = new THREE.Sphere();
+  private readonly scratch = new THREE.Vector3();
   private renderDepth = 0;
   private frameTime = 0;
 
@@ -196,7 +250,7 @@ export class NpcInstancedRenderer {
     for (const part of model.npcRenderParts) this.appendPart(part, camera, model.faceAnimation, detailed);
   }
 
-  private appendPart({ mesh, atlas, face, batchableHook }: NpcRenderPart, camera: THREE.Camera, animation: FaceAnimation, detailed: boolean): void {
+  private appendPart({ mesh, atlas, face, skin, tail, batchableHook }: NpcRenderPart, camera: THREE.Camera, animation: FaceAnimation, detailed: boolean): void {
     if (!mesh.layers.test(camera.layers) || !this.isVisibleInScene(mesh)) return;
     const material = mesh.material;
     if (!(material instanceof THREE.MeshLambertMaterial) || !material.visible || material.transparent ||
@@ -220,6 +274,13 @@ export class NpcInstancedRenderer {
       }
     }
 
+    if (tail?.enabled) {
+      if (this.scratch.setFromMatrixPosition(mesh.matrixWorld).distanceToSquared(this.cameraPosition) > TAIL_LOD_DISTANCE_SQ) {
+        tail.sleep();
+      } else {
+        tail.step(mesh.matrixWorld, this.frameTime);
+      }
+    }
     const activeAtlas = material.defines?.[CLOTHING_OVERLAY] ? undefined : atlas;
     const map = activeAtlas?.texture ?? material.map;
     let groups = this.batches.get(geometry);
@@ -229,7 +290,7 @@ export class NpcInstancedRenderer {
       batch = new NpcMeshBatch(this.scene, geometry, material, map, !!activeAtlas, face?.texture, this.capacity);
       groups.push(batch);
     }
-    batch.append(mesh.matrixWorld, material.color, activeAtlas, face ? animation.frameAt(this.frameTime, detailed, mesh.matrixWorld) : undefined);
+    batch.append(mesh.matrixWorld, material.color, activeAtlas, face ? animation.frameAt(this.frameTime, detailed, mesh.matrixWorld) : undefined, skin, tail);
     this.hideSource(mesh);
   }
 

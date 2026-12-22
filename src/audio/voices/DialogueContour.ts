@@ -1,5 +1,6 @@
 import { Intent, type DialogueAct } from '../../npc/dialogue/DialogueProtocol';
-import type { PhraseMeta } from './physical/phonetics/ukrainian';
+import type { PhraseMeta, WordMeta } from './physical/phonetics/ukrainian';
+import { interpolatePitch, ukrainianMelody, type MelodyMood, type MelodyPoint } from './UkrainianMelody';
 
 // Semitones relative to the speaker at entry, approach, peak, release and end.
 const contours = {
@@ -19,6 +20,23 @@ const contours = {
   question: [0.5, -1.2, 3.4, 0.6, 1.8],
 };
 type Tone = keyof typeof contours;
+// Ukrainian pitch follows the sentence itself. The intent only adjusts range, register and ending.
+const moods: Record<Tone, Omit<MelodyMood, 'take'>> = {
+  statement: { range: 1, shift: 0, end: 0 },
+  doubt: { range: 0.86, shift: -0.2, end: 0.8 },
+  wonder: { range: 1.22, shift: 0.5, end: 0 },
+  sigh: { range: 0.7, shift: -0.8, end: -0.3 },
+  invite: { range: 1.02, shift: 0.2, end: 0.3 },
+  echo: { range: 1.08, shift: 0.2, end: 0.2 },
+  eager: { range: 1.12, shift: 0.5, end: 0.2 },
+  hesitate: { range: 0.78, shift: -0.4, end: 0.5 },
+  tease: { range: 1.1, shift: 0.2, end: 0.3 },
+  proud: { range: 1.1, shift: 0.3, end: 0 },
+  agree: { range: 1, shift: 0.2, end: 0 },
+  gentle: { range: 0.86, shift: 0, end: 0.3 },
+  continuation: { range: 1, shift: 0, end: 0 },
+  question: { range: 1, shift: 0, end: 0 },
+};
 const tones: Partial<Record<Intent, Tone>> = {
   [Intent.Doubt]: 'doubt', [Intent.Clarify]: 'echo', [Intent.Surprise]: 'wonder',
   [Intent.Tease]: 'tease', [Intent.Joke]: 'tease', [Intent.Boast]: 'proud',
@@ -44,16 +62,6 @@ function phraseTone(ph: PhraseMeta, tone: Tone): Tone {
   return tone === 'invite' || tone === 'echo' ? 'gentle' : tone;
 }
 
-function interpolate(points: [number, number][], t: number) {
-  for (let i = 1; i < points.length; i++) {
-    const [a, y] = points[i - 1], [b, z] = points[i];
-    if (t > b) continue;
-    const u = Math.max(0, (t - a) / (b - a));
-    return y + (z - y) * u * u * (3 - 2 * u);
-  }
-  return points.at(-1)![1];
-}
-
 export function dialogueContour(act: DialogueAct, tired: boolean, hesitant: boolean, take: number) {
   const tone = tired ? 'sigh' : hesitant && act.intent !== Intent.Doubt ? 'hesitate' : tones[act.intent] ?? 'statement';
   const bright = act.style === 'playful';
@@ -64,15 +72,31 @@ export function dialogueContour(act: DialogueAct, tired: boolean, hesitant: bool
   return {
     responseDelay: delay + take * 0.04,
     pace: slow ? 0.94 : bright ? 1.06 : tone === 'agree' ? 1.04 : 1,
+    melody(phrases: readonly PhraseMeta[], index: number, prominence: (word: WordMeta) => number) {
+      const mood = moods[tone];
+      return ukrainianMelody(phrases, index, { ...mood, range: mood.range * range, take }, prominence);
+    },
     shape(phrases: PhraseMeta[], cr: number, base: number, f0: Float32Array, av: Float32Array) {
       for (const ph of phrases) {
         const v = ph.nucleus;
         if (!v || ph.t1 <= ph.t0 || v.dur <= 0) continue;
         const english = ph.lang === 'en';
+        // Interjections have their own pitch gestures, which still need the blend below.
+        if (!english && !ph.segs.some(s => s.w?.reaction)) {
+          // The pitch is already final. Support the nucleus lightly and let the phrase settle.
+          const middle = v.t0 + v.dur * 0.45;
+          for (let i = Math.ceil(ph.t0 * cr); i < ph.t1 * cr; i++) {
+            const t = i / cr;
+            const accent = Math.exp(-(((t - middle) / 0.12) ** 2));
+            const fade = Math.max(0, Math.min(1, (t - middle) / 0.3));
+            av[i] = Math.min(1.5, av[i] * 10 ** ((1.1 * accent - fade * (slow ? 1.8 : 1)) / 20));
+          }
+          continue;
+        }
         const rising = english && ph.kind === 'question' && !ph.wh && !v.w?.reaction;
         const peak = v.t0 + v.dur * ((rising ? 0.36 : slow ? 0.68 : bright ? 0.42 : 0.53) + take * 0.05);
         const [start, low, high, release, end] = contours[phraseTone(ph, tone)];
-        const points: [number, number][] = [[ph.t0, start]];
+        const points: MelodyPoint[] = [[ph.t0, start]];
         if (rising) {
           // Follow the English low accent instead of superimposing a high
           // accent on the same vowel. Keep the speaker's intent in the rise.
@@ -90,7 +114,7 @@ export function dialogueContour(act: DialogueAct, tired: boolean, hesitant: bool
           const near = Math.max(0, 1 - Math.max(0, Math.abs(t - peak) - 0.18) / 0.55);
           const mix = (0.36 + 0.38 * near) * (english ? 0.84 : 1);
           const original = 12 * Math.log2(f0[i] / base);
-          const pitch = original + mix * (interpolate(points, t) * range - original);
+          const pitch = original + mix * (interpolatePitch(points, t) * range - original);
           f0[i] = Math.min(600, Math.max(50, base * 2 ** (pitch / 12)));
           const emphasis = Math.exp(-(((t - peak) / 0.115) ** 2));
           const fade = Math.max(0, Math.min(1, (t - peak) / 0.24));

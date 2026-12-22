@@ -15,7 +15,7 @@ export interface CharacterAppearance {
 export const PLAYER_APPEARANCE: CharacterAppearance = {
   clothing: 'plaid',
   skin: 0xb98554,
-  hair: 'Hair1',
+  hair: 'Hair15',
   hairColor: 0x553326,
   lashes: false,
 };
@@ -33,8 +33,9 @@ export function residentAppearance(seed: number, feminine = false): CharacterApp
     skin: SKIN_TONES[(i * 3 + 1) % SKIN_TONES.length],
     // Men and women alternate in the roster, so step once per pair; the stride must share no
     // factor with either list length. Otherwise some styles never appear.
-    hair: styles[((i >> 1) * 5 + 2) % styles.length],
-    hairColor: HAIR_COLORS[(i * 5 + 3) % HAIR_COLORS.length],
+    hair: styles[((i >> 1) * 7 + 2) % styles.length],
+    // The extra shift keeps a hairstyle from always getting the same color: both lists hold 8.
+    hairColor: HAIR_COLORS[(i * 5 + 3 + (i >> 4)) % HAIR_COLORS.length],
     lashes: feminine,
   };
 }

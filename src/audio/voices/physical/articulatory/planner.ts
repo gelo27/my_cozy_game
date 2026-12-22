@@ -1,3 +1,5 @@
+import { interpolatePitch, ukrainianQuestionWord } from '../../UkrainianMelody';
+import { ukrainianRhythm } from '../../UkrainianRhythm';
 import {
   FULL_SOFT,
   INTENTS,
@@ -12,7 +14,9 @@ import {
   WH_WORDS,
   type WordMeta,
   rnd,
-  textToSegments
+  textToSegments,
+  type ContourStyle,
+  whisperedLetters
 } from '../phonetics/ukrainian';
 import {
   RU_FULL_SOFT,
@@ -30,6 +34,7 @@ import {
 } from '../phonetics/english';
 import type { DialogueDelivery } from '../../DialogueProsody';
 import type { SpeechProsody } from './SpeechProsody';
+import { hasLaugh, readTextMarks, withChuckle } from '../phonetics/textMarks';
 
 export type SpeechLanguage = 'auto' | 'uk' | 'ru' | 'en';
 
@@ -118,7 +123,11 @@ export interface UtterancePlan {
   total: number;
   gain: number;
   isSong: boolean;
+  /** A melody drawn by hand that singing follows instead of the written notes. */
+  drawn?: Float32Array;
   isRap?: boolean;
+  /** How the line is meant: joy, sadness, a whisper and so on. */
+  style?: ContourStyle;
   high: number;
   curves: UtteranceCurves;
   telemetry: UtteranceTelemetry;
@@ -505,6 +514,14 @@ export function planUtterance(
     intent?: IntentKey; song?: ParsedSong | null; lang?: SpeechLanguage; intonation?: number; prosody?: SpeechProsody; dialogue?: DialogueDelivery;
   } = {}
 ): UtterancePlan {
+  // Signs in the line («:)», «я-я-я», «хот—», «~~…~~», «*зітхає*») say how it is spoken. A face overrides the intent.
+  if (!song) {
+    const mood = readTextMarks(text).mood;
+    if (mood) intent = mood;
+    if (intent === 'laughing' && !hasLaugh(text)) text = withChuckle(text, lang === 'auto' ? detectTextLanguage(text) : lang);
+  }
+  const marks = song ? null : readTextMarks(text);
+  if (marks) text = marks.text;
   const delivery = Object.hasOwn(INTENTS, intent) ? INTENTS[intent] : INTENTS.auto;
   const cStyle = delivery.contourStyle ?? 'neutral';
   const robot = opts.robotMode;
@@ -535,6 +552,16 @@ export function planUtterance(
         ? autoSegs.segs
         : (isEn ? enTextToSegments(text) : isRu ? ruTextToSegments(text) : textToSegments(text)));
   const N0 = segs.length;
+  if (!song && text.includes('~')) {
+    const quiet = whisperedLetters(text);
+    for (const s of segs) if (s.type === 'ph' && quiet.has(s.srcIdx)) s.whisper = true;
+  }
+  if (marks) for (const s of segs as (Segment & { cut?: boolean; stutter?: 'part' | 'word'; tremble?: boolean })[]) if (s.type === 'ph') {
+    if (marks.cut.has(s.srcIdx)) s.cut = true;
+    const stutter = marks.stutter.get(s.srcIdx);
+    if (stutter) s.stutter = stutter;
+    if (marks.tremble.has(s.srcIdx)) s.tremble = true;
+  }
 
   const emptyCurves: UtteranceCurves = {
     f0: new Float32Array(2), f1: new Float32Array(2), f2: new Float32Array(2),
@@ -631,6 +658,7 @@ export function planUtterance(
     ellipsis: 0.55
   };
   const flexibleRate = rate < 1 ? rate * rate : rate;
+  const rhythm = ukDialogue ? ukrainianRhythm(segs) : null;
   segs.forEach((s, i) => {
     if (song) return;
     if (s.type === 'pause') {
@@ -705,6 +733,7 @@ export function planUtterance(
         const stress = s.isStressed || s.isFocus ? vowel.stressed : vowel.unstressed;
         d *= ending ?? stress ?? vowel.scale ?? 1;
       }
+      if (rhythm) d *= rhythm.get(s) ?? 1;
       if (!robot) d *= 1 + (rnd(i) - 0.5) * 0.10;
       const minimum = (s.iotGlide ? IOT_GLIDE_MIN : (segMinDurTable[s.key || 'а'] ?? 0.04)) * Math.min(1.65, s.durMul);
       s.dur = minimum + Math.max(0, d - minimum) * flexibleRate;
@@ -755,13 +784,17 @@ export function planUtterance(
     ph.nucleus = nuc;
     const phWhDict = phLang === 'en' ? EN_WH_WORDS : phLang === 'ru' ? RU_WH_WORDS : WH_WORDS;
     ph.wh = !!(first?.w && phWhDict.has(first.w.text));
-    if (dialogue && first?.w && /^(а|і|ну|and|but|so)$/.test(first.w.text)) {
+    if (dialogue && first?.w && /^(а|і|ну|и|но|в|во|на|о|об|с|к|у|от|до|из|за|по|для|and|but|so|at|in|on|for|with|to|from|about)$/.test(first.w.text)) {
       const next = ph.segs.find(s => s.w && s.w !== first.w);
       if (next?.w && phWhDict.has(next.w.text)) ph.wh = true;
     }
+    if (ukDialogue && phLang === 'uk') {
+      ph.wh = Boolean(ukrainianQuestionWord([...new Set(ph.segs.flatMap(s => s.w ? [s.w] : []))]));
+    }
+    const settles = ph.wh || phLang !== 'uk' && /^(or|или)$/.test(first?.w?.text ?? '');
     const span = Math.max(0.05, ph.t1 - ph.t0);
     ph.wc = new Set(ph.segs.filter(s => s.type === 'ph' && s.w).map(s => s.w)).size;
-    ph.segs.forEach(s => { s.phrase = ph; s.p = Math.min(1, Math.max(0, ((s.t0 + s.t1) / 2 - ph.t0) / span)); });
+    ph.segs.forEach(s => { s.phrase = ph; if (settles) s.settles = true; s.p = Math.min(1, Math.max(0, ((s.t0 + s.t1) / 2 - ph.t0) / span)); });
   });
 
   phrases.forEach((ph, i) => {
@@ -803,7 +836,10 @@ export function planUtterance(
                 : 1)
           : (!s.isReactionCore ? (delivery.burstMul ?? 1) : 1))
       : 1;
-    s.level = lvl * emotionLvl * reactionGain * (1 - delivery.decay * (s.p ?? 0) * ex);
+    // Words already mentioned in the conversation are spoken a little more quietly.
+    const prominence = ukDialogue && s.w && !s.w.isFunc ? prosodyByWord.get(s.w)?.prominence ?? 1 : 1;
+    s.level = lvl * emotionLvl * reactionGain * (1 - delivery.decay * (s.p ?? 0) * ex) *
+      (0.8 + 0.2 * Math.min(1, prominence));
   });
 
   // --- 5. Контур F0 (у півтонах відносно базової висоти) ---
@@ -885,7 +921,7 @@ export function planUtterance(
         const span = Math.max(0.05, ph.t1 - ph.t0);
         const firstPh = ph.segs.find(s => s.type === 'ph');
         const startsUnstressed = Boolean(firstPh && (!firstPh.isStressed || firstPh.w?.isFunc));
-        const reset = dialogue ? (ph === phrases[0] ? dialogue.opening : ukDialogue ? 0.12 : 0.48) : 0;
+        const reset = dialogue ? (ph === phrases[0] ? dialogue.opening : 0.48) : 0;
         const startLift = reset + (startsUnstressed ? 0.16 : 0.72) * (slopeMul <= 0.3 ? 0.55 : 1);
         const pNuc = Math.max(0.18, nucleus.p ?? 0.5);
         const decl = (p: number) => pitchShift + (startLift - 1.55 * slopeMul * Math.min(p, pNuc)) * range;
@@ -939,7 +975,6 @@ export function planUtterance(
             else if (cStyle === 'confused') amp = Math.max(accent * 0.82, 2.0) * range;
             else if (cStyle === 'sad') amp = accent * 0.58 * range;
             else amp = accent * range;
-            if (ukDialogue) amp *= yesNo ? 0.95 : kind === 'comma' ? 0.58 : 0.76;
             if (phIsEn && dialogue && !yesNo) amp *= kind === 'comma' ? 0.64 : 0.82;
           } else {
             const lightParticle = Boolean(s.w && (s.w.nSyll ?? 0) <= 1 && LIGHT_PRE_PARTICLES.has(s.w.text));
@@ -956,7 +991,7 @@ export function planUtterance(
             if (ph.segs[k].type === 'ph') { prevPh = ph.segs[k]; break; }
           }
           const prevVoiced = Boolean(prevPh && prevPh.w === s.w && (prevPh.isVowel || prevPh.c === 'N' || prevPh.c === 'L' || prevPh.c === 'T'));
-          const minRise = phIsEn ? (primary ? 0.115 : 0.085) : ukDialogue && primary ? 0.125 : 0.052;
+          const minRise = phIsEn ? (primary ? 0.115 : 0.085) : 0.052;
           const riseW = Math.max(minRise, (tPeak - s.t0) + (prevVoiced ? 0.032 : 0.014));
           const fallW = primary
             ? (isRuIk3 && !s.isFinalVowel
@@ -966,7 +1001,7 @@ export function planUtterance(
                   : Math.max(0.095, (s.t1 - tPeak) + 0.070))
             : Math.max(0.075, (s.t1 - tPeak) + 0.055);
 
-          const wantsScoop = !ukDialogue && primary && amp > 1.2 && (
+          const wantsScoop = primary && amp > 1.2 && (
             cStyle === 'bouncy' || cStyle === 'excited' || cStyle === 'sarcastic' || cStyle === 'confused' || (yesNo && !isEnRise)
           );
           const scoopAmp = wantsScoop
@@ -991,8 +1026,17 @@ export function planUtterance(
           }
         }
         const postSpan = Math.max(0.05, pitchEnd - tNucPeak);
+        const melody = ukDialogue && !phIsEn
+          ? dialogue.melody(phrases, phrases.indexOf(ph), w => prosodyByWord.get(w)?.prominence ?? 1) : null;
+        // The previous turn colours only the start of the reply.
+        const opening = ph === phrases[0] ? dialogue?.opening ?? 0 : 0;
         for (let idx = i0; idx <= i1; idx++) {
           const t = idx / cr;
+          if (melody) {
+            directF0[idx] = pitchShift + interpolatePitch(melody, t) + opening * Math.max(0, 1 - (t - ph.t0) / 0.5);
+            directMask[idx] = 1;
+            continue;
+          }
           const p = Math.min(1, Math.max(0, (t - ph.t0) / span));
           let baseVal = decl(p);
           if (t > tNucPeak) {
@@ -2109,6 +2153,7 @@ export function planUtterance(
     gain: delivery.gain,
     isSong: !!song,
     isRap: hasRap,
+    style: song ? undefined : cStyle,
     high: reg.high,
     curves: { f0, f1, f2, f3, f4, av, ah, af, nf, nq, tilt, nzF, nzG },
     telemetry: { oq, ta, velum, trill, cIdx, areas }

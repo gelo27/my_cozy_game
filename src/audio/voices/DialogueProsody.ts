@@ -2,6 +2,8 @@ import { Intent, type DialogueAct } from '../../npc/dialogue/DialogueProtocol';
 import type { IntentKey, Segment, WordMeta } from './physical/phonetics/ukrainian';
 import type { WordProsody } from './physical/articulatory/SpeechProsody';
 import { dialogueContour } from './DialogueContour';
+import { feltIn } from './EmotionCues';
+import { ukrainianQuestionWord } from './UkrainianMelody';
 import { characterVoice, variation, type CharacterVoice } from './CharacterVoice';
 
 const emotions: Partial<Record<Intent, IntentKey>> = {
@@ -29,13 +31,42 @@ export interface DialogueDelivery {
   pitch: number;
   pauseScale: number;
   opening: number;
+  melody: ReturnType<typeof dialogueContour>['melody'];
   planWords: (segments: readonly Segment[]) => WordProsody[];
 }
 
-interface Turn { id: number; speaker: number; text: string; opening: number; intent: Intent }
+// «Порибалимо…?», «Хочеш…?»: a question opening with such a verb asks about the action.
+const askingVerb = /..([еєиї]мо|[еєиї]мося|[еєиї]те|[еєиї]ш|[еєиї]шся)$/;
+const linkWord = /^(і|й|та|або|що|щоб|бо|коли|де|як|яка|який|яке|які|на|в|у|з|із|зі|до|для|від|біля|після|через|про|за|під|над|перед|без)$/;
+
+/** Find a breath near the middle of a long stretch that has no punctuation. */
+function longPhraseBreath(words: readonly WordMeta[], start: number, end: number): number {
+  let best = -1, distance = Infinity;
+  for (let i = start + 2; i + 3 <= end; i++) {
+    // Keep a preposition with the word it governs.
+    if (words[i].isFunc || linkWord.test(words[i].text) || !linkWord.test(words[i + 1].text)) continue;
+    const d = Math.abs(i + 0.5 - (start + end) / 2);
+    if (d < distance) { best = i; distance = d; }
+  }
+  return best;
+}
+
+interface Turn { id: number; speaker: number; text: string; opening: number; intent: Intent; speed: number; recent: string[] }
+
+const plainWords = (text: string) => text.toLowerCase().replace(/[\u0301’']/g, '').match(/\p{L}+/gu) ?? [];
+
+/** Compare inflected forms: «віднесеш» mentions «віднесу», «яблуко» mentions «яблуком». */
+function sameWord(a: string, b: string): boolean {
+  if (a === b) return true;
+  const long = Math.max(a.length, b.length), short = Math.min(a.length, b.length);
+  if (short < 3 || long - short > 3) return false;
+  let shared = 0;
+  while (shared < short && a[shared] === b[shared]) shared++;
+  return shared === short && long - short === 1 || shared >= Math.max(4, long * 0.65);
+}
 
 // Use the actual pronounced words, including expanded clock times and contractions.
-function planWords(segments: readonly Segment[], act: DialogueAct, previous: string, hesitant: boolean, emphasis: number) {
+function planWords(segments: readonly Segment[], act: DialogueAct, previous: string, recent: readonly string[], hesitant: boolean, emphasis: number) {
   const words: WordMeta[] = [];
   const boundaries = new Map<number, string>();
   const breaths = new Set<number>();
@@ -45,6 +76,10 @@ function planWords(segments: readonly Segment[], act: DialogueAct, previous: str
     if (s.type === 'pause') boundaries.set(words.length - 1, s.kind ?? 'period');
   }
   const given = new Set(previous.toLowerCase().match(/[\p{L}’']+/gu));
+  const heard = plainWords(previous);
+  const isGiven = (t: string) => ukrainian ? heard.some(word => sameWord(word, t)) : given.has(t);
+  // Words from earlier turns and from the beginning of this one.
+  const mentioned = [...recent];
   const clock = /котрій|який час|what time/.test(previous);
   const when = /коли|when/.test(previous);
   const who = /(?:^|[^\p{L}])(?:хто|who)(?!\p{L})/u.test(previous);
@@ -65,48 +100,65 @@ function planWords(segments: readonly Segment[], act: DialogueAct, previous: str
     }
     const kind = boundaries.get(i);
     if (!kind) continue;
+    if (ukrainian && i - start >= 7 && ![...breaths].some(b => b >= start && b < i)) {
+      const breath = longPhraseBreath(words, start, i);
+      if (breath >= 0) breaths.add(breath);
+    }
+    const asks = kind === 'question' && !ukrainianQuestionWord(words.slice(start, i + 1));
+    const alternative = asks && words.slice(start + 1, i).some(w => w.text === 'чи');
     let focus = -1, best = -Infinity;
     for (let j = start; j <= i; j++) {
       const w = words[j], t = w.text;
       if (w.focus) { focus = j; break; }
       const subject = /^(я|ти|ми|він|вона|вони|ви|i|we|he|she|they|you)$/.test(t);
-      const actor = who && (subject || (j === start && act.evidence && !given.has(t)));
+      const actor = who && (subject || (j === start && act.evidence && !isGiven(t)));
       const contrast = /^(але|а|зате|but|instead)$/.test(words[j - 1]?.text);
       if ((!actor && !(contrast && subject) && (w.isFunc || weak.has(t))) || w.reaction) continue;
-      let score = given.has(t) ? -2 : 0;
+      let score = isGiven(t) ? -2 : 0;
       if (actor) score = 8;
-      if (contrast) score = 4;
+      if (contrast && (!ukrainian || subject)) score = 4;
       if (yesNo && news.has(act.intent) && j === start + 1 && weak.has(words[start].text)) score = 3;
       if (where && /^(на|у|в|до|біля|з|із|in|at|by|to|from)$/.test(words[j - 1]?.text)) score = 6;
-      if (act.intent === Intent.Clarify && given.has(t)) score = 3;
+      if (act.intent === Intent.Clarify && isGiven(t)) score = 3;
       if (when && /^(завтра|сьогодні|tomorrow|today)$/.test(t)) score = 6;
       if ((clock || act.due !== undefined && !when) && /^(о|об|at)$/.test(words[j - 1]?.text)) score = 5;
       if (act.intent === Intent.ExplainSource && /^(моїх|моя|чужих|my|myself|someone)$/.test(t)) score = 4;
       if (news.has(act.intent) && /^(раніше|earlier|нещодавно|сьогодні|today)$/.test(t)) score -= 2;
       if (invitations.has(act.intent) && /^(яблук|перепоч|поговор|рибол|пориб|apple|fish|talk|break)/.test(t)) score += 2;
-      if (ukrainian && kind === 'question' && /^(закинемо|хочеш|перекусиш|зустрінемося|ходімо|підемо)$/.test(t)) score += 3;
+      if (ukrainian && asks && !alternative) {
+        if (j - start < 2 && (askingVerb.test(t) || /^(ходімо|підемо)$/.test(t))) score += 3;
+        if (/^(є|маєш|маєте|можна)$/.test(words[j - 1]?.text)) score += 4;
+      }
       if (act.intent === Intent.Tease && kind === 'question' && /^(хто|who)$/.test(t)) score += 5;
       if (score >= best) { best = score; focus = j; }
     }
+    // An answer that repeats part of the question puts its weight on the new part.
+    const narrow = ukrainian && (best >= 3 && !asks ||
+      words.slice(start, i + 1).some((w, j) => j + start !== focus && !w.isFunc && !weak.has(w.text) && isGiven(w.text)));
     for (let j = start; j <= i; j++) {
       const w = words[j], primary = j === focus;
+      const old = ukrainian && !primary && !w.isFunc && !weak.has(w.text) &&
+        (isGiven(w.text) ? 0.45 : mentioned.some(word => sameWord(word, w.text)) ? 0.7 : 0);
       const light = !primary && (weak.has(w.text) || w.isFunc);
       const hold = hesitant && j === 0 && !primary;
-      const scale = hold ? 1.19 : primary ? emphasis : light ? 0.84 : j < focus ? 0.88 : 0.94;
+      const scale = hold ? 1.19 : ukrainian ? (primary ? 1 + (emphasis - 1) * 0.45 : light ? 0.86 : old ? 0.88 : 0.96) :
+        primary ? emphasis : light ? 0.84 : j < focus ? 0.88 : 0.94;
       result.push({
         focus: primary,
+        prominence: light ? 0.3 : old ? old : primary && narrow ? 1.35 : breaths.has(j) ? 1.2 : 1,
         vowels: {
           stressed: scale,
           unstressed: primary ? 0.98 : scale,
-          phraseFinal: hold ? 1.19 : primary ? 1.12 : 1.02,
+          phraseFinal: hold ? 1.19 : primary ? (ukrainian ? 1.06 : 1.12) : 1.02,
         },
-        gapAfter: light ? 0.72 : primary ? 1.3 : hesitant && j === start && i - start >= 3 ? 2.1 : 1,
-        pauseAfter: breaths.has(j) ? 0.065 : j === focus - 1 && j > start && !light && !breaths.has(j - 1) ? 0.052 :
+        gapAfter: light ? 0.72 : primary ? (ukrainian ? 1 : 1.3) : hesitant && j === start && i - start >= 3 ? 2.1 : 1,
+        pauseAfter: breaths.has(j) ? 0.065 : !ukrainian && j === focus - 1 && j > start && !light && !breaths.has(j - 1) ? 0.052 :
           j !== i ? undefined : kind === 'light' ? 0.075 :
           kind === 'comma' && start === 0 && i === 0 ? (hesitant ? 0.29 : 0.13) :
           hesitant && start === 0 && i < words.length - 1 ? 0.39 : undefined,
       });
     }
+    for (const w of words.slice(start, i + 1)) if (!w.isFunc && !weak.has(w.text)) mentioned.push(w.text);
     start = i + 1;
   }
   return result;
@@ -123,8 +175,8 @@ export class DialogueProsody {
     const uncertain = act.intent === Intent.Hypothesize || (news.has(act.intent) && (act.evidence?.confidence ?? 255) < 255);
     const hesitant = refusals.has(act.intent) || uncertain || act.intent === Intent.Doubt;
     const tired = act.status === 'hunger' || act.intent === Intent.Complain;
-    const intent = tired ? 'sad' : hesitant && act.intent !== Intent.Doubt ? 'tender' :
-      emotions[act.intent] ?? (act.style === 'playful' ? 'joyful' : 'auto');
+    const intent = feltIn(text) ?? (tired ? 'sad' : hesitant && act.intent !== Intent.Doubt ? 'tender' :
+      emotions[act.intent] ?? (act.style === 'playful' ? 'joyful' : 'auto'));
     const energy = variation(act.speaker);
     const expressiveness = (act.voice?.expressive ?? 0.5) - 0.5;
     const character = characterVoice(act.speaker, act.voice);
@@ -134,18 +186,24 @@ export class DialogueProsody {
       question !== undefined && invitations.has(question) ? (hesitant ? -0.55 : 0.7) :
       question === Intent.AskSource || question === Intent.AskTopic ? 0.55 :
       act.intent === Intent.Clarify ? 0.95 : hesitant ? -0.45 : take * 0.35;
-    this.turns.set(act.conversation, { id: act.id, speaker: act.speaker, text, opening, intent: act.intent });
+    const recent = last?.recent ?? [];
+    let speed = contour.pace * character.pace * ((act.style === 'plain' ? 0.98 : act.style === 'playful' ? 1.035 : 1) +
+      energy * 0.03 + take * 0.014);
+    // People drift towards the pace of the person they are answering.
+    if (reply && !playerLine && reply.speaker !== act.speaker) speed += (reply.speed - speed) * 0.18;
+    this.turns.set(act.conversation, { id: act.id, speaker: act.speaker, text, opening, intent: act.intent, speed,
+      recent: [...recent, ...plainWords(text)].slice(-40) });
     if (this.turns.size > 32) this.turns.delete(this.turns.keys().next().value);
     return {
       intent, opening, character,
       shape: contour.shape,
+      melody: contour.melody,
       responseDelay: playerLine || reply || question !== undefined ? contour.responseDelay : 0,
       pitch: character.pitch + take * 0.1,
-      speed: contour.pace * character.pace * ((act.style === 'plain' ? 0.98 : act.style === 'playful' ? 1.035 : 1) +
-        energy * 0.03 + take * 0.014),
+      speed,
       pauseScale: 1 - energy * 0.105 - take * 0.03 + (hesitant ? 0.12 : 0),
       intonation: (tired ? 0.85 : uncertain ? 0.91 : act.style === 'playful' ? 1.06 : 0.99) + energy * 0.075 + expressiveness * 0.16,
-      planWords: segments => planWords(segments, act, previous, hesitant || tired, 1.13 + energy * 0.035),
+      planWords: segments => planWords(segments, act, previous, recent, hesitant || tired, 1.13 + energy * 0.035),
     };
   }
 }

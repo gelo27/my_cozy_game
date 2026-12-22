@@ -464,7 +464,8 @@ interface LightSource {
 export type RoofGarlandLight = Pick<LightSource, 'pos' | 'range' | 'color'> & { roofId: string };
 
 export interface MovingHeadlights {
-  origins: readonly [THREE.Vector3, THREE.Vector3];
+  /** One lamp (scooter) or a pair (car). */
+  origins: readonly [THREE.Vector3] | readonly [THREE.Vector3, THREE.Vector3];
   direction: THREE.Vector3;
   strength: number;
 }
@@ -864,13 +865,13 @@ export class NightLighting {
     if (activeHeadlights) {
       u.uFakeLightHeadlightStart.value = n;
       u.uFakeLightHeadlightDir.value.copy(activeHeadlights.direction).transformDirection(view);
-      const [left, right] = activeHeadlights.origins;
+      const [left, right = left] = activeHeadlights.origins;
       const boundsRange = HEADLIGHT_RANGE * 1.2; // Precipitation sees a slightly wider pool.
       u.uFakeLightHeadlightArea.value.set(
         Math.min(left.x, right.x) - boundsRange, Math.min(left.z, right.z) - boundsRange,
         Math.max(left.x, right.x) + boundsRange, Math.max(left.z, right.z) + boundsRange,
       );
-      u.uFakeLightHeadlightMask.value = 3 << n;
+      u.uFakeLightHeadlightMask.value = ((1 << reservedHeadlights) - 1) << n;
       for (const origin of activeHeadlights.origins) {
         v.copy(origin).applyMatrix4(view);
         u.uFakeLightPos.value[n].set(v.x, v.y, v.z, HEADLIGHT_RANGE);

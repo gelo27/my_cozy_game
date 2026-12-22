@@ -5,6 +5,8 @@ import * as THREE from 'three';
 import { PhysicsWorld } from '../physics/PhysicsWorld';
 import { CharacterController } from '../character/CharacterController';
 import { CharacterModel } from '../character/CharacterModel';
+import { setHairSheen } from '../character/CharacterHair';
+import { setHairWind } from '../character/HairTail';
 import { loadWheatModel } from '../farming/WheatModel';
 import { loadFishModels } from '../entities/FishModels';
 import { loadCropModels } from '../farming/CropModels';
@@ -46,6 +48,10 @@ import { RoofDrips } from '../building/RoofDrips';
 import { updateRoofRunoff } from '../building/RoofRunoff';
 import { CoastAudio, CoastState } from '../audio/CoastAudio';
 import { AmbientAudio, FIRE_EARSHOT } from '../audio/AmbientAudio';
+import { FrogAudio, FrogState } from '../audio/FrogAudio';
+import { DripAudio, DripTree } from '../audio/DripAudio';
+import type { DripSurface } from '../audio/DripSynth';
+import { coastRadius } from '../world/IslandGenerator';
 import { audioEngine } from '../audio/AudioEngine';
 import { music, type MusicWorldState } from '../audio/music/MusicDirector';
 import { caveAudio } from '../audio/CaveAudio';
@@ -128,6 +134,7 @@ import { ConsoleLogEntry } from '../components/ConsoleFooter';
 import { VehicleController } from '../vehicle/VehicleController';
 import { disposeVehicleAsset, loadVehicleAsset } from '../vehicle/VehicleAsset';
 import { MopedController } from '../vehicle/MopedController';
+import { disposeMopedAsset, loadMopedAsset } from '../vehicle/MopedAsset';
 import { BoatController } from '../vehicle/BoatController';
 import { BulldozerController } from '../vehicle/BulldozerController';
 import { createBulldozerClearing } from '../vehicle/BulldozerClearing';
@@ -334,6 +341,14 @@ export class GameEngine {
   /** Surf and gulls along the shores. */
   private readonly coast = new CoastAudio();
   private coastState: CoastState | null = null;
+  /** Night frog chorus on ponds and lakes. */
+  private readonly frogs = new FrogAudio();
+  private frogState: FrogState | null = null;
+  private readonly frogFlow = { x: 0, z: 0 };
+  /** Water drops from eaves and wet trees. */
+  private readonly drips = new DripAudio();
+  private readonly dripTrees: DripTree[] = [];
+  private dripTreeTimer = 0;
   /** Reused every frame (no per-frame garbage). */
   private readonly musicState: MusicWorldState = {
     timeOfDay: 12, night: 0, weather: 'clear', rain: 0, inCave: false, underwater: false, sleeping: false, fishing: false, shore: Infinity, threat: 0,
@@ -375,6 +390,14 @@ export class GameEngine {
   private readonly riverTarget = new THREE.Vector3();
   private readonly riverSoundPos = new THREE.Vector3();
   private riverLoud = 0;
+  private readonly hairShelterPoint = new THREE.Vector3();
+  /** Heads under water or under a roof are out of the wind (the roof test expects a point near the feet). */
+  private readonly hairSheltered = (head: THREE.Vector3): boolean => {
+    const world = this.world;
+    if (!world || head.y < worldSettings.waterLevel) return true;
+    this.hairShelterPoint.copy(head).y -= 1;
+    return world.weather.isSheltered(this.hairShelterPoint);
+  };
   private riverSound: { position: THREE.Vector3; loud: number } | null = null;
   private readonly fallSounds: import('../world/rivers/RiverSystem').FallSound[] = [];
   private readonly listenerPos = new THREE.Vector3();
@@ -486,9 +509,11 @@ export class GameEngine {
     this.resizeObserver = new ResizeObserver(this.handleResize);
     this.resizeObserver.observe(container);
     let graphicsQuality = userSettings.graphicsQuality;
+    setHairSheen(graphicsQuality !== 'performance');
     this.stopWatchingGraphicsQuality = onUserSettingsChange(() => {
       if (graphicsQuality === userSettings.graphicsQuality) return;
       graphicsQuality = userSettings.graphicsQuality;
+      setHairSheen(graphicsQuality !== 'performance');
       if (this.isMobile) {
         this.maxPixelRatio = Math.min(window.devicePixelRatio, graphicsQuality === 'performance' ? 1.0 : 1.5);
         this.pixelRatioCeiling = this.maxPixelRatio;
@@ -534,6 +559,7 @@ export class GameEngine {
     this.world?.bridges.dispose();
     this.vehicleResource?.dispose();
     this.vehicleResource = null;
+    this.world?.moped.model.dispose();
     this.world?.bulldozer.dispose();
     this.world?.props.disposeGeneratedRocks();
     this.world?.debugRenderer.dispose();
@@ -913,16 +939,19 @@ export class GameEngine {
       // RMB with the shovel / tulips: aim at the ground with the crosshair, like the slingshot
       character.groundAim = new GroundAim(terrain);
 
-      const vehicleAsset = await loadVehicleAsset(this.initAbortController.signal);
+      const [vehicleAsset, mopedAsset] = await Promise.all([
+        loadVehicleAsset(this.initAbortController.signal), loadMopedAsset(this.initAbortController.signal),
+      ]);
       if (this.isDisposed) {
         disposeVehicleAsset(vehicleAsset);
+        disposeMopedAsset(mopedAsset);
         return;
       }
       const vehicle = new VehicleController(physics, scene, vehicleAsset, new THREE.Vector3(7, 1.2, 2), -Math.PI / 2);
       this.vehicleResource = vehicle;
       const mopedSpawn = new THREE.Vector3(2.4, 0, -1.6);
       mopedSpawn.y = terrain.getHeight(mopedSpawn.x, mopedSpawn.z) + 0.45;
-      const moped = new MopedController(physics, scene, terrain, mopedSpawn, -Math.PI / 2);
+      const moped = new MopedController(physics, scene, mopedAsset, terrain, mopedSpawn, -Math.PI / 2);
       const dozerSpawn = new THREE.Vector3(-5, 0, 6);
       dozerSpawn.y = terrain.getHeight(dozerSpawn.x, dozerSpawn.z) + 0.35;
       const bulldozer = new BulldozerController(physics, scene, terrain, dozerSpawn, -Math.PI / 2);
@@ -1443,7 +1472,7 @@ export class GameEngine {
     } else {
       tpCamera.isHoldingObject = character.telemetry.isHoldingObject;
       tpCamera.isBuilding = character.telemetry.isBuildModeActive || isPaintingMode;
-      const cameraTargetPos = ride === vehicle ? vehicle.getRenderPosition() : ride ? ride.getPosition() : character.getRenderPosition();
+      const cameraTargetPos = ride === vehicle || ride === moped ? ride.getRenderPosition() : ride ? ride.getPosition() : character.getRenderPosition();
       // Fishing takes the camera along the cast and under the water by the float
       const fishing = w.gameplay.fishing;
       if (fishing.cameraYawRequest !== null) {
@@ -1476,7 +1505,12 @@ export class GameEngine {
     const inCave = Boolean(w.exploration.inCave) || Number.isFinite(caveSurface);
     const surfaceY = inCave ? caveSurface : riverWorld.waterLevelAt(camPos.x, camPos.z);
     if (buildings) {
-      this.roofDrips ??= new RoofDrips(this.scene, buildings, terrain, physics, this.isMobile);
+      if (!this.roofDrips) {
+        this.roofDrips = new RoofDrips(this.scene, buildings, terrain, physics, this.isMobile);
+        // Quieter while the rain itself is loud
+        this.roofDrips.onLand = (x, y, z, surface) =>
+          this.drips.drop({ x, y, z }, surface, 1 - 0.55 * Math.min(1, w.weather.rainIntensity));
+      }
       this.roofDrips.update(dt, camPos, w.weather.rainIntensity * (1 - w.weather.snowAmount), w.weather.nightFactor,
         inCave, w.bridges.revision + w.props.revision);
     }
@@ -1505,7 +1539,10 @@ export class GameEngine {
     w.interiors.update(dt, lightingPlayerPos ?? camPos);
     this.updateRoofGarlands(w, tpCamera.camera, dt);
     this.updatePineGarlands(w, dt);
-    const headlights = vehicle.model.updateHeadlights(truckDriving && !w.exploration.inCave ? w.weather.nightFactor : 0);
+    const beamNight = w.exploration.inCave ? 0 : w.weather.nightFactor;
+    const carLights = vehicle.model.updateHeadlights(truckDriving ? beamNight : 0);
+    const mopedLight = moped.model.updateHeadlight(mopedDriving ? beamNight : 0);
+    const headlights = carLights ?? mopedLight;
     w.nightLighting.update(dt, tpCamera.camera, lightingPlayerPos, w.interiors, fireworkFlash, headlights);
     this.updateBuildingNightLight(w);
     farmingManager.rainIntensity = w.weather.rainIntensity;
@@ -1615,6 +1652,8 @@ export class GameEngine {
     const wt = w.weather.weather;
     w.propTrees.gustsAllowed = wt !== 'rain' && wt !== 'storm' && wt !== 'snow' && wt !== 'blizzard' && w.weather.rainIntensity < 0.05;
     setFoliageWeatherWind(w.exploration.inCave ? 0 : w.weather.sound.wind);
+    // A light breeze even in calm weather
+    setHairWind(w.exploration.inCave ? 0 : 0.25 + w.weather.sound.wind * 0.75, this.hairSheltered);
     w.terrain.setSnowCover(w.weather.snowCover);
     // Use liquid precipitation for surface wetness. Puddles freeze rather than dry in snow.
     {
@@ -2107,6 +2146,35 @@ export class GameEngine {
     cs.wind = snd.wind;
     cs.underRoof = underRoof;
     this.coast.update(cs, dt);
+    const fs = (this.frogState ??= {
+      listener: this.listenerPos,
+      player: playerPos,
+      level: 0,
+      underRoof: false,
+      habitat: (x, z) => {
+        // Shallows of still fresh water: ponds and lakes, not the sea, running rivers or ice
+        const level = riverWorld.waterLevelAt(x, z);
+        const depth = level - w.terrain.getHeight(x, z);
+        if (depth < 0.03 || depth > 0.9 || isIceTile(w.terrain.getTile(Math.floor(x), Math.floor(z)))) return null;
+        if (Number.isNaN(riverWorld.riverSurfaceAt(x, z))) return Math.hypot(x, z) < coastRadius(x, z) - 32 ? level : null;
+        const flow = riverWorld.flowAt(x, z, this.frogFlow);
+        return flow.x === 0 && flow.z === 0 ? level : null;
+      },
+    });
+    fs.player = playerPos;
+    fs.underRoof = underRoof;
+    const season = currentSeason();
+    this.updateTreeDrips(dt, playerPos);
+    const rainNow = w.exploration.inCave ? 0 : weather.rainIntensity * (1 - weather.snowAmount);
+    this.drips.rainOnWater(dt, playerPos, rainNow * (underRoof ? 0.4 : 1), (x, z) => {
+      const level = riverWorld.waterLevelAt(x, z);
+      return level - w.terrain.getHeight(x, z) > 0.02 && !isIceTile(w.terrain.getTile(Math.floor(x), Math.floor(z))) ? level : null;
+    });
+    fs.level = w.exploration.inCave ? 0 :
+      THREE.MathUtils.smoothstep(weather.nightFactor, 0.4, 0.9) *
+      (season === 'winter' ? 0 : season === 'autumn' ? 0.35 : 1) *
+      Math.max(0, 1 - weather.snowCover * 3) * Math.max(0, 1 - snd.wind);
+    this.frogs.update(fs, dt);
     this.ambient.update({
       listener: this.listenerPos,
       river: this.riverSound,
@@ -2131,6 +2199,38 @@ export class GameEngine {
           ? { position: ride.getPosition(), speedKmh: ride.speedKmh, kind: 'car', load: w.vehicle.engineLoad, reverse: w.vehicle.reversing }
           : { position: ride.getPosition(), speedKmh: ride.speedKmh, kind: ride === w.moped ? 'scooter' : ride === w.boat ? 'boat' : 'truck' }
         : null,
+    });
+  }
+
+  /** Once the rain eases, nearby trees keep pattering until their leaves have drained. */
+  private updateTreeDrips(dt: number, playerPos: THREE.Vector3): void {
+    const w = this.world!;
+    const rain = w.weather.rainIntensity * (1 - w.weather.snowAmount);
+    // Under heavy rain the patter would be lost in it anyway
+    const wetness = w.exploration.inCave || w.weather.snowCover > 0.2 ? 0 : (this.roofDrips?.wetness ?? 0) * Math.max(0, 1 - rain * 2);
+    if (wetness < 0.03) {
+      this.dripTreeTimer = 0;
+      return;
+    }
+    this.dripTreeTimer -= dt;
+    if (this.dripTreeTimer <= 0) {
+      this.dripTreeTimer = 1;
+      const trees = this.dripTrees;
+      trees.length = 0;
+      const visit = (p: PropInstance) => {
+        if ((p.position.x - playerPos.x) ** 2 + (p.position.z - playerPos.z) ** 2 < 14 * 14) {
+          trees.push({ x: p.position.x, z: p.position.z, radius: 1.8 * p.scale });
+        }
+      };
+      for (const type of ['tree_pine', 'tree_round', 'tree_maple', 'tree_birch'] as const) w.props.forEachNear(playerPos.x, playerPos.z, 14, visit, type);
+    }
+    this.drips.trees(this.dripTrees, wetness, (x, z) => {
+      const ground = w.terrain.getHeight(x, z);
+      const level = riverWorld.waterLevelAt(x, z);
+      const water: DripSurface = 'water';
+      if (level > ground) return { y: level, surface: water };
+      const puddle = w.terrain.hasPuddleAt(x, z, w.terrain.getTile(Math.floor(x), Math.floor(z)));
+      return { y: ground, surface: puddle ? water : 'ground' };
     });
   }
 

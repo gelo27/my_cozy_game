@@ -1,14 +1,17 @@
 import {
   INTERJECTIONS,
+  drawnFactor,
+  drawnLength,
   InterjectionProfile,
   LaughKind,
   PHONEMES,
   PhonemeSpec,
   Segment,
   WordMeta,
-  focusMatches,
+  focusStarts,
   isStressMark
 } from './ukrainian';
+import { dictionarySounds } from './EnglishWords';
 
 export const EN_VOWELS = 'aeiouy';
 export const EN_DIGIT_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine'];
@@ -55,9 +58,10 @@ export const EN_PHONEMES: Record<string, PhonemeSpec> = {
   },
   'aa': { ...PHONEMES['а'], f1: 730, f2: 1120, f3: 2500, f4: 3440, dur: 0.118, jaw: 0.85, tongueX: 0.28, tongueY: 0.14, lips: 0.42 },
   'ao': { ...PHONEMES['о'], f1: 550, f2: 880, f3: 2440, f4: 3380, dur: 0.122, jaw: 0.62, tongueX: 0.20, tongueY: 0.36, lips: -0.45 },
-  'ah': { ...PHONEMES['а'], f1: 625, f2: 1230, f3: 2480, f4: 3420, dur: 0.098, jaw: 0.68, tongueX: 0.38, tongueY: 0.26, lips: 0.22 },
-  'uh': { ...PHONEMES['у'], f1: 430, f2: 1050, f3: 2360, f4: 3340, dur: 0.088, jaw: 0.44, tongueX: 0.28, tongueY: 0.66, lips: -0.48 },
-  'uw': { ...PHONEMES['у'], f1: 315, f2: 960, f3: 2320, f4: 3300, dur: 0.122, jaw: 0.30, tongueX: 0.24, tongueY: 0.82, lips: -0.82 },
+  'ah': { ...PHONEMES['а'], f1: 585, f2: 1250, f3: 2480, f4: 3420, dur: 0.098, jaw: 0.68, tongueX: 0.38, tongueY: 0.26, lips: 0.22 },
+  'uh': { ...PHONEMES['у'], f1: 430, f2: 1150, f3: 2360, f4: 3340, dur: 0.088, jaw: 0.44, tongueX: 0.28, tongueY: 0.66, lips: -0.48 },
+  // American [u] sits well forward of the Slavic у.
+  'uw': { ...PHONEMES['у'], f1: 315, f2: 1150, f3: 2320, f4: 3300, dur: 0.122, jaw: 0.30, tongueX: 0.24, tongueY: 0.82, lips: -0.82 },
   // R-colored vowels (signature General American low F3!)
   'er': {
     ...PHONEMES['е'],
@@ -89,11 +93,11 @@ export const EN_PHONEMES: Record<string, PhonemeSpec> = {
     f1: 255, f2: 1850, f3: 2560, f4: 3420, av: 0.13, nz: 1950, velum: 0.95, dur: 0.084, cIdx: 9,
     tongueX: 0.25, tongueY: 0.85, tongueTip: 0.12
   },
-  // Pre-vocalic light [l] and post-vocalic GenAm dark [ɫ]
-  'l': { ...PHONEMES['л'], f1: 355, f2: 1120, f3: 2520, f4: 3460, av: 0.34, dur: 0.072 },
+  // GenAm [l] is fairly dark even before a vowel (four ARCTIC speakers: F2 near 940 Hz in a man's voice), darker still after one.
+  'l': { ...PHONEMES['л'], f1: 370, f2: 980, f3: 2700, f4: 3460, av: 0.34, dur: 0.072 },
   'dl': {
     ...PHONEMES['л'],
-    f1: 395, f2: 900, f3: 2540, f4: 3450, av: 0.33, dur: 0.082,
+    f1: 400, f2: 880, f3: 2650, f4: 3450, av: 0.33, dur: 0.082,
     tongueX: 0.28, tongueY: 0.64, tongueTip: 0.78
   },
   // General American bunched/retroflex approximant [ɹ] (NO trill, deep F3!)
@@ -212,7 +216,7 @@ export const EN_LEXICON: Record<string, LexEntry> = {
   'bad': 'b *ae d', 'well': 'w *eh l', 'better': 'b *eh t axr', 'best': 'b *eh s t',
   'morning': 'm *ao r n ih ng', 'afternoon': 'ae f t axr n *uw n', 'evening': '*iy v n ih ng', 'night': 'n *ay t',
   'today': 't ax d *ey', 'tomorrow': 't ax m *aa r ow', 'yesterday': 'y *eh s t axr d ey',
-  'day': 'd *ey', 'week': 'w *iy k', 'month': 'm *ah n th', 'year': 'y *ih r', 'time': 't *ay m',
+  'day': 'd *ey', 'week': 'w *iy k', 'month': 'm *ah n th', 'time': 't *ay m',
   'now': 'n *aw', 'always': '*ao l w ey z', 'never': 'n *eh v axr', 'sometimes': 's *ah m t ay m z',
   'here': 'hh *ih r', 'there': 'dh *eh r', 'everywhere': '*eh v r iy w eh r', 'around': 'ax r *aw n d',
   'about': 'ax b *aw t', 'above': 'ax b *ah v', 'under': '*ah n d axr', 'over': '*ow v axr',
@@ -280,6 +284,19 @@ export const EN_LEXICON: Record<string, LexEntry> = {
   'together': 't ax g *eh dh axr', 'already': 'ao l r *eh d iy', 'however': 'hh aw *eh v axr',
   'different': 'd *ih f axr ax n t', 'important': 'ih m p *ao r t ax n t', 'example': 'ih g z *ae m p ax l',
   'worldwide': 'w *er l d w ay d', 'california': 'k ae l ax f *ao r n y ax', 'newyork': 'n uw y *ao r k',
+  'pickaxe': 'p *ih k ae k s', 'regrow': 'r iy g r *ow', 'herringbone': 'hh *eh r ih ng b ow n',
+  // Names of the farm workers
+  'oksana': 'aa k s *aa n ax', 'taras': 't aa r *aa s', 'halia': 'hh *aa l y ax', 'bohdan': 'b ao hh d *aa n',
+  'lida': 'l *iy d ax', 'ostap': 'ao s t *aa p', 'yaryna': 'y ax r *ih n ax', 'stepan': 's t eh p *aa n',
+  'marta': 'm *aa r t ax', 'ihor': '*iy hh ao r', 'sofia': 's ax f *iy ax', 'marko': 'm *aa r k ow',
+  'olena': 'ow l *eh n ax', 'danylo': 'd ax n *ih l ow', 'vira': 'v *iy r ax', 'nazar': 'n ax z *aa r',
+  'iryna': 'ih r *ih n ax', 'maksym': 'm ax k s *ih m', 'zlata': 'z l *aa t ax', 'lev': 'l *eh v',
+  'kateryna': 'k ae t eh r *ih n ax', 'pavlo': 'p ax v l *ow', 'solomiya': 's aa l ow m *iy y ax',
+  'roman': 'r ow m *aa n', 'lesya': 'l *eh s y ax', 'viktor': 'v *ih k t axr', 'nadiya': 'n ax d *iy y ax',
+  'andriy': 'aa n d r *iy', 'daryna': 'd ax r *ih n ax',
+  "o'clock": 'ax k l *aa k',
+  // The reading that speech needs where the dictionary puts another one first
+  'use': 'y *uw z', 'used': 'y *uw z d', 'year': 'y *ih r',
   // Song & choir vocabulary
   'twinkle': 't w *ih ng k ax l', 'wonder': 'w *ah n d axr', 'silver': 's *ih l v axr',
   'golden': 'g *ow l d ax n', 'gentle': 'jh *eh n t ax l', 'gently': 'jh *eh n t l iy',
@@ -961,7 +978,7 @@ const EN_INTERJECTIONS: InterjectionProfile[] = [
     trailing: [0.4, 0.9, -1.9],
     style: 'laugh',
     laughKind: 'chuckle',
-    syllablePattern: /(h+)(e+)(h*)/giu,
+    syllablePattern: /(h+)(e+)(h+$)?/giu,
     syllablePhones: ['hh', 'eh', 'hh'],
     syllableDur: [0.048, 0.082, 0.044],
     syllableStretch: [0.010, 0.018, 0.008],
@@ -969,7 +986,7 @@ const EN_INTERJECTIONS: InterjectionProfile[] = [
     tiltRange: [4100, 2750]
   },
   {
-    pattern: /^(?:m+w+a+|b+w+a+)(?:h+a+){2,}$/iu,
+    pattern: /^(?:m+w+a+|b+w+a+|m+u+a*)(?:h+a+){2,}h*$/iu,
     vowel: 2,
     duration: [0.058, 0.072, 0.125],
     stretch: [0.01, 0.015, 0.03],
@@ -979,10 +996,10 @@ const EN_INTERJECTIONS: InterjectionProfile[] = [
     trailing: [0.8, 1.8, -3.0],
     style: 'laugh',
     laughKind: 'deep',
-    syllablePattern: /(m+|b+)(w+)(a+)|(h+)(a+)/giu,
-    syllablePhones: [null, 'w', 'aa', 'hh', 'aa'],
-    syllableDur: [0.058, 0.068, 0.125, 0.054, 0.132],
-    syllableStretch: [0.010, 0.014, 0.026, 0.010, 0.028],
+    syllablePattern: /(m+|b+)(w+)(a+)|(h+)(a+)|(m+)(u+)(a+)?/giu,
+    syllablePhones: [null, 'w', 'aa', 'hh', 'aa', 'm', 'uw', 'aa'],
+    syllableDur: [0.058, 0.068, 0.125, 0.054, 0.132, 0.058, 0.084, 0.125],
+    syllableStretch: [0.010, 0.014, 0.026, 0.010, 0.028, 0.010, 0.018, 0.026],
     oqRange: [0.47, 0.63],
     tiltRange: [4400, 2850],
     vibrato: true
@@ -1006,7 +1023,7 @@ const EN_INTERJECTIONS: InterjectionProfile[] = [
     tiltRange: [4350, 2800]
   },
   {
-    pattern: /^(?:a+(?:h+a+){2,}|(?:h+[aeio]){2,}[aeio]*)$/iu,
+    pattern: /^(?:a+(?:h+a+){2,}h*|a*(?:h+a+)+h+|h+a+|(?:h+[aeio]+){2,}h*)$/iu,
     vowel: 1,
     duration: [0.048, 0.095],
     stretch: [0, 0.02],
@@ -1016,8 +1033,8 @@ const EN_INTERJECTIONS: InterjectionProfile[] = [
     trailing: [1.4, 2.0, -1.8],
     style: 'laugh',
     laughKind: 'open',
-    syllablePattern: /(h+)([aeio]+)|(a+)/giu,
-    syllablePhones: ['hh', null, 'aa'],
+    syllablePattern: /(h+)([aeio]+)|(a+)|(h+)$/giu,
+    syllablePhones: ['hh', null, 'aa', 'hh'],
     syllableDur: [0.048, 0.095, 0.082],
     syllableStretch: [0.010, 0.022, 0.020],
     oqRange: [0.48, 0.62],
@@ -1347,24 +1364,39 @@ function ruleG2P(word: string): string[] {
   return phones;
 }
 
+const knownWord = (word: string): string[] | undefined =>
+  Object.hasOwn(EN_LEXICON, word) ? parseLexTokens(EN_LEXICON[word]) : dictionarySounds(word);
+
+/** The plural, possessive or verb ending -s takes after its neighbours. */
+function withS(base: string[]): string[] {
+  const last = base[base.length - 1]?.replace('*', '') || '';
+  return EN_SIBILANTS.has(last) ? [...base, 'ih', 'z'] : [...base, EN_VOICELESS_OBS.has(last) ? 's' : 'z'];
+}
+
+// tools/english-words/build.py leaves out the words that these steps restore. Change both together.
 function lookupWithMorphology(word: string): string[] | null {
-  if (Object.hasOwn(EN_LEXICON, word)) return parseLexTokens(EN_LEXICON[word]);
+  const whole = knownWord(word);
+  if (whole) return whole;
+
+  if (word.length > 2 && word.endsWith("'s")) {
+    const base = knownWord(word.slice(0, -2));
+    if (base) return withS(base);
+  }
 
   // -ing
   if (word.length > 4 && word.endsWith('ing')) {
     const stem = word.slice(0, -3);
     for (const cand of [stem, stem + 'e', stem.length > 2 && stem[stem.length - 1] === stem[stem.length - 2] ? stem.slice(0, -1) : '']) {
-      if (cand && Object.hasOwn(EN_LEXICON, cand)) {
-        return [...parseLexTokens(EN_LEXICON[cand]), 'ih', 'ng'];
-      }
+      const base = cand && knownWord(cand);
+      if (base) return [...base, 'ih', 'ng'];
     }
   }
   // -ed
   if (word.length > 3 && word.endsWith('ed')) {
     const stem = word.slice(0, -2);
     for (const cand of [stem, stem + 'e', stem.length > 2 && stem[stem.length - 1] === stem[stem.length - 2] ? stem.slice(0, -1) : '']) {
-      if (cand && Object.hasOwn(EN_LEXICON, cand)) {
-        const base = parseLexTokens(EN_LEXICON[cand]);
+      const base = cand && knownWord(cand);
+      if (base) {
         const last = base[base.length - 1]?.replace('*', '');
         if (last === 't' || last === 'd') return [...base, 'ih', 'd'];
         if (EN_VOICELESS_OBS.has(last || '')) return [...base, 't'];
@@ -1377,29 +1409,24 @@ function lookupWithMorphology(word: string): string[] | null {
     const cands = word.endsWith('es') ? [word.slice(0, -2), word.slice(0, -1)] : [word.slice(0, -1)];
     if (word.endsWith('ies') && word.length > 4) cands.unshift(word.slice(0, -3) + 'y');
     for (const cand of cands) {
-      if (cand && Object.hasOwn(EN_LEXICON, cand)) {
-        const base = parseLexTokens(EN_LEXICON[cand]);
-        const last = base[base.length - 1]?.replace('*', '');
-        if (EN_SIBILANTS.has(last || '')) return [...base, 'ih', 'z'];
-        if (EN_VOICELESS_OBS.has(last || '')) return [...base, 's'];
-        return [...base, 'z'];
+      const base = cand && knownWord(cand);
+      if (base) {
+        return withS(base);
       }
     }
   }
   // -ly
   if (word.length > 4 && word.endsWith('ly')) {
     const stem = word.slice(0, -2);
-    if (Object.hasOwn(EN_LEXICON, stem)) {
-      return [...parseLexTokens(EN_LEXICON[stem]), 'l', 'iy'];
-    }
+    const base = knownWord(stem);
+    if (base) return [...base, 'l', 'iy'];
   }
   // -er
   if (word.length > 4 && word.endsWith('er')) {
     const stem = word.slice(0, -2);
     for (const cand of [stem, stem + 'e', stem.length > 2 && stem[stem.length - 1] === stem[stem.length - 2] ? stem.slice(0, -1) : '']) {
-      if (cand && Object.hasOwn(EN_LEXICON, cand)) {
-        return [...parseLexTokens(EN_LEXICON[cand]), 'axr'];
-      }
+      const base = cand && knownWord(cand);
+      if (base) return [...base, 'axr'];
     }
   }
 
@@ -1498,7 +1525,7 @@ function enInterjectionSegments(letters: string[], tk: RawToken, allowContextual
       sounds.push(mkEnPh(key, tkSrc[first], {
         w,
         char: ch,
-        dur0: Math.min(capVal, durVal + stretchVal * (run.length - 1)),
+        dur0: drawnLength(durVal, stretchVal, capVal, run.length),
         repeatSrc: run.length > 1 ? tkSrc.slice(first, at) : undefined,
         ...(profile.style === 'shiver' && key === 'r' ? { trill: 1.0, c: 'T', af: 0.04 } : {})
       }));
@@ -1538,6 +1565,26 @@ const EN_SONG_PRON: Record<string, string[]> = {
   'forever': ['f', 'ao', 'r', '*eh', 'v', 'axr']
 };
 
+/** "Heeey" and "soooo" are "hey" and "so" with one sound held. Finds the plain word and where it was drawn out. */
+function plainWord(word: string): { word: string; runs: Array<{ at: number; vowel: boolean; length: number }> } | null {
+  const parts = word.match(/([a-z'])\1*/g) ?? [], long = parts.filter(p => p.length > 2).length;
+  if (!long || long > 4) return null;
+  let best: { word: string; runs: Array<{ at: number; vowel: boolean; length: number }>; rank: number } | null = null;
+  for (let pick = 0; pick < 2 ** long; pick++) {
+    let k = 0, text = '';
+    const runs: Array<{ at: number; vowel: boolean; length: number }> = [];
+    for (const part of parts) {
+      if (part.length < 3) { text += part; continue; }
+      runs.push({ at: text.length, vowel: /[aeiouy]/.test(part[0]), length: part.length });
+      text += part[0].repeat(pick >> k++ & 1 ? 1 : 2);
+    }
+    // A word from the everyday list wins over a rare one, then the double letter over the single one.
+    const rank = Object.hasOwn(EN_LEXICON, text) || EN_FUNC_WORDS.has(text) ? 2 : lookupWithMorphology(text) ? 1 : 0;
+    if (rank && (!best || rank > best.rank)) best = { word: text, runs, rank };
+  }
+  return best;
+}
+
 function enWordToSegments(tk: RawToken, nextWordStartVowel: boolean | undefined, allowContextual = false, isSong = false): Segment[] {
   const orig = tk.letters ?? [];
   const letters = orig.map(c => c.toLowerCase());
@@ -1547,10 +1594,11 @@ function enWordToSegments(tk: RawToken, nextWordStartVowel: boolean | undefined,
   if (reaction) return reaction;
 
   const spelling = letters.join('');
-  const clean = spelling.replace(/[^a-z']/g, '');
-  if (!clean) return [];
+  const spelled = spelling.replace(/[^a-z']/g, '');
+  if (!spelled) return [];
+  const drawn = isSong || Object.hasOwn(EN_LEXICON, spelled) ? null : plainWord(spelled), clean = drawn?.word ?? spelled;
 
-  const isFunc = !isSong && (tk.mark ?? -1) < 0 && EN_FUNC_WORDS.has(clean);
+  const isFunc = !isSong && !drawn && (tk.mark ?? -1) < 0 && EN_FUNC_WORDS.has(clean);
   let phoneTokens: string[] | null = null;
 
   // "The" uses [ði] before a vowel sound and when emphasized; ordinary speech uses [ðə] before consonants.
@@ -1576,6 +1624,14 @@ function enWordToSegments(tk: RawToken, nextWordStartVowel: boolean | undefined,
     const sIdx = src[Math.min(nSrc - 1, Math.floor((idx * nSrc) / nPh))];
     return mkEnPh(tok, sIdx);
   });
+
+  for (const { at, vowel, length } of drawn?.runs ?? []) {
+    const groups = clean.slice(0, at + 1).match(vowel ? /[aeiouy]+/g : /[^aeiouy']+/g)?.length ?? 1;
+    const held = out.filter(s => Boolean(s.isVowel) === vowel)[Math.max(0, groups - 1)] ?? out.filter(s => Boolean(s.isVowel) === vowel).at(-1);
+    if (!held) continue;
+    held.durMul = vowel ? drawnFactor(length) : Math.min(2.05, 1 + 0.35 * (length - 1));
+    if (vowel) for (const s of out) if (s.isVowel) s.isStressed = s === held;
+  }
 
   // Explicit stress mark override if user placed acute accent on a vowel
   if ((tk.mark ?? -1) >= 0) {
@@ -1683,10 +1739,41 @@ export function connectEnglishSpeech(segs: Segment[]) {
   }
 }
 
+const NUMBER = /^\d+(?::\d\d(?!\d)|(?:,\d{3})+(?!\d))?(?:\.\d+)?(?:(?:st|nd|rd|th)(?![a-z]))?/i;
+const teens = 'ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split(' ');
+const tens = ' ten twenty thirty forty fifty sixty seventy eighty ninety'.split(' ');
+const ordinals: Record<string, string> = { one: 'first', two: 'second', three: 'third', five: 'fifth', eight: 'eighth', nine: 'ninth', twelve: 'twelfth' };
+
+function cardinal(n: number): string[] {
+  if (n < 10) return [EN_DIGIT_WORDS[n]];
+  if (n < 20) return [teens[n - 10]];
+  if (n < 100) return [tens[Math.floor(n / 10)], ...(n % 10 ? cardinal(n % 10) : [])];
+  const [size, name] = n < 1000 ? [100, 'hundred'] as const : n < 1e6 ? [1000, 'thousand'] as const : [1e6, 'million'] as const;
+  const rest = n % size;
+  return [...cardinal(Math.floor(n / size)), name, ...(rest ? cardinal(rest) : [])];
+}
+
+/** «7:30» is "seven thirty", «14:00» "two o'clock", «21st» "twenty first". */
+function numberWords(text: string): string[] {
+  const clock = text.match(/^(\d+):(\d\d)$/);
+  if (clock) {
+    const minute = +clock[2], hour = cardinal(+clock[1] % 12 || 12);
+    return [...hour, ...(minute === 0 ? ["o'clock"] : minute < 10 ? ['oh', ...cardinal(minute)] : cardinal(minute))];
+  }
+  const [whole, fraction] = text.replace(/,/g, '').replace(/[a-z]+$/i, '').split('.');
+  // Codes and very long numbers are read digit by digit.
+  const spoken = whole.length > 9 || whole.length > 1 && whole[0] === '0' ? Array.from(whole, d => EN_DIGIT_WORDS[+d]) : cardinal(+whole);
+  if (/[a-z]$/i.test(text)) {
+    const last = spoken[spoken.length - 1];
+    spoken[spoken.length - 1] = ordinals[last] ?? (last.endsWith('y') ? last.slice(0, -1) + 'ieth' : last + 'th');
+  }
+  return fraction ? [...spoken, 'point', ...Array.from(fraction, d => EN_DIGIT_WORDS[+d])] : spoken;
+}
+
 export function enTextToSegments(rawText: string, options: { isSong?: boolean } = {}): Segment[] {
   const isSong = Boolean(options.isSong);
   const raw = Array.from(rawText);
-  const focusStarts = new Set(Array.from(focusMatches(rawText), m => (m.index ?? 0) + 2));
+  const focused = focusStarts(rawText);
   const humJoiners = new Set<number>();
   const EN_REACTION_JOINER = /(?:m+(?:[-‑–]m+)+|a+(?:[-‑–]a+)+|o+(?:[-‑–]o+)+|e+(?:[-‑–]e+)+|u+h+[-‑–]o+h+|u+h+[-‑–]h?u+h+|n+u+h+[-‑–]u+h+|w+o{2,}[-‑–]h+o{2,}|y+a+[-‑–]h+o{2,}|b+o{2,}[-‑–]h+o{2,}|o+h+[-‑–]o+h+|o+h+[-‑–]m+y+|a+(?:[-‑–]h+a+)+|t+e{2,}[-‑–]h+e{2,}(?:[-‑–]h+e{2,})*|(?:m+w+|b+w+)a+[-‑–]?h+a+(?:[-‑–]?h+a+)*|p+f+[-‑–]?h+a+(?:[-‑–]h+a+)*|h+e+h+(?:[-‑–]h+e+h+)*|h+[aeio]+(?:[-‑–]h+[aeio]+)+)/iu.source;
   for (const match of rawText.matchAll(new RegExp(/(?<![\p{L}\p{M}])/u.source + EN_REACTION_JOINER + /(?![\p{L}\p{M}])/u.source, 'giu'))) {
@@ -1708,7 +1795,7 @@ export function enTextToSegments(rawText: string, options: { isSong?: boolean } 
       cur.letters!.push("'");
       (cur.src as number[]).push(k);
     } else if (isLetter(ch) && !isApos(ch)) {
-      if (!cur) cur = { type: 'word', letters: [], src: [], mark: -1, focus: focusStarts.has(offset) };
+      if (!cur) cur = { type: 'word', letters: [], src: [], mark: -1, focus: focused.has(offset) };
       cur.letters!.push(ch);
       (cur.src as number[]).push(k);
     } else if (isStressMark(ch)) {
@@ -1716,8 +1803,11 @@ export function enTextToSegments(rawText: string, options: { isSong?: boolean } 
       if (vowel && EN_VOWELS.includes(vowel.toLowerCase())) cur!.mark = cur!.letters!.length - 1;
     } else if (/\d/.test(ch)) {
       flush();
-      const w = Array.from(EN_DIGIT_WORDS[+ch]);
-      tokens.push({ type: 'word', letters: w, src: w.map(() => k), mark: -1 });
+      const digits = raw.slice(k).join('').match(NUMBER)![0], last = k + digits.length - 1;
+      for (const word of numberWords(digits)) {
+        tokens.push({ type: 'word', letters: Array.from(word), src: Array.from(word, () => k), mark: -1 });
+      }
+      for (; k < last; k++) offset += raw[k].length;
     } else if (ch === '-' || ch === '–' || ch === '—') {
       const joiner = cur && raw[k + 1] && isLetter(raw[k + 1]) && (cur.letters?.length ?? 0) > 0;
       flush();
@@ -1749,7 +1839,7 @@ export function enTextToSegments(rawText: string, options: { isSong?: boolean } 
     else if (s.includes('…') || (s.match(/\./g) || []).length >= 3) kind = 'ellipsis';
     else if (s.includes('.')) kind = 'period';
     if (segs.length && segs[segs.length - 1].type !== 'pause') {
-      segs.push({ type: 'pause', kind, char: s[0], srcIdx: pending.src, dur: 0, durMul: 1, t0: 0, t1: 0 });
+      segs.push({ type: 'pause', kind, shout: (s.match(/!/g) || []).length >= 2, char: s[0], srcIdx: pending.src, dur: 0, durMul: 1, t0: 0, t1: 0 });
     }
     pending = null;
   };

@@ -12,6 +12,9 @@ export class SongGroup {
     lead.singing = song;
   }
 
+  /** Known as soon as they set off, before anyone has arrived. */
+  get backing(): readonly WorkerNPC[] { return this.singers; }
+
   gather(crew: WorkerNPC[], player: THREE.Vector3): Promise<(WorkerNPC | null)[]> {
     const origin = this.lead.getFeet();
     const back = origin.clone().sub(player).setY(0);
