@@ -92,7 +92,8 @@ export const HeartopiaInventoryHUD: React.FC<HeartopiaInventoryHUDProps> = ({
   const equippedId = state.equippedItemId;
   const gridItems = inventoryManager.getBackpackItems();
   // Never hide owned items, even past the current capacity
-  const activeSlots = Math.min(BACKPACK_MAX_SLOTS, Math.max(state.capacity, gridItems.length));
+  const activeSlots = Math.max(state.capacity, gridItems.length);
+  const slotCount = Math.max(BACKPACK_MAX_SLOTS, Math.ceil(gridItems.length / BACKPACK_COLUMNS) * BACKPACK_COLUMNS);
   const hotbarItems = state.hotbar.map((id) =>
     id ? state.items.find((i) => i.id === id && i.count > 0) ?? null : null,
   );
@@ -159,7 +160,7 @@ export const HeartopiaInventoryHUD: React.FC<HeartopiaInventoryHUDProps> = ({
           </button>
         </div>
 
-        <div className="p-5 flex flex-col gap-4 overflow-x-auto">
+        <div className="p-5 flex flex-col gap-4 overflow-auto max-h-[calc(95vh-4rem)]">
           {/* Backpack grid: drop a hotbar item here to put it back */}
           <div
             className={`bg-[#f2e7da] rounded-2xl p-3 border shadow-inner transition-colors ${
@@ -168,7 +169,7 @@ export const HeartopiaInventoryHUD: React.FC<HeartopiaInventoryHUDProps> = ({
             data-backpack-grid
           >
             <div className="grid gap-2" style={{ gridTemplateColumns: `repeat(${BACKPACK_COLUMNS}, 4rem)` }}>
-              {Array.from({ length: BACKPACK_MAX_SLOTS }).map((_, idx) => {
+              {Array.from({ length: slotCount }).map((_, idx) => {
                 const item = gridItems[idx];
                 if (idx >= activeSlots) {
                   return (

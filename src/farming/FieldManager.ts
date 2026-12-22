@@ -5,7 +5,7 @@ import type { PhysicsWorld } from '../physics/PhysicsWorld';
 import { TerrainTileType } from '../terrain/types/TerrainTypes';
 import { waterLevelAt } from '../world/rivers/RiverWorld';
 import { CropStage, CropState, CropType } from './types/FarmingTypes';
-import { FIELD_CROP_MATERIAL, getWheatStageGeometries, loadWheatModel } from './WheatModel';
+import { FIELD_CROP_MATERIAL } from './WheatModel';
 import { getCropModel, loadCropModels } from './CropModels';
 import { CROP_BILLBOARD_MATERIAL, getCropBillboard, loadCropBillboards } from './CropBillboards';
 import { acquireChunkDither, acquireInstancedDither } from '../world/LodDither';
@@ -25,6 +25,7 @@ const WHEAT_SPACING = 0.68;
 /** Max height difference (m) across the field's 4 x 4 corner grid: 1.5 m over 3 m is ~27°. */
 const MAX_SLOPE = 1.5;
 const HALF = FIELD_CELLS / 2;
+/** Placeholder layout until the crop models load. */
 const WHEAT_LAYOUT = { rows: WHEAT_ROWS, spacing: WHEAT_SPACING, scale: 1.2, interleave: true };
 /**
  * Crops are batched per CROP_CELL x CROP_CELL m cell, so fields out of view or out of range cost
@@ -162,7 +163,6 @@ interface SpringSet {
 }
 
 /** Tip offset (m) at full push, spring stiffness and damping (underdamped: a couple of wobbles). */
-const WHEAT_MAX_BEND = 0.42;
 const SPRING_K = 70;
 const SPRING_DAMP = 5.5;
 const MAX_PUSHERS = 16;
@@ -273,7 +273,6 @@ export class FieldManager {
       this.visuals.clear();
       this.dirty = true;
     };
-    void loadWheatModel().then(refresh);
     void loadCropModels().then(refresh);
     void loadCropBillboards().then(() => {
       const probe = getCropBillboard('wheat', 3);
@@ -915,18 +914,12 @@ export class FieldManager {
     let visual = this.visuals.get(key);
     if (visual) return visual;
 
-    const wheat = type === 'wheat' ? getWheatStageGeometries() : null;
     const model = getCropModel(type);
-    if (wheat) {
-      visual = {
-        single: WHEAT_LAYOUT,
-        parts: [{ geometry: wheat[stage], billboard: getCropBillboard(type, stage), material: FIELD_CROP_MATERIAL, matrix: new THREE.Matrix4(), maxBend: WHEAT_MAX_BEND, rustle: WHEAT_RUSTLE[stage] }],
-      };
-    } else if (model) {
-      // Plant pack: one instance per plant (springy batches copy the geometry for their aBend)
+    if (model) {
+      // One instance per plant (springy batches copy the geometry for their aBend)
       visual = {
         single: model.field,
-        parts: [{ geometry: model.stages[stage], billboard: getCropBillboard(type, stage), material: model.material, matrix: new THREE.Matrix4(), maxBend: model.push?.maxBend ?? 0 }],
+        parts: [{ geometry: model.stages[stage], billboard: getCropBillboard(type, stage), material: model.material, matrix: new THREE.Matrix4(), maxBend: model.push?.maxBend ?? 0, rustle: type === 'wheat' ? WHEAT_RUSTLE[stage] : undefined }],
       };
     } else {
       // Model still loading: nothing to draw yet (the load clears this cache)

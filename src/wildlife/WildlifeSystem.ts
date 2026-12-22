@@ -23,8 +23,8 @@ export interface WildlifeStats {
 }
 
 /**
- * Ambient wildlife around the player. Every species is ONE InstancedMesh (one draw call) animated
- * in the vertex shader; the CPU keeps a small pool of agents per species alive in a ring around
+ * Ambient wildlife around the player. Every species is one InstancedMesh (two where it has a
+ * distant mesh) animated in the vertex shader; the CPU keeps a small pool of agents per species alive in a ring around
  * the player, thinks for near ones every frame and far ones round-robin, and writes only the
  * agents inside the view distance and camera frustum. Spawning (habitat sampling) is the only
  * search and stops once the frame's wildlife budget is used up. Mobile gets smaller pools,
@@ -50,7 +50,6 @@ export class WildlifeSystem {
   private habitatRevision = -1;
   private habitatTimer = 0;
   private readonly ctx: WildContext;
-  private readonly hares: Hares;
   private readonly fish: FishSchools;
 
   constructor(
@@ -69,13 +68,14 @@ export class WildlifeSystem {
       ...t,
       capacity: m ? Math.min(t.capacity, Math.max(2, Math.round(t.capacity * 0.5))) : t.capacity,
       viewDist: m ? t.viewDist * 0.75 : t.viewDist,
+      lodDist: m && t.lodDist ? t.lodDist * 0.75 : t.lodDist,
       spawnMax: m ? Math.min(t.spawnMax, t.viewDist * 0.75) : t.spawnMax,
     });
     this.species.push(
-      new Mallards(this.group, tune({ capacity: 1, perAgent: 2, spawnMin: 4, spawnMax: 40, despawn: 58, viewDist: 56, nearDist: 30, radius: 4, triesPerFrame: 2 })),
-      new Gulls(this.group, tune({ capacity: 14, spawnMin: 25, spawnMax: 110, despawn: 150, viewDist: 140, nearDist: 70, radius: 0.8, triesPerFrame: 3 })),
+      new Mallards(this.group, tune({ capacity: 1, perAgent: 2, spawnMin: 4, spawnMax: 40, despawn: 58, viewDist: 56, nearDist: 30, radius: 4, triesPerFrame: 2, lodDist: 20 })),
+      new Gulls(this.group, tune({ capacity: 14, spawnMin: 25, spawnMax: 110, despawn: 150, viewDist: 140, nearDist: 70, radius: 0.8, triesPerFrame: 3, lodDist: 28 })),
       new Butterflies(this.group, tune({ capacity: 4, perAgent: 3, spawnMin: 0, spawnMax: 28, despawn: 35, viewDist: 32, nearDist: 22, radius: 3, triesPerFrame: 1 }), props),
-      (this.hares = new Hares(this.group, tune({ capacity: 10, spawnMin: 22, spawnMax: 70, despawn: 90, viewDist: 75, nearDist: 35, radius: 0.5, triesPerFrame: 3 }))),
+      new Hares(this.group, tune({ capacity: 10, spawnMin: 22, spawnMax: 70, despawn: 90, viewDist: 75, nearDist: 35, radius: 0.5, triesPerFrame: 3, lodDist: 18 })),
       (this.fish = new FishSchools(this.group, tune({ capacity: 12, spawnMin: 12, spawnMax: 55, despawn: 70, viewDist: 50, nearDist: 25, radius: 2.5, triesPerFrame: 3 })))
     );
 
@@ -157,7 +157,6 @@ export class WildlifeSystem {
     ctx.night = this.weather.nightFactor;
     ctx.rain = this.weather.rainIntensity * (1 - this.weather.snowAmount);
     ctx.snow = this.weather.snowAmount;
-    this.hares.clock = this.time;
     this.fish.clock = this.time;
 
     camera.updateMatrixWorld();
@@ -171,7 +170,7 @@ export class WildlifeSystem {
       s.update(dt, ctx, this.frustum, this.frame, this.stride, allowSpawn && performance.now() - t0 < this.budgetMs);
       this.stats.active[s.name] = s.activeCount;
       this.stats.visible[s.name] = s.visibleCount;
-      if (s.visibleCount > 0) calls++;
+      calls += s.drawCalls;
     }
     this.stats.drawCalls = calls;
     this.spentMs = performance.now() - t0;

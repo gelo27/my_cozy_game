@@ -44,13 +44,14 @@ import type { WorkerRole } from '../npc/TaskBoard';
 import { FarmStorage, STORAGE_CHEST } from '../npc/FarmStorage';
 import { t, dataName, getLang } from '../i18n/i18n';
 import type { TKey } from '../i18n/en';
+import { SHIP_CAPACITY, SHIP_PRICE_BONUS, type CargoHarbor } from '../vehicle/CargoHarbor';
 import { interactionFocus, FOCUS_HELD, FOCUS_TOOL } from './InteractionFocus';
 import { uiScreens } from '../ui/UiScreens';
 
 /** Flour from one crate of wheat at the millstone (3 flour bake one loaf). */
 const FLOUR_PER_CRATE = 3;
 
-export type GameplayPanel = 'cook' | 'shop' | 'workers' | 'storage' | 'workerMenu' | 'workerDialogue' | null;
+export type GameplayPanel = 'cook' | 'shop' | 'ship' | 'workers' | 'storage' | 'workerMenu' | 'workerDialogue' | null;
 
 /** Coins a pest knocks out of the player's pockets per hit. */
 const HIT_COIN_LOSS = 5;
@@ -87,7 +88,7 @@ function clockLabel(hour: number): string {
 export interface GameplayPrompt {
   text: string;
   key: string;
-  action: 'fish' | 'pet' | 'cook' | 'shop' | 'storage' | 'npc' | 'worker' | 'explore' | 'mill' | 'sleep' | 'flowers' | 'door' | 'curtain';
+  action: 'fish' | 'pet' | 'cook' | 'shop' | 'ship' | 'storage' | 'npc' | 'worker' | 'explore' | 'mill' | 'sleep' | 'flowers' | 'door' | 'curtain';
   secondary?: { text: string; key: string; action: 'treat' };
 }
 
@@ -189,6 +190,26 @@ export class GameplayManager {
       catchAt: (point, seed) => this.fishing.npcCatch(point, worldSettings.timeOfDay, this.weather.rainIntensity, seed),
     };
   }
+  /** The cargo ship and its pier (wired by the engine). */
+  public harbor: CargoHarbor | null = null;
+
+  public attachHarbor(harbor: CargoHarbor): void {
+    this.harbor = harbor;
+    harbor.pay = (coins) => {
+      const purse = this.inventory.getItem('coins');
+      const paid = purse ? Math.min(coins, purse.maxStack - purse.count) : 0;
+      if (paid > 0) {
+        this.inventory.addItem('coins', paid);
+        this.revision++;
+      }
+      return paid;
+    };
+    harbor.onNotify = (event, coins) => {
+      if (event === 'aboard') this.onNotify(t('ship.getOff'), 'warning');
+      else if (event === 'blocked') this.onNotify(t('ship.blocked'), 'warning');
+      else this.onNotify(coins > 0 ? t('ship.paid', { n: coins }) : t('ship.arrived'), 'success');
+    };
+  }
   /** The storage chests' shared stock (workers' seeds, meals and yield). */
   public storage: FarmStorage | null = null;
   /** The farmhand the current 'worker' prompt is about. */
@@ -198,7 +219,7 @@ export class GameplayManager {
   /** The farmhand the radial job menu ('workerMenu' panel) is open for. */
   public menuWorker: WorkerNPC | null = null;
   public explore: ExplorePort | null = null;
-  /** Tulip clumps picked by hand with E (wired by the engine). */
+  /** Flowers picked by hand with E (wired by the engine). */
   public flowers: FlowerBeds | null = null;
   /** The clump the current E prompt would pick (for its glow), null when the prompt is about something else. */
   public flowerTarget: PropInstance | null = null;
@@ -757,6 +778,9 @@ export class GameplayManager {
       consider({ text: crates > 0 ? t('play.mill', { n: FLOUR_PER_CRATE, have: crates }) : t('play.millNeed'), key: 'E', action: 'mill' }, mill.position);
     }
 
+    const berth = this.harbor?.accessPoint(pos);
+    if (berth) consider({ text: t(this.harbor!.moored ? 'ship.open' : 'ship.wait'), key: 'E', action: 'ship' }, berth);
+
     const npc = this.companion;
     if (npc) {
       const at = npc.getPosition(new THREE.Vector3());
@@ -768,7 +792,7 @@ export class GameplayManager {
       key: 'E', action: 'worker' }, worker.getPosition(), worker === visitor ? 1.5 : 0)) bestWorker = worker;
 
     const clump = this.flowers?.findPickTarget(pos, facing);
-    if (clump && consider({ text: t('flower.pick'), key: 'E', action: 'flowers' }, clump.position)) bestClump = clump;
+    if (clump && consider({ text: t('flower.pick', { name: this.flowerName(clump) }), key: 'E', action: 'flowers' }, clump.position)) bestClump = clump;
 
     // Pets follow the player everywhere: they lose to anything else about as near
     const pet = this.pets.nearest(pos, 2.2);
@@ -866,6 +890,9 @@ export class GameplayManager {
       }
     } else if (action === 'cook' || action === 'shop' || action === 'storage') {
       this.openPanel(action);
+    } else if (action === 'ship' && this.harbor) {
+      if (this.harbor.moored) this.openPanel('ship');
+      else this.onNotify(t('ship.away', { n: Math.max(1, Math.ceil(this.harbor.secondsToReturn / 60)) }), 'info');
     } else if (action === 'mill') {
       this.grindFlour(pos);
     } else if (action === 'sleep') {
@@ -885,7 +912,12 @@ export class GameplayManager {
     this.revision++;
   }
 
-  /** Pulls up the tulip clump in reach (bare hands) and puts it in the backpack. */
+  private flowerName(clump: PropInstance): string {
+    const id = this.flowers!.itemOf(clump);
+    return dataName('item', id, this.inventory.getItem(id)?.name ?? id);
+  }
+
+  /** Pulls up the flower in reach (bare hands) and puts it in the backpack. */
   private pickFlowers(pos: THREE.Vector3): void {
     const clump = this.flowers?.findPickTarget(pos, this.character.getFacingDirection());
     if (!clump || this.character.model?.isActionLocked()) return;
@@ -1052,6 +1084,66 @@ export class GameplayManager {
       if (cat === 'crops' || cat === 'materials') n += this.takeItem(itemId, amount);
     }
     return n;
+  }
+
+  // ---------------------------------------------------------------- cargo ship
+
+  /** What the ship pays for one item (better than the mailbox shop). */
+  public shipPrice(itemId: string): number {
+    return Math.round((this.inventory.getItem(itemId)?.sellPrice ?? 0) * SHIP_PRICE_BONUS);
+  }
+
+  /** From the farm's storage or the backpack onto the ship; returns how many went aboard. */
+  public loadShip(from: 'storage' | 'backpack', itemId: string, n: number): number {
+    const { harbor } = this;
+    const source = from === 'storage' ? this.storage : this.inventory;
+    if (!harbor || !source || this.shipPrice(itemId) <= 0) return 0;
+    const have = from === 'storage' ? this.storage!.count(itemId) : this.inventory.getItemCount(itemId);
+    const moved = harbor.load(itemId, Math.min(n, have));
+    if (moved <= 0) return 0;
+    if (from === 'storage') this.storage!.take(itemId, moved);
+    else this.inventory.removeItem(itemId, moved);
+    return moved;
+  }
+
+  /** Back ashore: to the storage, and what does not fit there to the backpack. */
+  public unloadShip(itemId: string, n: number): number {
+    const item = this.inventory.getItem(itemId);
+    const { harbor, storage } = this;
+    if (!harbor || !item) return 0;
+    const off = harbor.unload(itemId, n);
+    let left = off - (storage?.put(itemId, off) ?? 0);
+    const pocket = Math.min(left, item.maxStack - item.count);
+    if (pocket > 0) this.inventory.addItem(itemId, pocket);
+    left -= Math.max(0, pocket);
+    if (left > 0) harbor.load(itemId, left); // no room anywhere: it stays aboard
+    return off - left;
+  }
+
+  /** Fills the hold with stored crops, dearest first (seeds, food and building materials stay). */
+  public loadShipCrops(): number {
+    const crops = (this.storage?.list() ?? [])
+      .filter(({ itemId }) => this.inventory.getItem(itemId)?.category === 'crops')
+      .sort((a, b) => this.shipPrice(b.itemId) - this.shipPrice(a.itemId));
+    let n = 0;
+    for (const { itemId, amount } of crops) n += this.loadShip('storage', itemId, amount);
+    return n;
+  }
+
+  public get shipEarnings(): number {
+    return (this.harbor?.list() ?? []).reduce((sum, { itemId, amount }) => sum + this.shipPrice(itemId) * amount, 0);
+  }
+
+  public get shipCapacity(): number {
+    return SHIP_CAPACITY;
+  }
+
+  public sendShip(): void {
+    const coins = this.shipEarnings;
+    if (!this.harbor?.depart(coins, this.playerPosition)) return;
+    this.openPanel(null);
+    this.promptTimer = 0;
+    this.onNotify(t('ship.sent', { n: coins }), 'success');
   }
 
   public openPanel(panel: GameplayPanel): void {

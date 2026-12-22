@@ -20,6 +20,7 @@ import { NpcRoutePanel } from './NpcRoutePanel';
 import { NpcCognitionPanel } from './NpcCognitionPanel';
 import { CHARACTER_CLOTHING, type CharacterClothingId } from '../../character/CharacterClothing';
 import { hairstyles, type Hairstyle } from '../../character/CharacterHair';
+import { hats, type HatId } from '../../character/CharacterHat';
 import { Intent, Topic } from '../../npc/dialogue/DialogueEngine';
 import { dialogueText } from '../../npc/dialogue/DialogueText';
 import { getLang } from '../../i18n/i18n';
@@ -2109,6 +2110,7 @@ const DebugTab: React.FC<EditorUIProps> = ({ engine, stats, isWireframe, onToggl
   };
   const [clothingLoading, setClothingLoading] = useState(false);
   const [hairLoading, setHairLoading] = useState(false);
+  const [hatLoading, setHatLoading] = useState(false);
   const changeClothing = async (id: CharacterClothingId | null) => {
     setClothingLoading(true);
     try {
@@ -2161,6 +2163,28 @@ const DebugTab: React.FC<EditorUIProps> = ({ engine, stats, isWireframe, onToggl
               force((value) => value + 1);
             }}
           />
+        </label>
+        <label className="flex items-center justify-between gap-2 text-zinc-300">
+          Головний убір
+          <select
+            className="min-w-0 rounded bg-zinc-800 px-2 py-1 text-zinc-100"
+            value={playerModel.hat.style ?? ''}
+            disabled={hatLoading}
+            onChange={async (event) => {
+              const id = (event.currentTarget.value || null) as HatId | null;
+              setHatLoading(true);
+              try {
+                await playerModel.hat.setStyle(id);
+              } catch {
+                notify('Не вдалося завантажити головний убір', 'warn');
+              } finally {
+                setHatLoading(false);
+              }
+            }}
+          >
+            <option value="">Без убору</option>
+            {Object.entries(hats).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </select>
         </label>
         <label className="flex items-center justify-between gap-2 text-zinc-300">
           Одяг

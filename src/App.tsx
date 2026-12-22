@@ -23,6 +23,7 @@ import { WorkerRadialMenu } from './components/game/WorkerRadialMenu';
 import { WorkerDialoguePanel } from './components/game/WorkerDialoguePanel';
 import { NpcSubtitle } from './components/game/NpcSubtitle';
 import { StoragePanel } from './components/game/StoragePanel';
+import { ShipPanel } from './components/game/ShipPanel';
 import { WorldMap } from './components/game/WorldMap';
 import { MapMarkerHUD } from './components/game/MapMarkerHUD';
 import { SavingBadge } from './components/game/SavingBadge';
@@ -369,6 +370,7 @@ export default function App() {
 
                 {hud?.panel === 'cook' && <CookingPanel gameplay={world.gameplay} inventory={world.inventoryManager} onClose={closePanel} />}
                 {hud?.panel === 'shop' && <ShopPanel hud={hud} gameplay={world.gameplay} inventory={world.inventoryManager} onClose={closePanel} />}
+                {hud?.panel === 'ship' && <ShipPanel gameplay={world.gameplay} inventory={world.inventoryManager} onClose={closePanel} />}
                 {hud?.panel === 'workers' && <WorkersPanel gameplay={world.gameplay} inventory={world.inventoryManager} onClose={closePanel} />}
                 {hud?.panel === 'workerMenu' && <WorkerRadialMenu gameplay={world.gameplay} />}
                 {hud?.panel === 'workerDialogue' && <WorkerDialoguePanel gameplay={world.gameplay} />}

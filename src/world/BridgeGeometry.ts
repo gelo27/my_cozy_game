@@ -4,8 +4,17 @@ import { bridgeHeight, bridgeSegments, bridgeSpan, rampOffsets, type BridgeDef }
 
 type Vertex = [x: number, y: number, z: number];
 type Ring = [Vertex, Vertex, Vertex, Vertex];
+type Axis = 0 | 1 | 2;
+/** Texture coordinates of a point on a face whose normal is closest to the given axis. */
+type FaceUv = (point: Vertex, normal: Axis) => [u: number, v: number];
 
 const WOOD_REPEAT = 1.8;
+/** Layout of the pine texture: six boards per repeat, each row's butt joint shifted (see plankFloor). */
+const BOARDS = 6;
+const BOARD_SHIFT = 0.381966;
+/** Part of a board clear of its dark bevelled edges and ends. */
+const BOARD_CLEAR_WIDTH = 0.8;
+const BOARD_CLEAR_LENGTH = 0.95;
 const SUPPORT_CAP_HEIGHT = 0.17;
 
 export interface BridgeSupport {
@@ -57,28 +66,57 @@ function ring(left: number, right: number, top: number, bottom: number, z: numbe
   return [[left, top, z], [right, top, z], [right, bottom, z], [left, bottom, z]];
 }
 
+/**
+ * Cut a solid timber from the inside of one board, grain running along `grain`, so that no plank
+ * seams cross it. Pieces larger than a board are scaled to fit; `seed` varies the board and the cut.
+ */
+function timberUv(sections: Ring[], grain: Axis, seed: number): FaceUv {
+  const points = sections.flat();
+  const min = [0, 1, 2].map((axis) => Math.min(...points.map((point) => point[axis])));
+  const size = [0, 1, 2].map((axis) => Math.max(...points.map((point) => point[axis])) - min[axis]);
+  const row = seed % BOARDS;
+  const width = Math.max(...size.filter((_, axis) => axis !== grain));
+  const acrossScale = Math.min(1 / WOOD_REPEAT, BOARD_CLEAR_WIDTH / BOARDS / width);
+  const alongScale = Math.min(1 / WOOD_REPEAT, BOARD_CLEAR_LENGTH / Math.max(...size));
+  const slack = BOARD_CLEAR_LENGTH - size[grain] * alongScale;
+  const start = (1 - BOARD_CLEAR_LENGTH) / 2 - row * BOARD_SHIFT + slack * ((seed * 0.618034) % 1);
+  const middle = 1 - (row + 0.5) / BOARDS; // Canvas rows run down, texture V goes up.
+  return (point, normal) => {
+    // End faces have no lengthwise axis; lay the board flat on them.
+    const along: Axis = normal !== grain ? grain : normal === 0 ? 2 : 0;
+    const across = (3 - normal - along) as Axis;
+    return [
+      start + (point[along] - min[along]) * alongScale,
+      middle + (point[across] - min[across] - size[across] / 2) * acrossScale,
+    ];
+  };
+}
+
 class WoodBuffers {
   private readonly positions: number[] = [];
   private readonly colors: number[] = [];
   private readonly uvs: number[] = [];
   private readonly indices: number[] = [];
+  private timbers = 0;
   public readonly tint = new THREE.Color(0xd5b290);
 
   private vertex(point: Vertex, u: number, v: number): void {
     this.positions.push(...point);
     this.colors.push(this.tint.r, this.tint.g, this.tint.b);
-    this.uvs.push(u / WOOD_REPEAT, v / WOOD_REPEAT);
+    this.uvs.push(u, v);
   }
 
-  private cap(section: Ring, reverse: boolean): void {
+  private cap(section: Ring, reverse: boolean, faceUv?: FaceUv): void {
     const start = this.positions.length / 3;
-    for (const point of section) this.vertex(point, point[0], point[1]);
+    for (const point of section) {
+      this.vertex(point, ...(faceUv?.(point, 2) ?? [point[0] / WOOD_REPEAT, point[1] / WOOD_REPEAT] as const));
+    }
     if (reverse) this.indices.push(start, start + 2, start + 1, start, start + 3, start + 2);
     else this.indices.push(start, start + 1, start + 2, start, start + 2, start + 3);
   }
 
   /** Four hard-edged strips, each smooth along the curve. UVs follow the surface length. */
-  public beam(sections: Ring[], distance: number[], deck = false): void {
+  public beam(sections: Ring[], distance: number[], deck = false, faceUv?: FaceUv): void {
     for (let side = 0; side < 4; side++) {
       const next = (side + 1) % 4;
       const start = this.positions.length / 3;
@@ -86,25 +124,34 @@ class WoodBuffers {
         const a = section[side];
         const b = section[next];
         const across = Math.hypot(b[0] - a[0], b[1] - a[1]);
-        const along = distance[index];
-        if (deck && side === 0) {
-          this.vertex(a, a[0], along);
-          this.vertex(b, b[0], along);
+        const along = distance[index] / WOOD_REPEAT;
+        if (faceUv) {
+          const normal: Axis = side % 2 === 0 ? 1 : 0;
+          this.vertex(a, ...faceUv(a, normal));
+          this.vertex(b, ...faceUv(b, normal));
+        } else if (deck && side === 0) {
+          this.vertex(a, a[0] / WOOD_REPEAT, along);
+          this.vertex(b, b[0] / WOOD_REPEAT, along);
         } else {
           this.vertex(a, along, 0);
-          this.vertex(b, along, across);
+          this.vertex(b, along, across / WOOD_REPEAT);
         }
         if (index === 0) return;
         const i = start + index * 2;
         this.indices.push(i - 2, i, i + 1, i - 2, i + 1, i - 1);
       });
     }
-    this.cap(sections[0], false);
-    this.cap(sections[sections.length - 1], true);
+    this.cap(sections[0], false, faceUv);
+    this.cap(sections[sections.length - 1], true, faceUv);
   }
 
-  public box(left: number, right: number, top: number, bottom: number, z0: number, z1: number): void {
-    this.beam([ring(left, right, top, bottom, z0), ring(left, right, top, bottom, z1)], [z0, z1]);
+  /** One seamless piece of wood; upright unless `grain` says otherwise. */
+  public timber(sections: Ring[], grain: Axis = 1): void {
+    this.beam(sections, sections.map(([corner]) => corner[2]), false, timberUv(sections, grain, this.timbers++));
+  }
+
+  public box(left: number, right: number, top: number, bottom: number, z0: number, z1: number, grain: Axis = 1): void {
+    this.timber([ring(left, right, top, bottom, z0), ring(left, right, top, bottom, z1)], grain);
   }
 
   public geometry(warp?: (positions: number[]) => void): THREE.BufferGeometry {
@@ -213,9 +260,9 @@ export function buildBridge(
     const x = side * (half - postHalf - 0.025);
     const lower = x - postHalf;
     const upper = x + postHalf;
-    // Stringers sit slightly proud of the slab below the deck.
+    // Stringers hang from the underside: overlapping the slab would make their flush faces z-fight.
     if (detailed) {
-      wood.beam(profile(x - postHalf * 1.18, x + postHalf * 1.18, -thickness * 0.55, -thickness - 0.12), distance);
+      wood.beam(profile(x - postHalf * 1.18, x + postHalf * 1.18, -thickness, -thickness - 0.12), distance);
     }
     if (!bridge.railings || (bridge.railSides && !bridge.railSides[side === -1 ? 'left' : 'right'])) continue;
     const gaps = railGaps?.[side === -1 ? 0 : 1] ?? [];
@@ -234,22 +281,35 @@ export function buildBridge(
           return ring(left, right, y + top, y + bottom, z);
         })
         : profile;
-      const railDistance = gaps.length
-        ? [start, start + Math.hypot(end - start, deckAt(end) - deckAt(start))]
-        : distance;
+      const inset = postHalf + 0.015;
+      // The visible rails stop at the centre of the end posts, so their ends never poke through.
+      const railStations = [start + inset];
+      for (let i = 1; i < segments; i++) {
+        const z = span * i / segments;
+        if (z > start + inset + 1e-3 && z < end - inset - 1e-3) railStations.push(z);
+      }
+      railStations.push(end - inset);
+      const railDistance = [railStations[0]];
+      for (let i = 1; i < railStations.length; i++) {
+        const z = railStations[i], before = railStations[i - 1];
+        railDistance.push(railDistance[i - 1] + Math.hypot(z - before, deckAt(z) - deckAt(before)));
+      }
+      const visibleRail = (halfWidth: number, top: number, bottom: number) => railStations.map((z) => {
+        const y = deckAt(z);
+        return ring(x - halfWidth, x + halfWidth, y + top, y + bottom, z);
+      });
 
       const handrailHalf = postHalf * 0.72;
       const handrailDepth = Math.min(0.12, railHeight * 0.18);
       const baseRailTop = railHeight * 0.21;
-      wood.beam(railProfile(x - handrailHalf, x + handrailHalf, railHeight, railHeight - handrailDepth), railDistance);
+      wood.beam(visibleRail(handrailHalf, railHeight, railHeight - handrailDepth), railDistance);
       if (detailed) {
-        wood.beam(railProfile(x - handrailHalf * 0.85, x + handrailHalf * 0.85, baseRailTop, baseRailTop - 0.065), railDistance);
+        wood.beam(visibleRail(handrailHalf * 0.85, baseRailTop, baseRailTop - 0.065), railDistance);
       }
       if (withCollision && detailed) {
         addCollisionBeam(railProfile(x - handrailHalf, x + handrailHalf, railHeight, 0), collisionVertices, collisionIndices);
       }
 
-      const inset = postHalf + 0.015;
       const bays = Math.ceil((end - start - 2 * inset) / (detailed ? 5.6 : 2.8));
       const spacing = (end - start - 2 * inset) / bays;
       for (let bay = 0; bay <= bays; bay++) {
@@ -258,9 +318,7 @@ export function buildBridge(
         wood.box(lower, upper, y + railHeight + 0.10, y - thickness - 0.10, z - postHalf, z + postHalf);
         if (!detailed) continue;
         const capHalf = postHalf + 0.025;
-        wood.box(x - capHalf, x + capHalf, y + railHeight + 0.15, y + railHeight + 0.10, z - capHalf, z + capHalf);
-        const crownHalf = capHalf * 0.61;
-        wood.box(x - crownHalf, x + crownHalf, y + railHeight + 0.18, y + railHeight + 0.15, z - crownHalf, z + crownHalf);
+        wood.box(x - capHalf, x + capHalf, y + railHeight + 0.15, y + railHeight + 0.10, z - capHalf, z + capHalf, 2);
 
         if (bay === bays) continue;
         const divisions = Math.ceil(spacing / 0.29);
@@ -294,13 +352,14 @@ export function buildBridge(
     wood.beam(cap, along);
     if (withCollision && detailed) addCollisionBeam(cap, collisionVertices, collisionIndices);
 
-    const pileTop = underside.map((y) => y - SUPPORT_CAP_HEIGHT + 0.02);
+    // Meet the cap exactly: their front and back faces share a plane and would z-fight if they overlapped.
+    const pileTop = underside.map((y) => y - SUPPORT_CAP_HEIGHT);
     const minPileTop = Math.min(...pileTop);
     for (const [i, bottom] of bottoms.entries()) {
       if (bottom >= minPileTop - 0.04) continue;
       const x = i === 0 ? -offset : offset;
       const pile = along.map((at, index) => ring(x - halfWidth, x + halfWidth, pileTop[index], bottom, at));
-      wood.beam(pile, along);
+      wood.timber(pile);
       if (withCollision && detailed) addCollisionBeam(pile, collisionVertices, collisionIndices);
     }
   }

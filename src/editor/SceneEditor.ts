@@ -257,6 +257,8 @@ export class SceneEditor {
         transform: () => ({ position: w.moped.getPosition() }) },
       { id: 'boat', name: 'Човен', category: 'Персонажі', pickRadius: 1.4,
         transform: () => ({ position: w.boat.getPosition() }) },
+      { id: 'cargo-ship', name: 'Вантажне судно', category: 'Персонажі', object: w.harbor.model.group, pickRadius: 3,
+        transform: () => ({ position: w.harbor.getPosition() }) },
       { id: 'terrain', name: 'Острів', category: 'Рельєф', transform: () => null,
         properties: () => [{ label: 'Версія рельєфу', value: w.terrain.revision }] },
       { ...this.node('sea', 'Море', 'Вода', w.water.mesh), properties: () => [

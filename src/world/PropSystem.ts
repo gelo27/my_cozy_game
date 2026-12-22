@@ -24,8 +24,9 @@ import { createGeneratedRockMaterial } from './GeneratedRockMaterial';
 import { buildGeneratedRock, isGeneratedRockType, MAX_GENERATED_ROCKS, setGeneratedRockSurface, type GeneratedRockModel, type GeneratedRockParams, type GeneratedRockSave, type GeneratedRockSurface } from './GeneratedRocks';
 import { COLLISION_GROUPS } from '../config/constants';
 import { userSettings } from '../config/userSettings';
-import { FLOWER_MATERIAL, loadFlowerModels } from './FlowerModels';
-import { FLOWER_BILLBOARD_MATERIAL, loadFlowerBillboard } from './FlowerBillboards';
+import { FLOWER_MATERIAL, loadFlowerModels, loadFlowerSpecies } from './FlowerModels';
+import { flowerBillboardMaterial, loadFlowerBillboard, loadFlowerSpeciesBillboards } from './FlowerBillboards';
+import { FLOWER_SPECIES, FLOWER_TYPES, TULIP_TYPE, WILD_FLOWER_TYPE, isFlowerType, speciesType, wildFlowerType } from './FlowerSpecies';
 import { COUCH_GRASS_MATERIAL, loadCouchGrassModel } from './CouchGrassModel';
 import { withVertexLightingQuality } from './VertexLightingQuality';
 import { ALGAE, CHAIN_SPECIES, ChainField, ChainKind, LILY } from './AlgaeChains';
@@ -41,6 +42,9 @@ const CELL_FADE = 32;
 /** Phones draw props a bit less far (the fog is thick there anyway). */
 const VIEW_SCALE = isMobileDevice() ? 0.75 : 1;
 /** How far each type stays drawn (m); small things vanish first. Default for the rest: 160. */
+const FLOWER_VIEW_DIST = 75;
+const FLOWER_FADE_BAND = 16;
+const forFlowers = (value: number): Record<string, number> => Object.fromEntries(FLOWER_TYPES.map((type) => [type, value]));
 const VIEW_DIST: Record<string, number> = {
   tree_pine: 240,
   tree_round: 240,
@@ -50,19 +54,19 @@ const VIEW_DIST: Record<string, number> = {
   bush: 130,
   [HEDGE_TYPE]: 130,
   rock_small: 95,
-  flowers: 75,
+  ...forFlowers(FLOWER_VIEW_DIST),
   couch_grass: 65,
 };
 /**
  * Types that dissolve (dithered, per instance) over the last this-many metres of their draw
  * distance instead of popping out cell by cell.
  */
-const FADE_BAND: Record<string, number> = { flowers: 16, couch_grass: 12 };
+const FADE_BAND: Record<string, number> = { ...forFlowers(FLOWER_FADE_BAND), couch_grass: 12 };
 /**
  * Trees and bushes (LOD types) dissolve over the last this-many metres of their draw distance: the
  * farthest LOD's list of a cell wears the distance dither while the cell reaches into the band.
  */
-const LOD_FADE_BAND: Record<string, number> = { tree_pine: 40, tree_round: 40, tree_maple: 40, tree_birch: 40, bush: 18, [HEDGE_TYPE]: 18, flowers: FADE_BAND.flowers };
+const LOD_FADE_BAND: Record<string, number> = { tree_pine: 40, tree_round: 40, tree_maple: 40, tree_birch: 40, bush: 18, [HEDGE_TYPE]: 18, ...forFlowers(FLOWER_FADE_BAND) };
 const lodFadeRange = (type: string): FadeRange => (type === 'bush' || type === HEDGE_TYPE ? BUSH_FADE_RANGE : TREE_FADE_RANGE);
 /**
  * Distances (from the camera, per tree) where a tree steps down to its next LOD (the trees pack
@@ -77,7 +81,7 @@ const FLOWER_LOD_HYSTERESIS = 2;
  * panel (VegetationSettings).
  */
 const lodDists = (type: string, out: number[]): number[] => {
-  if (type === 'flowers') return FLOWER_LOD_DISTS;
+  if (isFlowerType(type)) return FLOWER_LOD_DISTS;
   const rock = ROCK_LOD_DISTS[isGeneratedRockType(type) ? 'rock_big' : type];
   if (rock) return rock;
   if (type === 'tree_round' || type === 'tree_maple' || type === 'tree_birch') out[0] = veg.oakNearDist;
@@ -159,6 +163,8 @@ export interface PropInstance {
   /** Rock or spider web tilt about X and Z, in YXZ Euler order. */
   tilt?: [number, number];
   pineGarland?: boolean;
+  /** A wild meadow flower: saved as WILD_FLOWER_TYPE, not as the species it shows. */
+  wild?: boolean;
 }
 
 export interface PropSaveData {
@@ -305,6 +311,18 @@ export class PropBuilder {
 
 // ------------------------------------------------------------------ catalog (all props sit on y=0)
 
+/** Stands in for a flower until its model has loaded (or for good, if that fails). */
+const buildFlowerStandIn = (b: PropBuilder): void => {
+  for (let i = 0; i < 7; i++) {
+    const a = i * 2.4;
+    const r = 0.15 + (i % 3) * 0.15;
+    const x = Math.cos(a) * r;
+    const z = Math.sin(a) * r;
+    b.cyl(M.leaf, 0.015, 0.015, 0.3, x, 0.15, z, 4);
+    b.ball(i % 2 ? M.petalPink : M.petalYellow, 0.07, x, 0.32, z, 0);
+  }
+};
+
 export const PROP_DEFS: PropDef[] = [
   {
     id: 'tree_pine', name: 'Ялина', icon: 'TreePine', category: 'nature',
@@ -374,19 +392,10 @@ export const PROP_DEFS: PropDef[] = [
       b.rock(M.rock, 0.6, 0.9, 0.3, 0.4);
     },
   },
-  {
-    id: 'flowers', name: 'Квіти', icon: 'Flower2', category: 'nature',
-    build: (b) => {
-      for (let i = 0; i < 7; i++) {
-        const a = i * 2.4;
-        const r = 0.15 + (i % 3) * 0.15;
-        const x = Math.cos(a) * r;
-        const z = Math.sin(a) * r;
-        b.cyl(M.leaf, 0.015, 0.015, 0.3, x, 0.15, z, 4);
-        b.ball(i % 2 ? M.petalPink : M.petalYellow, 0.07, x, 0.32, z, 0);
-      }
-    },
-  },
+  { id: TULIP_TYPE, name: 'Тюльпани', icon: 'Flower2', category: 'nature', build: buildFlowerStandIn },
+  ...FLOWER_SPECIES.map(({ id, name }): PropDef => ({
+    id: speciesType(id), name, icon: 'Flower2', category: 'nature', build: buildFlowerStandIn,
+  })),
   {
     id: 'couch_grass', name: 'Пирій повзучий', icon: 'Sprout', category: 'nature',
     build: (b) => {
@@ -594,7 +603,8 @@ interface PropBatch {
 export class PropSystem {
   public readonly group = new THREE.Group();
   public readonly pineGarlands = new PineGarlands();
-  private flowerBillboard: THREE.BufferGeometry | null = null;
+  /** Far sprites of the flower types that have one. */
+  private readonly flowerBillboards = new Map<string, THREE.BufferGeometry>();
   private readonly batches = new Map<string, PropBatch>();
   private readonly props = new Map<number, PropInstance>();
   private readonly unbatchedProps = new Set<PropInstance>();
@@ -663,8 +673,13 @@ export class PropSystem {
     // Tulips from the flowers pack replace the procedural flowers (kept if the pack fails)
     void Promise.all([loadFlowerModels(), loadFlowerBillboard()]).then(([clump, billboard]) => {
       if (!clump) return;
-      this.flowerBillboard = billboard;
-      this.applyModel('flowers', clump, FLOWER_MATERIAL);
+      if (billboard) this.flowerBillboards.set(TULIP_TYPE, billboard);
+      this.applyModel(TULIP_TYPE, clump, FLOWER_MATERIAL);
+    });
+    void Promise.all([loadFlowerSpecies(), loadFlowerSpeciesBillboards()]).then(([plants, billboards]) => {
+      if (!plants) return;
+      billboards?.forEach((card, type) => this.flowerBillboards.set(type, card));
+      plants.forEach((plant, type) => this.applyModel(type, plant, FLOWER_MATERIAL));
     });
     void loadCouchGrassModel().then((geometry) => geometry && this.applyModel('couch_grass', geometry, COUCH_GRASS_MATERIAL));
     if (!MOBILE) {
@@ -865,7 +880,8 @@ export class PropSystem {
   }
 
   private getLod(type: string, near: THREE.BufferGeometry): PropBatch['lod'] {
-    if (type === 'flowers' && this.flowerBillboard) return [near, this.flowerBillboard];
+    const flowerCard = this.flowerBillboards.get(type);
+    if (flowerCard) return [near, flowerCard];
     const models = getTreeLods()?.[type] ?? getDecorRockLods(type) ?? this.generatedRockModel(type)?.lods;
     if (models) return models;
     const build = LOD_BUILDS[type];
@@ -930,7 +946,7 @@ export class PropSystem {
     const billboard = this.foliageBillboard(b);
     // With an impostor atlas, switch straight from the near mesh to the billboard.
     const geometries = billboard ? [b.lod[0], billboard] : b.lod;
-    const farthest = b.def.id === 'flowers' ? [FLOWER_BILLBOARD_MATERIAL]
+    const farthest = isFlowerType(b.def.id) ? [flowerBillboardMaterial(b.def.id)]
       : billboard ? [TREE_BILLBOARD_MATERIAL]
       : b.lod.at(-1)?.hasAttribute('crownUv') ? [CROWN_LOD_MATERIAL] : undefined;
     const colors = b.def.id === 'tree_pine' ? this.pineGarlandColorOf : undefined;
@@ -966,7 +982,7 @@ export class PropSystem {
   private levelFor(b: PropBatch, p: PropInstance, current: number, levels = b.lods?.levels ?? 1): number {
     const dx = p.position.x - this.camX;
     const dz = p.position.z - this.camZ;
-    const flowers = b.def.id === 'flowers';
+    const flowers = isFlowerType(b.def.id);
     const dy = flowers ? p.position.y - this.camY : 0;
     const d2 = dx * dx + dy * dy + dz * dz;
     const dists = lodDists(b.def.id, DISTS_SCRATCH);
@@ -1100,7 +1116,7 @@ export class PropSystem {
         continue;
       }
       const lodBand = b.lods ? LOD_FADE_BAND[b.def.id] : undefined;
-      const batchFadeSeconds = b.def.id === 'flowers' && !performanceMode ? 0.2 : fadeSeconds;
+      const batchFadeSeconds = isFlowerType(b.def.id) && !performanceMode ? 0.2 : fadeSeconds;
       const hardCull = performanceMode && (band || lodBand);
       // A dissolving type stays drawn a little past its distance: the shader jitters each tree's
       const reach = hardCull
@@ -1135,7 +1151,7 @@ export class PropSystem {
    */
   private passLods(b: PropBatch, camera: THREE.Vector3, near: number, fadeSeconds: number): void {
     const lods = b.lods!;
-    const flowers = b.def.id === 'flowers';
+    const flowers = isFlowerType(b.def.id);
     const heightMove = flowers ? Math.abs(camera.y - (b.passY ?? Infinity)) : 0;
     const moved = Math.abs(camera.x - b.passX) + Math.abs(camera.z - b.passZ) + heightMove > LOD_PASS_MOVE;
     if (!moved && lods.uniform >= 0) return;
@@ -1225,12 +1241,12 @@ export class PropSystem {
     const fading = Math.hypot(fx, fz) > view - band - band * 0.15 - 1;
     if (fading === b.fading) return;
     b.fading = fading;
-    const solid = b.def.id === 'flowers' ? [FLOWER_BILLBOARD_MATERIAL]
+    const solid = isFlowerType(b.def.id) ? [flowerBillboardMaterial(b.def.id)]
       : this.foliageBillboard(b) ? [TREE_BILLBOARD_MATERIAL]
       : b.lod?.at(-1)?.hasAttribute('crownUv') ? [CROWN_LOD_MATERIAL]
       : b.hedgeMask !== undefined ? [foliageMaterialOf(HEDGE_TYPE)] : this.geometries.get(b.def.id)?.materials;
     if (!solid) return;
-    const range = b.def.id === 'flowers' ? this.distanceFadeRange('flowers', view, band) : lodFadeRange(b.def.id);
+    const range = isFlowerType(b.def.id) ? this.distanceFadeRange(WILD_FLOWER_TYPE, view, band) : lodFadeRange(b.def.id);
     b.lods!.setFarMaterials(fading ? solid.map((m) => acquireDistanceDither(m, range)) : null);
   }
 
@@ -1239,10 +1255,13 @@ export class PropSystem {
   private leafRevision = vegetationRevision.leaves;
   private leafRebuildAt = 0;
 
-  /** Calls `fn` for every prop whose cell overlaps the circle (then filter by exact distance). */
+  /**
+   * Calls `fn` for every prop whose cell overlaps the circle (then filter by exact distance).
+   * `type` WILD_FLOWER_TYPE means every flower, whatever its species.
+   */
   public forEachNear(x: number, z: number, radius: number, fn: (p: PropInstance) => void, type?: string): void {
     for (const b of this.batches.values()) {
-      if (type && b.def.id !== type) continue;
+      if (type && b.def.id !== type && !(type === WILD_FLOWER_TYPE && isFlowerType(b.def.id))) continue;
       if (b.cx < Math.floor((x - radius) / b.size) || b.cx > Math.floor((x + radius) / b.size)) continue;
       if (b.cz < Math.floor((z - radius) / b.size) || b.cz > Math.floor((z + radius) / b.size)) continue;
       for (const id of b.ids) fn(this.props.get(id)!);
@@ -1284,11 +1303,14 @@ export class PropSystem {
       this.revision++;
       return id;
     }
+    const wild = type === WILD_FLOWER_TYPE;
+    if (wild) type = wildFlowerType(rotationY);
     const batch = this.getBatch(type, x, z);
     if (!batch) return null;
     const prop: PropInstance = {
       id,
       type,
+      wild: wild || undefined,
       position: new THREE.Vector3(x, y ?? this.terrain.getHeight(x, z), z),
       rotationY,
       scale,
@@ -1695,7 +1717,7 @@ export class PropSystem {
     batch.mesh.setMatrixAt(slot, PropSystem._m);
     batch.mesh.instanceMatrix.needsUpdate = true;
     batch.lods?.setMatrix(prop.id, PropSystem._m);
-    if (prop.type === 'flowers') batch.passX = Infinity;
+    if (isFlowerType(prop.type)) batch.passX = Infinity;
     if (prop.pineGarland) {
       this.pineGarlands.setTransform(prop.id, PropSystem._m, !this.editorHidden.has(prop.id) && (pose?.scale ?? 1) > 0);
     }
@@ -1756,7 +1778,7 @@ export class PropSystem {
 
   private saveProp(p: PropInstance): PropSaveData {
     return {
-      type: p.type,
+      type: p.wild ? WILD_FLOWER_TYPE : p.type,
       p: [+p.position.x.toFixed(3), +p.position.y.toFixed(3), +p.position.z.toFixed(3)],
       r: +p.rotationY.toFixed(4),
       s: +p.scale.toFixed(3),

@@ -14,7 +14,8 @@ import { hitFx } from '../../gameplay/HitFeedback';
 import type { PestSystem, Pest } from '../../gameplay/Pests';
 import { APPLE_SAPLING_ID, AppleOrchard, AppleTreeNode } from '../../gathering/AppleOrchard';
 import { WebField, WEB_REACH } from '../../world/SpiderWebs';
-import { FlowerBeds, tulipItemIndex } from '../../gathering/FlowerBeds';
+import { FlowerBeds } from '../../gathering/FlowerBeds';
+import { flowerPlanting, type FlowerPlanting } from '../../world/FlowerSpecies';
 import { TreeNursery, seedTreeType } from '../../gathering/TreeNursery';
 import { HEDGE_TYPE } from '../../world/Hedge';
 import type { CaveNetwork } from '../../explore/cave/CaveNetwork';
@@ -99,7 +100,7 @@ export class GatheringAbility implements IAbility {
   public pests: PestSystem | null = null;
   /** Spider webs the axe cuts (wired by the engine). */
   public webs: WebField | null = null;
-  /** Tulip clumps planted from the hotbar (wired by the engine). */
+  /** Flowers planted from the hotbar (wired by the engine). */
   public flowers: FlowerBeds | null = null;
   /** Pines, oaks and bushes planted from the seeds felled trees drop (wired by the engine). */
   public nursery: TreeNursery | null = null;
@@ -208,11 +209,11 @@ export class GatheringAbility implements IAbility {
       this.orchard.hideGhost();
     }
 
-    // Tulips in hand: a ghost clump of their colour shows where they go, E plants them
+    // Flowers in hand: a ghost of them shows where they go, E plants them
     if (this.flowers) {
-      const color = tulipItemIndex(this.inventory.getEquippedItemId());
-      if (color >= 0 && !context.isBuildModeActive && !this.inventory.isInventoryOpen()) {
-        this.updateFlowerPlanting(playerPos, context, color);
+      const planting = flowerPlanting(this.inventory.getEquippedItemId());
+      if (planting && !context.isBuildModeActive && !this.inventory.isInventoryOpen()) {
+        this.updateFlowerPlanting(playerPos, context, planting);
         return;
       }
       this.flowers.hideGhost();
@@ -392,23 +393,24 @@ export class GatheringAbility implements IAbility {
     }
   }
 
-  private updateFlowerPlanting(playerPos: THREE.Vector3, context: CharacterContext, color: number): void {
+  private updateFlowerPlanting(playerPos: THREE.Vector3, context: CharacterContext, planting: FlowerPlanting): void {
     const flowers = this.flowers!;
     const itemId = this.inventory!.getEquippedItemId()!;
+    const title = dataName('item', itemId, this.inventory!.getItem(itemId)?.name ?? itemId);
     // Planted only where the crosshair meets the ground (aimed as soon as they are in hand)
     const aim = context.isGroundAiming ? context.groundAim : null;
     if (!aim) {
       flowers.hideGhost();
       this.currentPrompt = context.isGroundAiming
-        ? { kind: 'tree', title: t('flower.title'), actionText: t('aim.tooFar'), hintText: '', progress: 0, canAct: false }
+        ? { kind: 'tree', title, actionText: t('aim.tooFar'), hintText: '', progress: 0, canAct: false }
         : null;
       return;
     }
-    const check = flowers.updateGhost(playerPos, color, aim);
+    const check = flowers.updateGhost(playerPos, planting, aim);
     const ok = check === 'ok';
     this.currentPrompt = {
       kind: 'tree',
-      title: t('flower.title'),
+      title,
       actionText: ok ? t('flower.plant') : check === 'tooClose' ? t('flower.tooClose') : check === 'tooFar' ? t('aim.tooFar') : t('flower.badGround'),
       hintText: '',
       progress: 0,

@@ -9,8 +9,27 @@ export interface HairTailConfig {
   /**
    * Loose hair around the head instead of one separate tail: every vertex below the first node sways,
    * weighted by height, and the vertex shader keeps it from moving inwards. Nodes must be evenly spaced in height.
+   * With `fringeBelow`, the front strands swing on their own instead.
    */
   readonly loose?: boolean;
+  /**
+   * Two tails mirrored left and right, with the nodes given for the +X one. Both share one simulated chain.
+   * 'back': braids lying on the back. 'sides': tails beside the head, which the vertex shader keeps from swinging
+   * towards it.
+   */
+  readonly pair?: 'back' | 'sides';
+  /**
+   * Where the nodes rest on the character, when the model alone would hang into the shoulders. Baked into the
+   * geometry once, so it costs nothing per frame and also holds for characters too far away to simulate.
+   */
+  readonly drape?: readonly [number, number, number][];
+}
+
+/** A rigid body part the paired tails must stay out of: its bone and box in that bone's space. */
+export interface HairObstacle {
+  readonly bone: THREE.Object3D;
+  readonly min: THREE.Vector3;
+  readonly max: THREE.Vector3;
 }
 
 /** Segments of the simulated chain; the shader interpolates the bend between these nodes. */
@@ -18,6 +37,8 @@ export const HAIR_TAIL_SEGMENTS = 3;
 /** Offsets handed to the shader: one per simulated chain node, then one shared by the front strands. */
 export const HAIR_TAIL_OFFSETS = HAIR_TAIL_SEGMENTS + 1;
 export const HAIR_TAIL_ATTRIBUTE = 'hairTailS';
+/** Paired tails: centreline direction at the vertex, as long as a chain segment. */
+export const HAIR_TAIL_AXIS_ATTRIBUTE = 'hairTailAxis';
 
 export const HAIR_TAILS: Readonly<Record<string, HairTailConfig>> = {
   // High ponytail: rises from the tie, arcs back and hangs down the neck.
@@ -26,10 +47,27 @@ export const HAIR_TAILS: Readonly<Record<string, HairTailConfig>> = {
   Hair12: { loose: true, nodes: [[0, 0.85, -0.6], [0, 0.48, -0.65], [0, 0.11, -0.68], [0, -0.26, -0.72]] },
   // Half-up bun: the cap ends at 0.74, only the strands hanging below it sway.
   Hair22: { loose: true, nodes: [[0, 0.74, -0.6], [0, 0.52, -0.62], [0, 0.3, -0.64], [0, 0.08, -0.66]] },
+  // Two braids from behind the ears. They rest near the spine, where swinging arms barely reach them.
+  Hair24: {
+    pair: 'back', fringeBelow: 0.7,
+    nodes: [[0.42, 0.66, -0.33], [0.46, 0.4, -0.3], [0.48, 0.12, -0.3], [0.49, -0.18, -0.31]],
+    drape: [[0.42, 0.66, -0.33], [0.35, 0.45, -0.48], [0.26, 0.19, -0.55], [0.22, -0.11, -0.57]],
+  },
+  // Bob with straight bangs: only the ends below the ears sway.
+  Hair25: { loose: true, nodes: [[0, 0.7, -0.62], [0, 0.55, -0.64], [0, 0.4, -0.66], [0, 0.25, -0.68]] },
+  // Pigtails: rise from the ties and hang beside the head.
+  Hair26: {
+    pair: 'sides', fringeBelow: 0.7,
+    nodes: [[0.41, 1.31, -0.27], [0.62, 1.38, -0.38], [0.64, 0.75, -0.39], [0.67, 0.12, -0.43]],
+    drape: [[0.41, 1.31, -0.27], [0.62, 1.38, -0.38], [0.64, 0.76, -0.47], [0.67, 0.14, -0.64]],
+  },
+  // Curtains: the back and sides sway from below the ears, the strands beside the face on their own.
+  Hair30: { loose: true, fringeBelow: 0.7, nodes: [[0, 0.85, -0.62], [0, 0.63, -0.66], [0, 0.41, -0.69], [0, 0.19, -0.72]] },
   // Front strands only.
   Hair17: { fringeBelow: 1 },
   Hair19: { fringeBelow: 1 },
   Hair21: { fringeBelow: 0.5 },
+  Hair27: { fringeBelow: 0.5 },
 };
 
 /** Islands of the mesh whose centroid is this close to the chain belong to the tail (the tail and its tie). */
@@ -76,15 +114,17 @@ export function hairIslands(geometry: THREE.BufferGeometry): (vertex: number) =>
 
 /**
  * Adds the per-vertex `hairTailS` attribute to geometry with a tail: 0 for the static cap, rising to 1 at
- * the tip. Loose hair stores -weight and front strands -(2 + weight); negative values turn on the inward clamp in
- * the shader. Geometry without moving hair is left untouched.
+ * the tip. Tails beside the head store 2 + weight, loose hair -weight and front strands -(2 + weight); the last two turn on
+ * the inward clamp in the shader. The other three components hold the vertex's place around the centreline of a
+ * paired tail, which the shader turns with the bend so the tail keeps its thickness. Geometry without moving hair is
+ * left untouched.
  */
 export function bakeHairTail(geometry: THREE.BufferGeometry, config?: HairTailConfig): void {
   const index = geometry.index;
   if (!config || !index || geometry.hasAttribute(HAIR_TAIL_ATTRIBUTE)) return;
   const position = geometry.getAttribute('position');
-  const weights = new Float32Array(position.count);
-  geometry.setAttribute(HAIR_TAIL_ATTRIBUTE, new THREE.BufferAttribute(weights, 1));
+  const bend = new THREE.BufferAttribute(new Float32Array(position.count * 4), 4);
+  geometry.setAttribute(HAIR_TAIL_ATTRIBUTE, bend);
   geometry.userData.hairTail = true;
 
   const rest = config.nodes ?? [];
@@ -92,9 +132,9 @@ export function bakeHairTail(geometry: THREE.BufferGeometry, config?: HairTailCo
     const top = rest[0][1];
     const height = top - rest[rest.length - 1][1];
     for (let i = 0; i < position.count; i++) {
-      weights[i] = -THREE.MathUtils.clamp((top - position.getY(i)) / height, 0, 1);
+      bend.setX(i, -THREE.MathUtils.clamp((top - position.getY(i)) / height, 0, 1));
     }
-    return;
+    if (config.fringeBelow === undefined) return;
   }
 
   const nodes = rest.map(([x, y, z]) => new THREE.Vector3(x, y, z));
@@ -105,6 +145,7 @@ export function bakeHairTail(geometry: THREE.BufferGeometry, config?: HairTailCo
   // Returns the chain parameter 0..1 of the nearest point and writes its distance to `distance[0]`.
   const distance = [Infinity];
   const project = (p: THREE.Vector3) => {
+    if (config.pair) p.x = Math.abs(p.x);
     let best = Infinity;
     let parameter = 0;
     for (let i = 0; i < nodes.length - 1; i++) {
@@ -128,7 +169,7 @@ export function bakeHairTail(geometry: THREE.BufferGeometry, config?: HairTailCo
     centroids.set(key, entry);
   }
   const tail = new Set<number>();
-  for (const [key, { sum, count }] of centroids) {
+  if (!config.loose) for (const [key, { sum, count }] of centroids) {
     project(sum.divideScalar(count));
     if (distance[0] <= ISLAND_RADIUS) tail.add(key);
   }
@@ -136,11 +177,45 @@ export function bakeHairTail(geometry: THREE.BufferGeometry, config?: HairTailCo
   const lift = (shade: number) => TAIL_LIGHT + (shade - TAIL_LIGHT) * TAIL_OCCLUSION;
   for (let i = 0; i < position.count; i++) {
     if (!tail.has(root(i))) continue;
-    weights[i] = project(point.fromBufferAttribute(position, i));
+    const weight = project(point.fromBufferAttribute(position, i));
+    bend.setX(i, config.pair === 'sides' ? 2 + weight : weight);
     // Alpha above 1 marks the hair tie, which keeps its own color.
     if (color && !(color.itemSize > 3 && color.getW(i) > 1.5)) {
       color.setXYZ(i, lift(color.getX(i)), lift(color.getY(i)), lift(color.getZ(i)));
     }
+  }
+
+  if (config.pair) {
+    // Move the tail onto its resting centreline. Cross-sections turn with it: shifting them would flatten the tail.
+    // Weights stay valid, they index the same nodes.
+    const last = nodes.length - 1;
+    const resting = (config.drape ?? config.nodes ?? []).map(([x, y, z]) => new THREE.Vector3(x, y, z));
+    const normal = geometry.getAttribute('normal');
+    const axis = new THREE.BufferAttribute(new Float32Array(position.count * 3), 3);
+    geometry.setAttribute(HAIR_TAIL_AXIS_ATTRIBUTE, axis);
+    const turn = new THREE.Quaternion();
+    for (let i = 0; i < position.count; i++) {
+      if (!tail.has(root(i))) continue;
+      const side = Math.sign(position.getX(i)) || 1;
+      const x = (config.pair === 'sides' ? bend.getX(i) - 2 : bend.getX(i)) * last;
+      const n = Math.min(Math.floor(x), last - 1);
+      chainDirection(nodes, x, along);
+      chainDirection(resting, x, segment);
+      turn.setFromUnitVectors(along.normalize(), closest.copy(segment).normalize());
+      axis.setXYZ(i, segment.x * side, segment.y, segment.z);
+      point.fromBufferAttribute(position, i);
+      point.x *= side;
+      point.sub(closest.lerpVectors(nodes[n], nodes[n + 1], x - n)).applyQuaternion(turn);
+      bend.setXYZW(i, bend.getX(i), point.x * side, point.y, point.z);
+      point.add(closest.lerpVectors(resting[n], resting[n + 1], x - n));
+      position.setXYZ(i, point.x * side, point.y, point.z);
+      point.fromBufferAttribute(normal, i);
+      point.x *= side;
+      point.applyQuaternion(turn);
+      normal.setXYZ(i, point.x * side, point.y, point.z);
+    }
+    position.needsUpdate = true;
+    normal.needsUpdate = true;
   }
 
   if (config.fringeBelow === undefined) return;
@@ -161,8 +236,16 @@ export function bakeHairTail(geometry: THREE.BufferGeometry, config?: HairTailCo
     if (centroids.get(root(i))!.count > FRINGE_MAX_VERTICES) continue;
     const t = (strand.top - position.getY(i)) / length;
     // Roots stay on the scalp, and short strands swing less than long ones.
-    weights[i] = -(2 + t * t * Math.min(1, length / FRINGE_FULL_LENGTH));
+    bend.setX(i, -(2 + t * t * Math.min(1, length / FRINGE_FULL_LENGTH)));
   }
+}
+
+/** Segment vector of a chain at parameter `x` (in segments), blended between segment middles so it has no kinks. */
+function chainDirection(nodes: readonly THREE.Vector3[], x: number, out: THREE.Vector3): THREE.Vector3 {
+  const f = THREE.MathUtils.clamp(x - 0.5, 0, nodes.length - 2);
+  const n = Math.min(Math.floor(f), nodes.length - 3);
+  const k = f - n;
+  return out.copy(nodes[n]).multiplyScalar(k - 1).addScaledVector(nodes[n + 1], 1 - 2 * k).addScaledVector(nodes[n + 2], k);
 }
 
 const GRAVITY = 7;
@@ -188,6 +271,16 @@ const BODY_X = 0.78;
 const BODY_TOP = 0.3;
 const BODY_Z = 0.5;
 const MAX_OFFSET = 1.1;
+
+/** Half thickness of a braid or pigtail, in hair units. */
+const PAIR_RADIUS = 0.13;
+/** Distance from the back to the middle of a braid lying on it: less than its half thickness, so it touches. */
+const BACK_RADIUS = 0.1;
+/** An arm never shoves a tail further than this. */
+const PAIR_MAX_SHOVE = 0.5;
+/** Rates (1/s) at which a tail gives way to a body part and settles back afterwards. */
+const PAIR_GIVE = 30;
+const PAIR_SETTLE = 6;
 
 /** Push of full storm wind (m/s^2). Loose hair and front strands are stiffer, so they need more to show it. */
 const WIND_PUSH = 24;
@@ -222,6 +315,12 @@ export class HairTail {
   private exposure = 0;
   private readonly inverse = new THREE.Matrix4();
   private readonly scratch = new THREE.Vector3();
+  /** Body parts that paired tails avoid; read once, when such a tail is first simulated. */
+  obstacles?: () => readonly HairObstacle[] | null;
+  private boxes?: { bone: THREE.Object3D; torso: boolean; min: THREE.Vector3; max: THREE.Vector3; fromHair: THREE.Matrix4 }[];
+  /** How far the body pushes each node out of its way right now, and how far it should. */
+  private readonly push = Array.from({ length: HAIR_TAIL_SEGMENTS + 1 }, () => new THREE.Vector3());
+  private readonly need = new THREE.Vector3();
   private config?: HairTailConfig;
   private active = false;
   private ready = false;
@@ -236,9 +335,10 @@ export class HairTail {
     if (config === this.config) return;
     this.config = config;
     this.active = !!config;
-    this.rest = (config?.nodes ?? []).map(([x, y, z]) => new THREE.Vector3(x, y, z));
+    this.rest = (config?.drape ?? config?.nodes ?? []).map(([x, y, z]) => new THREE.Vector3(x, y, z));
     this.ready = false;
     for (const offset of this.offsets) offset.set(0, 0, 0);
+    for (const push of this.push) push.set(0, 0, 0);
   }
 
   /** Far-away LOD: drop the swing and restart from the rest pose when the tail is simulated again. */
@@ -287,6 +387,7 @@ export class HairTail {
     const substeps = dt > 1 / 45 ? 2 : 1;
     const h = dt / substeps;
     const loose = !!this.config?.loose;
+    const shaderCollides = loose || !!this.config?.pair;
     const damp = Math.exp(-(loose ? LOOSE_DAMPING : DAMPING) * h);
     // Verlet keeps velocity as a displacement per step, so rescale it when the step length changes.
     const carry = damp * (this.lastStep > 0 ? h / this.lastStep : 1);
@@ -320,8 +421,8 @@ export class HairTail {
           const distance = scratch.length();
           if (distance > 1e-6) position[i].copy(position[i - 1]).addScaledVector(scratch, this.length[i] / distance);
         }
-        // One chain drives loose strands on all sides of the head; the shader collides them per vertex.
-        if (!loose) for (let i = 1; i < count; i++) {
+        // One chain drives strands on several sides of the head; the shader collides them per vertex.
+        if (!shaderCollides) for (let i = 1; i < count; i++) {
           scratch.copy(position[i]).applyMatrix4(this.inverse);
           if (this.collide(scratch)) position[i].copy(scratch).applyMatrix4(matrixWorld);
         }
@@ -351,6 +452,73 @@ export class HairTail {
       if (loose && size > 1e-6) offset.multiplyScalar(maxOffset * Math.tanh(size / maxOffset) / size);
       else if (size > maxOffset) offset.setLength(maxOffset);
       if (this.fade < 1) offset.multiplyScalar(this.fade);
+    }
+    if (this.config?.pair) this.avoidBody(matrixWorld, dt);
+  }
+
+  /**
+   * Keeps both paired tails out of the torso and arms: off the torso along the normal of its back, and away from an
+   * arm sideways (braids) or up or back, whichever is shorter (tails beside the head). The tails share one chain, so
+   * a node moves by what either side needs. A few point-in-box tests per character, no extra data per frame.
+   */
+  private avoidBody(matrixWorld: THREE.Matrix4, dt: number) {
+    if (!this.boxes) {
+      const parts = this.obstacles?.();
+      if (!parts) return;
+      const hairScale = matrixWorld.getMaxScaleOnAxis();
+      this.boxes = parts.map(({ bone, min, max }) => {
+        const thickness = bone.name === 'body' && this.config?.pair === 'back' ? BACK_RADIUS : PAIR_RADIUS;
+        const radius = thickness * hairScale / bone.matrixWorld.getMaxScaleOnAxis();
+        return {
+          bone, torso: bone.name === 'body', fromHair: new THREE.Matrix4(),
+          min: min.clone().subScalar(radius), max: max.clone().addScalar(radius),
+        };
+      });
+    }
+    const { scratch, need } = this;
+    const beside = this.config?.pair === 'sides';
+    for (const box of this.boxes) box.fromHair.copy(box.bone.matrixWorld).invert().multiply(matrixWorld);
+    for (let i = 1; i < this.rest.length; i++) {
+      const rest = this.rest[i];
+      const offset = this.offsets[i - 1];
+      need.set(0, 0, 0);
+      for (const { torso, min, max, fromHair } of this.boxes) {
+        const e = fromHair.elements;
+        for (let side = 1; side >= -1; side -= 2) {
+          // Same sideways limit as the shader: a tail beside the head never swings towards it.
+          const swing = beside ? side * Math.max(offset.x * side, 0) : offset.x;
+          scratch.set(side * rest.x + swing, rest.y + offset.y, rest.z + offset.z).add(need).applyMatrix4(fromHair);
+          if (torso) {
+            // The torso's own axis that points backwards; its rows in the matrix are the axes in hair space.
+            const axis = Math.abs(e[8]) > Math.abs(e[9])
+              ? (Math.abs(e[8]) > Math.abs(e[10]) ? 0 : 2) : (Math.abs(e[9]) > Math.abs(e[10]) ? 1 : 2);
+            const sign = e[8 + axis] < 0 ? 1 : -1;
+            const dx = axis === 0 ? sign : 0;
+            const dy = axis === 1 ? sign : 0;
+            const dz = axis === 2 ? sign : 0;
+            // Matrix scale is uniform, so a local distance d is d / scale^2 along the unscaled row.
+            const scale = e[axis] ** 2 + e[4 + axis] ** 2 + e[8 + axis] ** 2;
+            const out = sign * exitDistance(scratch, dx, dy, dz, min, max) / scale;
+            need.x += e[axis] * out;
+            need.y += e[4 + axis] * out;
+            need.z += e[8 + axis] * out;
+          } else if (beside) {
+            // Over an arm swung back, but behind one raised beside the head.
+            const up = exitDistance(scratch, e[4], e[5], e[6], min, max);
+            const back = exitDistance(scratch, -e[8], -e[9], -e[10], min, max);
+            if (up <= back) need.y += Math.min(up, PAIR_MAX_SHOVE);
+            else need.z -= Math.min(back, PAIR_MAX_SHOVE);
+          } else {
+            // Towards the spine from whichever shoulder this arm hangs on (hair-space X of the arm's box centre).
+            const away = e[0] * (min.x + max.x) + e[1] * (min.y + max.y) + e[2] * (min.z + max.z) -
+              2 * (e[0] * e[12] + e[1] * e[13] + e[2] * e[14]) > 0 ? -1 : 1;
+            need.x += away * Math.min(exitDistance(scratch, away * e[0], away * e[1], away * e[2], min, max), PAIR_MAX_SHOVE);
+          }
+        }
+      }
+      const push = this.push[i];
+      push.lerp(need, 1 - Math.exp(-dt * (need.lengthSq() > push.lengthSq() ? PAIR_GIVE : PAIR_SETTLE)));
+      offset.add(push);
     }
   }
 
@@ -393,4 +561,13 @@ export class HairTail {
     }
     return moved;
   }
+}
+
+/** Distance along a direction to leave a box, or 0 when the point is outside it. */
+function exitDistance(p: THREE.Vector3, dx: number, dy: number, dz: number, min: THREE.Vector3, max: THREE.Vector3): number {
+  if (p.x <= min.x || p.x >= max.x || p.y <= min.y || p.y >= max.y || p.z <= min.z || p.z >= max.z) return 0;
+  const x = dx > 0 ? (max.x - p.x) / dx : dx < 0 ? (min.x - p.x) / dx : Infinity;
+  const y = dy > 0 ? (max.y - p.y) / dy : dy < 0 ? (min.y - p.y) / dy : Infinity;
+  const z = dz > 0 ? (max.z - p.z) / dz : dz < 0 ? (min.z - p.z) / dz : Infinity;
+  return Math.min(x, y, z);
 }

@@ -17,7 +17,7 @@ function useStorageTick(gameplay: GameplayManager, inventory: InventoryManager):
   useEffect(() => gameplay.storage?.subscribe(() => tick()), [gameplay]);
 }
 
-const Tile: React.FC<{ item: InventoryItem; count: number; onClick(): void }> = ({ item, count, onClick }) => (
+export const Tile: React.FC<{ item: InventoryItem; count: number; onClick(): void }> = ({ item, count, onClick }) => (
   <button
     onClick={onClick}
     title={dataName('item', item.id, item.name)}
@@ -81,7 +81,7 @@ export const StoragePanel: React.FC<{ gameplay: GameplayManager; inventory: Inve
   );
 };
 
-const Section: React.FC<{ icon: React.ReactNode; title: string; empty: boolean; children: React.ReactNode }> = ({ icon, title, empty, children }) => (
+export const Section: React.FC<{ icon: React.ReactNode; title: string; empty: boolean; children: React.ReactNode }> = ({ icon, title, empty, children }) => (
   <div className="flex flex-col gap-1.5 mt-1">
     <div className="flex items-center gap-1.5 text-xs font-extrabold text-[#6b5638]">
       {icon}

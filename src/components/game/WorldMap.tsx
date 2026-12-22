@@ -152,6 +152,10 @@ export const WorldMap: React.FC<{ world: GameWorld; heading(): number; onClose()
         const bp = world.boat.getPosition();
         ctx.fillText('🚤', px(bp.x), py(bp.z));
       }
+      if (world.harbor.visible) {
+        const sp = world.harbor.getPosition();
+        ctx.fillText('🚢', px(sp.x), py(sp.z));
+      }
       ctx.save();
       ctx.translate(px(player.x), py(player.z));
       ctx.rotate(heading());

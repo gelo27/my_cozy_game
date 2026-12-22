@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { bakeHairTail, HAIR_TAIL_OFFSETS, HAIR_TAILS, hairIslands, HairTail, hasHairTail } from './HairTail';
+import { tuckHair, type HatFit } from './HatHair';
 
 export const hairstyles = {
   Hair6: '6 · Коротка стрижка',
@@ -16,12 +17,22 @@ export const hairstyles = {
   Hair21: '21 · Пучок (жіноча)',
   Hair22: '22 · Напівзібрана з пучком (жіноча)',
   Hair23: '23 · Високий хвіст (жіноча)',
+  Hair24: '24 · Дві коси (жіноча)',
+  Hair25: '25 · Каре з прямим чубчиком (жіноча)',
+  Hair26: '26 · Два хвостики (жіноча)',
+  Hair27: '27 · Два пучки (жіноча)',
+  Hair28: '28 · Розпатлана коротка',
+  Hair29: '29 · Їжачок із фейдом',
+  Hair30: '30 · Шторка з проділом',
+  Hair31: '31 · Кучерява з чубчиком',
 };
 
 export type Hairstyle = keyof typeof hairstyles;
 
 /** Worn by women only; every other hairstyle goes to the men. */
-export const FEMININE_HAIRSTYLES: readonly Hairstyle[] = ['Hair12', 'Hair13', 'Hair21', 'Hair22', 'Hair23'];
+export const FEMININE_HAIRSTYLES: readonly Hairstyle[] = [
+  'Hair12', 'Hair13', 'Hair21', 'Hair22', 'Hair23', 'Hair24', 'Hair25', 'Hair26', 'Hair27',
+];
 export const HAIR_OVERLAY = 'CHARACTER_HAIR_OVERLAY';
 /** Define that compiles the ponytail bend into the vertex shader; only set for geometry with a tail. */
 export const HAIR_TAIL_BEND = 'CHARACTER_HAIR_TAIL_BEND';
@@ -122,25 +133,50 @@ export function applyHairShader(material: THREE.MeshLambertMaterial, skin?: THRE
     // Ponytail bend: the Verlet chain offsets (per instance attributes or uniforms) shift vertices by tail weight.
     if (!instanced) shader.uniforms.hairTailD = { value: tail?.offsets ?? EMPTY_TAIL };
     shader.vertexShader = `#ifdef ${HAIR_TAIL_BEND}
-attribute float hairTailS;
+attribute vec4 hairTailS;
+attribute vec3 hairTailAxis;
 ${instanced ? 'attribute vec3 hairTail0;\nattribute vec3 hairTail1;\nattribute vec3 hairTail2;\nattribute vec3 hairTail3;' : 'uniform vec3 hairTailD[4];'}
 vec3 hairTailShift(float s, vec3 a, vec3 b, vec3 c) {
   float x = s * 3.0;
   return x < 1.0 ? a * x : x < 2.0 ? mix(a, b, x - 1.0) : mix(b, c, min(x - 2.0, 1.0));
+}
+// Turns a cross-section of a paired tail with the bend; shifting alone would shear it flat.
+vec3 hairTailTurn(float s, vec3 arm, vec3 axis, vec3 a, vec3 b, vec3 c) {
+  float x = s * 3.0;
+  vec3 change = mix(mix(a, b - a, clamp(x - 0.5, 0.0, 1.0)), c - b, clamp(x - 1.5, 0.0, 1.0));
+  vec3 from = normalize(axis);
+  vec3 to = normalize(axis + change);
+  vec3 turn = cross(from, to);
+  float along = dot(from, to);
+  return arm * (along - 1.0) + cross(turn, arm) + turn * (dot(turn, arm) / max(1.0 + along, 0.1));
 }
 #endif
 varying vec3 hairAxis;
 ` + (instanced ? 'attribute vec3 characterSkin;\nvarying vec3 hairSkin;\n' : '') +
       shader.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
 #ifdef ${HAIR_TAIL_BEND}
-// Below -2: front strands, which share one offset. Otherwise the chain, negated for loose hair.
-vec3 hairShift = hairTailS < -1.5
-  ? ${instanced ? 'hairTail3' : 'hairTailD[3]'} * (-2.0 - hairTailS)
-  : hairTailShift(abs(hairTailS), ${instanced ? 'hairTail0, hairTail1, hairTail2' : 'hairTailD[0], hairTailD[1], hairTailD[2]'});
-if (hairTailS < 0.0) {
+// Below -2: front strands, which share one offset. Otherwise the chain, negated for loose hair, above 2 for tails beside the head.
+float hairWeight = hairTailS.x;
+vec3 hairA = ${instanced ? 'hairTail0' : 'hairTailD[0]'};
+vec3 hairB = ${instanced ? 'hairTail1' : 'hairTailD[1]'};
+vec3 hairC = ${instanced ? 'hairTail2' : 'hairTailD[2]'};
+if (hairWeight > 1.5) {
+  // A tail beside the head moves as one piece: its whole cross-section stops at the same sideways limit.
+  float hairSide = sign(position.x);
+  hairA.x = hairSide * max(hairA.x * hairSide, 0.0);
+  hairB.x = hairSide * max(hairB.x * hairSide, 0.0);
+  hairC.x = hairSide * max(hairC.x * hairSide, 0.0);
+  hairWeight -= 2.0;
+}
+vec3 hairShift = hairWeight < -1.5
+  ? ${instanced ? 'hairTail3' : 'hairTailD[3]'} * (-2.0 - hairWeight)
+  : hairTailShift(abs(hairWeight), hairA, hairB, hairC);
+if (hairWeight < 0.0) {
   // Loose strands slide around or away from the head axis, never into the head.
   vec2 hairOut = normalize(position.xz + vec2(0.0, 1e-4));
   hairShift.xz -= hairOut * min(dot(hairShift.xz, hairOut), 0.0);
+} else if (dot(hairTailAxis, hairTailAxis) > 0.0) {
+  hairShift += hairTailTurn(hairWeight, hairTailS.yzw, hairTailAxis, hairA, hairB, hairC);
 }
 transformed += hairShift;
 #endif
@@ -196,6 +232,9 @@ type HairMesh = THREE.Mesh<THREE.BufferGeometry, THREE.MeshLambertMaterial>;
 export class CharacterHair {
   private original?: { mesh: HairMesh; shape: THREE.BufferGeometry; offset: THREE.Vector3; tint: THREE.Color };
   private shape?: THREE.BufferGeometry;
+  private hat: HatFit | null = null;
+  /** The hairstyle shaped to fit under the hat, and what it was made from. */
+  private tucked?: { shape: THREE.BufferGeometry; hat: HatFit; geometry: THREE.BufferGeometry };
   private selection: Hairstyle | null = null;
   private request = 0;
   private readonly tone = new THREE.Color(0x553326);
@@ -226,10 +265,25 @@ export class CharacterHair {
     this.update();
   }
 
+  /** Shapes the hair to fit under a hat; null lets it out again. */
+  setHat(fit: HatFit | null) {
+    this.hat = fit;
+    this.update();
+  }
+
+  /** The selected hairstyle as worn: tucked under the hat if there is one. */
+  private wornShape(): THREE.BufferGeometry | undefined {
+    const { shape, hat, tucked } = this;
+    if (tucked && tucked.shape === shape && tucked.hat === hat) return tucked.geometry;
+    tucked?.geometry.dispose();
+    this.tucked = shape && hat ? { shape, hat, geometry: tuckHair(shape, hat) } : undefined;
+    return this.tucked?.geometry ?? shape;
+  }
+
   private update() {
     if (!this.original) return;
     const { mesh, shape, offset, tint } = this.original;
-    mesh.geometry = this.shape ?? shape;
+    mesh.geometry = this.wornShape() ?? shape;
     // Only tail styles pay for the bend: it is compiled in or out with the geometry.
     const bend = hasHairTail(mesh.geometry);
     if (!!mesh.material.defines?.[HAIR_TAIL_BEND] !== bend) {

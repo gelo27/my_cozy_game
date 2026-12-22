@@ -1615,7 +1615,7 @@ test('the simulated voice sings every part in tune, clearly and without thumps',
   const { speakAirway } = await load('/src/audio/voices/physical/airway/voice.mjs'), { OUT_RATE: RATE } = await load('/src/audio/voices/physical/airway/dsp.mjs');
   const { scores, pool } = JSON.parse(readFileSync('src/audio/voices/npcSongScores.json', 'utf8'));
   const boy = airwaySinger(characterVoice(1), {}), girl = airwaySinger(characterVoice(2), {});
-  assert.ok(girl.character.pitch > boy.character.pitch + 8);
+  assert.ok(girl.character.pitch > boy.character.pitch + 6);
   const take = (plan, { character: c }) => ({ plan, timbre: 1.24 * c.resonance, basePitch: 278 * 2 ** (c.pitch / 12), oqBase: c.oqBase, bass: 0 });
 
   for (const id of ['uk_axel', 'uk_ieva', 'uk_tin']) {

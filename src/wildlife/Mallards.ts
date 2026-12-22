@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { coastRadius } from '../world/IslandGenerator';
 import { riverWorld } from '../world/rivers/RiverWorld';
 import { isIceTile } from '../terrain/types/TerrainTypes';
-import { mallardGeometry } from './AnimalGeometry';
+import { animalModel } from './AnimalModels';
 import { createAnimalMaterial } from './AnimalMaterial';
 import { Species, turnToward, type Agent, type SpeciesTuning, type WildContext } from './Species';
 import { mallardAlarm, mallardCall } from '../audio/MallardSynth';
@@ -29,7 +29,8 @@ export class Mallards extends Species {
   private courseTimer = 0;
 
   constructor(parent: THREE.Group, tune: SpeciesTuning) {
-    super('mallards', tune, mallardGeometry(), createAnimalMaterial('mallard', .65), parent);
+    super('mallards', tune, animalModel('mallard', 0), createAnimalMaterial('mallard', .65, { flat: false, doubleSide: true }), parent,
+      () => animalModel('mallard', 1));
   }
 
   private clearWater(ctx: WildContext, x: number, z: number, level: number) {

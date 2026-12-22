@@ -4,6 +4,14 @@ export const CHARACTER_CLOTHING = [
   { id: 'sport', label: 'Спортивний' },
   { id: 'plaid', label: 'Джинси й картата сорочка' },
   { id: 'parick', label: 'Рожевий із квітами' },
+  { id: 'farmer', label: 'Фермерський комбінезон' },
+  { id: 'lumberjack', label: 'Лісоруб' },
+  { id: 'miner', label: 'Шахтар' },
+  { id: 'sailor', label: 'Моряк' },
+  { id: 'streetwear', label: 'Стрітвеар' },
+  { id: 'pajamas', label: 'Піжама' },
+  { id: 'chef', label: 'Кухар' },
+  { id: 'builder', label: 'Будівельник' },
 ] as const;
 
 export type CharacterClothingId = typeof CHARACTER_CLOTHING[number]['id'];

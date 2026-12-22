@@ -100,6 +100,9 @@ export class Precipitation {
         uFakeLightHeadlightDir: nightLightUniforms.uFakeLightHeadlightDir,
         uFakeLightHeadlightArea: nightLightUniforms.uFakeLightHeadlightArea,
         uFakeLightHeadlightMask: nightLightUniforms.uFakeLightHeadlightMask,
+        uFakeLightSpotSlot: nightLightUniforms.uFakeLightSpotSlot,
+        uFakeLightSpotDir: nightLightUniforms.uFakeLightSpotDir,
+        uFakeLightSpotArea: nightLightUniforms.uFakeLightSpotArea,
       },
       vertexShader: `
         attribute vec3 offset;

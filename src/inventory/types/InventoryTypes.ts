@@ -1,3 +1,4 @@
+import { FLOWER_SPECIES, speciesItem } from '../../world/FlowerSpecies';
 import type { CropType } from '../../farming/types/FarmingTypes';
 
 export type InventoryCategory = 'tools' | 'seeds' | 'crops' | 'food' | 'materials' | 'all';
@@ -254,6 +255,17 @@ export const DEFAULT_INVENTORY_ITEMS: InventoryItem[] = [
     isEquippable: true,
     sellPrice: 2,
   },
+  ...flower('dandelion_leaf', '#4f8a2a', 'Кульбаба, що ще не зацвіла.', 0),
+  ...flower('dandelion', '#f2c21a', 'Квітуча кульбаба з луки.', 0),
+  ...flower('calla', '#ece8dc', 'Біла кала.', 10),
+  ...flower('daisy', '#f4f1e6', 'Біла ромашка.', 10),
+  ...flower('pansy', '#7a35b8', 'Фіолетово-жовті братки.', 10),
+  ...flower('morning_glory', '#4b46c8', 'Синя іпомея на кілочку.', 10),
+  ...flower('carnation', '#d8487c', 'Рожева гвоздика.', 10),
+  ...flower('lily', '#e8791c', 'Помаранчева лілія в цятку.', 10),
+  ...flower('rose', '#c01820', 'Червона троянда.', 10),
+  ...flower('hyacinth', '#5a48c0', 'Запашний фіолетовий гіацинт.', 10),
+  ...flower('cranesbill', '#9a5ad0', 'Фіолетовий журавець.', 10),
   {
     id: 'pine_cone',
     name: 'Соснова шишка',
@@ -570,6 +582,14 @@ export const DEFAULT_INVENTORY_ITEMS: InventoryItem[] = [
   },
 ];
 
+/** A flower of FLOWER_SPECIES, planted like the tulips. */
+function flower(species: string, color: string, description: string, count: number): InventoryItem[] {
+  return [{
+    id: speciesItem(species), name: FLOWER_SPECIES.find((s) => s.id === species)!.name, category: 'seeds', count, maxStack: 99, iconName: 'Flower2', color,
+    description: `${description} Візьміть у руки й посадіть будь-де на відкритій землі.`, isEquippable: true, sellPrice: 2,
+  }];
+}
+
 function fish(id: string, name: string, color: string, description: string, sellPrice: number): InventoryItem[] {
   return [{ id, name, category: 'food', count: 0, maxStack: 99, iconName: 'Fish', color, description, isEquippable: false, sellPrice }];
 }
@@ -615,6 +635,7 @@ export function getItemEmoji(item?: InventoryItem | null): string {
   if (item.id === 'apple_sapling') return '🌱';
   if (item.id === 'apple') return '🍎';
   if (item.id.startsWith('tulip_')) return '🌷';
+  if (item.id.startsWith('flower_')) return '🌼';
   if (item.id === 'acorn') return '🌰';
   if (item.id === 'pine_cone') return '🌲';
   if (item.id === 'bush_sapling' || item.id === 'decorative_bush') return '🌿';

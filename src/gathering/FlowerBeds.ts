@@ -5,15 +5,12 @@ import type RAPIER from '@dimforge/rapier3d-compat';
 import type { PhysicsWorld } from '../physics/PhysicsWorld';
 import type { ParticleManager } from '../particles/ParticleManager';
 import type { BushSway } from '../world/BushSway';
-import { FLOWER_MATERIAL, loadFlowerModels, tulipColorOfYaw, tulipYawFor } from '../world/FlowerModels';
+import { FLOWER_MATERIAL, loadFlowerModels, loadFlowerSpecies, tulipColorOfYaw, tulipYawFor } from '../world/FlowerModels';
+import { TULIP_TYPE, WILD_FLOWER_TYPE, flowerItemOf, isFlowerType, type FlowerPlanting } from '../world/FlowerSpecies';
 import { worldSettings } from '../world/WorldSettings';
 import { riverWorld } from '../world/rivers/RiverWorld';
 import { COLLISION_GROUPS } from '../config/constants';
 import { audioEngine } from '../audio/AudioEngine';
-
-/** Inventory items: one per tulip colour, in the shader's colour order (purple, white, yellow, red). */
-export const TULIP_ITEM_IDS = ['tulip_purple', 'tulip_white', 'tulip_yellow', 'tulip_red'] as const;
-export const tulipItemIndex = (id: string | null): number => (id ? (TULIP_ITEM_IDS as readonly string[]).indexOf(id) : -1);
 
 /** Two clumps keep at least this much room between them (m). */
 const PLANT_GAP = 0.55;
@@ -23,15 +20,16 @@ const PICK_REACH = 1.4;
 export type FlowerPlantCheck = 'ok' | 'tooClose' | 'badGround' | 'tooFar';
 
 /**
- * Tulip clumps the player picks by hand (E) and plants again from the hotbar.
+ * Flowers the player picks by hand (E) and plants again from the hotbar: tulip clumps and the
+ * single plants of FLOWER_SPECIES.
  *
- * The clumps stay ordinary 'flowers' props (one instanced draw per cell, saved with the props), so
- * planting or picking one costs one instance slot and nothing per frame. A clump's petal colour is
+ * They stay ordinary flower props (one instanced draw per cell and type, saved with the props), so
+ * planting or picking one costs one instance slot and nothing per frame. A tulip clump's colour is
  * the quarter turn of its yaw (the shader reads it from the instance matrix): digging one reads its
  * yaw, planting turns the new clump into the quarter of the colour in hand, so it goes exactly where
  * the crosshair is, with no per-instance colour buffer.
  *
- * Planting goes through the crosshair (GroundAim, on whenever tulips are in hand).
+ * Planting goes through the crosshair (GroundAim, on whenever flowers are in hand).
  */
 export class FlowerBeds {
   /** Same rule as the apple trees: fields, paths, caves (wired by the engine). */
@@ -43,7 +41,9 @@ export class FlowerBeds {
   private ghostCheck: FlowerPlantCheck = 'badGround';
   private ghostYaw = Math.random() * Math.PI * 2;
   private ghostScale = 0.9 + Math.random() * 0.3;
-  private ghostColor = -1;
+  private planting: FlowerPlanting | null = null;
+  /** Models the ghost can wear, per prop type. */
+  private readonly models = new Map<string, THREE.BufferGeometry>();
   private ghostKey = '';
   private static readonly _m = new THREE.Matrix4();
   private static readonly _q = new THREE.Quaternion();
@@ -59,10 +59,13 @@ export class FlowerBeds {
     private readonly particles: ParticleManager | null,
     private readonly sway: BushSway | null,
   ) {
-    void loadFlowerModels().then((clump) => {
-      if (!clump) return;
-      const ghost = new THREE.InstancedMesh(clump, FLOWER_MATERIAL, 1);
-      ghost.name = 'TulipGhost';
+    void Promise.all([loadFlowerModels(), loadFlowerSpecies()]).then(([clump, plants]) => {
+      if (clump) this.models.set(TULIP_TYPE, clump);
+      plants?.forEach((plant, type) => this.models.set(type, plant));
+      const first = [...this.models.values()][0];
+      if (!first) return;
+      const ghost = new THREE.InstancedMesh(first, FLOWER_MATERIAL, 1);
+      ghost.name = 'FlowerGhost';
       ghost.visible = false;
       ghost.frustumCulled = false;
       ghost.renderOrder = 5;
@@ -87,15 +90,20 @@ export class FlowerBeds {
         bestScore = score;
         best = p;
       }
-    }, 'flowers');
+    }, WILD_FLOWER_TYPE);
     return best;
+  }
+
+  /** The inventory item a flower gives. */
+  public itemOf(p: PropInstance): string {
+    return flowerItemOf(p.type, tulipColorOfYaw(p.rotationY));
   }
 
   /** Pulls the clump out; returns the inventory item it gives (null if it's gone already). */
   public pick(id: number, feedback = true): string | null {
     const p = this.props.get(id);
-    if (!p || p.type !== 'flowers') return null;
-    const color = tulipColorOfYaw(p.rotationY);
+    if (!p || !isFlowerType(p.type)) return null;
+    const item = this.itemOf(p);
     this.sway?.forget(id);
     this.props.remove(id);
     if (feedback) {
@@ -103,19 +111,19 @@ export class FlowerBeds {
       this.particles?.emitDirtClods(at.setY(at.y + 0.1), 6);
       audioEngine.at(at).playPlantSeed();
     }
-    return TULIP_ITEM_IDS[color];
+    return item;
   }
 
   // ------------------------------------------------------------------ planting
 
   /**
-   * Puts the ghost clump (a real one, in the colour in hand) where the crosshair meets the ground
+   * Puts the ghost (a real plant, of the kind in hand) where the crosshair meets the ground
    * and checks the spot; red when it can't go there.
    */
-  public updateGhost(playerPos: THREE.Vector3, color: number, aim: { point: THREE.Vector3; inReach: boolean }): FlowerPlantCheck {
-    if (color !== this.ghostColor) {
-      this.ghostColor = color;
-      this.ghostYaw = tulipYawFor(color);
+  public updateGhost(playerPos: THREE.Vector3, planting: FlowerPlanting, aim: { point: THREE.Vector3; inReach: boolean }): FlowerPlantCheck {
+    if (planting !== this.planting) {
+      this.planting = planting;
+      this.ghostYaw = FlowerBeds.yawFor(planting);
     }
     const x = aim.point.x, z = aim.point.z;
     // The full check (props around, a physics probe) only when the spot moved 5 cm, something was
@@ -128,8 +136,10 @@ export class FlowerBeds {
     }
     const check: FlowerPlantCheck = aim.inReach ? this.ghostCheck : 'tooFar';
     const g = this.ghost;
-    if (g) {
-      g.visible = true;
+    const model = this.models.get(planting.type);
+    if (g) g.visible = !!model;
+    if (g && model) {
+      g.geometry = model;
       g.material = check === 'ok' ? FLOWER_MATERIAL : this.ghostBad;
       FlowerBeds._q.setFromAxisAngle(FlowerBeds._up, this.ghostYaw);
       FlowerBeds._m.compose(this.ghostPos, FlowerBeds._q, FlowerBeds._s.setScalar(this.ghostScale));
@@ -137,6 +147,11 @@ export class FlowerBeds {
       g.instanceMatrix.needsUpdate = true;
     }
     return check;
+  }
+
+  /** A tulip clump's yaw carries its colour; the others turn any way. */
+  private static yawFor(planting: FlowerPlanting): number {
+    return planting.color >= 0 ? tulipYawFor(planting.color) : Math.random() * Math.PI * 2;
   }
 
   /** Where the ghost clump stands (valid after updateGhost). */
@@ -150,11 +165,11 @@ export class FlowerBeds {
 
   /** Plants a clump at the ghost (after updateGhost said 'ok'). */
   public plantAtGhost(): boolean {
-    if (this.ghostCheck !== 'ok' || this.ghostColor < 0) return false;
+    if (this.ghostCheck !== 'ok' || !this.planting) return false;
     const { x, z } = this.ghostPos;
-    const id = this.props.add('flowers', x, z, this.ghostYaw, this.ghostScale);
+    const id = this.props.add(this.planting.type, x, z, this.ghostYaw, this.ghostScale);
     if (id === null) return false;
-    this.ghostYaw = tulipYawFor(this.ghostColor);
+    this.ghostYaw = FlowerBeds.yawFor(this.planting);
     this.ghostScale = 0.9 + Math.random() * 0.3;
     this.ghostKey = '';
     this.particles?.emitDirtClods(this.ghostPos.clone().setY(this.ghostPos.y + 0.1), 8);
@@ -170,7 +185,7 @@ export class FlowerBeds {
     let close = false;
     this.props.forEachNear(x, z, PLANT_GAP + 1, (p) => {
       if (close) return;
-      const gap = p.type === 'flowers' ? PLANT_GAP : p.type === 'rock_small' ? 0.5 * p.scale : 0;
+      const gap = isFlowerType(p.type) ? PLANT_GAP : p.type === 'rock_small' ? 0.5 * p.scale : 0;
       if (gap > 0 && (p.position.x - x) ** 2 + (p.position.z - z) ** 2 < gap * gap) close = true;
     });
     if (close) return 'tooClose';

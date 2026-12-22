@@ -5,8 +5,10 @@ import { withVertexLightingQuality } from './VertexLightingQuality';
 import { injectWaterline } from '../scene/WaterDetails';
 import { fieldCropTime } from '../farming/WheatModel';
 import { injectPickGlow } from './PickGlow';
+import { FLOWER_SPECIES, speciesType } from './FlowerSpecies';
 
 const FLOWERS_URL = `${import.meta.env.BASE_URL}models/flowers.glb`;
+const SPECIES_URL = `${import.meta.env.BASE_URL}models/flower_species.glb`;
 
 /** Petal colours (sRGB): purple, cream white, golden yellow, red. Each clump takes one. */
 const TULIP_COLORS = [0x9a2ec4, 0xf4e4dc, 0xf6b51e, 0xe0391d];
@@ -147,6 +149,53 @@ export function loadFlowerModels(): Promise<THREE.BufferGeometry | null> {
       return null;
     });
   return loading;
+}
+
+let loadingSpecies: Promise<Map<string, THREE.BufferGeometry> | null> | null = null;
+
+/**
+ * Loads flower_species.glb once: one plant per prop type, ready for FLOWER_MATERIAL (null if it
+ * fails: the procedural flowers stay).
+ */
+export function loadFlowerSpecies(): Promise<Map<string, THREE.BufferGeometry> | null> {
+  return loadingSpecies ??= new GLTFLoader()
+    .loadAsync(SPECIES_URL)
+    .then((gltf) => {
+      const plants = new Map<string, THREE.BufferGeometry>();
+      for (const { id, size } of FLOWER_SPECIES) {
+        const mesh = gltf.scene.getObjectByName(id) as THREE.Mesh | undefined;
+        if (!mesh?.isMesh) throw new Error(`flower_species.glb has no "${id}" mesh`);
+        plants.set(speciesType(id), buildPlant(mesh.geometry, size));
+      }
+      gltf.scene.traverse((o) => (o as THREE.Mesh).geometry?.dispose());
+      return plants;
+    })
+    .catch((err) => {
+      console.warn('[Flowers] flower_species.glb failed to load, keeping the procedural flowers', err);
+      return null;
+    });
+}
+
+/** The same attributes as the tulip clump (all colours painted: no tinted petals), so both share one program. */
+function buildPlant(src: THREE.BufferGeometry, size: number): THREE.BufferGeometry {
+  const floats = (name: string): THREE.BufferAttribute => {
+    const from = src.getAttribute(name);
+    const out = new Float32Array(from.count * 3);
+    for (let i = 0; i < from.count; i++) {
+      out[i * 3] = from.getX(i);
+      out[i * 3 + 1] = from.getY(i);
+      out[i * 3 + 2] = from.getZ(i);
+    }
+    return new THREE.BufferAttribute(out, 3);
+  };
+  const g = new THREE.BufferGeometry();
+  for (const name of ['position', 'normal', 'color']) g.setAttribute(name, floats(name));
+  g.scale(size, size, size);
+  g.setAttribute('aTulip', new THREE.BufferAttribute(new Float32Array(src.getAttribute('position').count * 2), 2));
+  g.setIndex(new THREE.BufferAttribute(new Uint16Array(src.index!.array), 1));
+  g.addGroup(0, src.index!.count, 0);
+  g.computeBoundingSphere();
+  return g;
 }
 
 /** Red-ish vertices are petals (tinted per clump); green stems, leaves and the yellow centre keep their colour. */

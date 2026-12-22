@@ -98,6 +98,11 @@ export const nightLightUniforms = {
   /** Moving beams use a world-space XZ bound instead of rewriting the static light grid. */
   uFakeLightHeadlightArea: { value: new THREE.Vector4() },
   uFakeLightHeadlightMask: { value: 0 },
+  /** The searchlight (one narrow, long beam with its own direction): its slot, or -1. */
+  uFakeLightSpotSlot: { value: -1 },
+  uFakeLightSpotDir: { value: new THREE.Vector3() },
+  /** World XZ bound of the searchlight's cone; pixels outside it skip the slot. */
+  uFakeLightSpotArea: { value: new THREE.Vector4() },
   /** Room box of each light in WORLD space: xyz = min, w = 1 when the light has a box. */
   uFakeLightBoxMin: { value: Array.from({ length: MAX_FAKE_LIGHTS }, () => new THREE.Vector4()) },
   uFakeLightBoxMax: { value: Array.from({ length: MAX_FAKE_LIGHTS }, () => new THREE.Vector3()) },
@@ -123,6 +128,8 @@ export const FAKE_LIGHT_MASK_GLSL = `
       uniform int uFakeLightAlways;
       uniform vec4 uFakeLightHeadlightArea;
       uniform int uFakeLightHeadlightMask;
+      uniform int uFakeLightSpotSlot;
+      uniform vec4 uFakeLightSpotArea;
       uint fakeLightMask(vec3 wp) {
         vec2 g = (wp.xz - ${FAKE_GRID_MIN.toFixed(1)}) * ${(1 / FAKE_GRID_CELL).toFixed(4)};
         if (g.x < 0.0 || g.y < 0.0 || g.x >= ${FAKE_GRID_N.toFixed(1)} || g.y >= ${FAKE_GRID_N.toFixed(1)}) return 0xFFFFFFFFu;
@@ -133,13 +140,29 @@ export const FAKE_LIGHT_MASK_GLSL = `
           if (all(greaterThanEqual(wp.xz, uFakeLightHeadlightArea.xy)) &&
               all(lessThanEqual(wp.xz, uFakeLightHeadlightArea.zw))) mask |= uint(uFakeLightHeadlightMask);
         }
+        if (uFakeLightSpotSlot >= 0) {
+          uint spot = 1u << uint(uFakeLightSpotSlot);
+          mask &= ~spot;
+          if (all(greaterThanEqual(wp.xz, uFakeLightSpotArea.xy)) &&
+              all(lessThanEqual(wp.xz, uFakeLightSpotArea.zw))) mask |= spot;
+        }
         return mask;
       }`;
 
+/** Searchlight cone: dark past the outer angle (about 19 degrees), full inside the inner one (9). */
+const SPOT_COS_OUTER = 0.945;
+const SPOT_COS_INNER = 0.988;
+
+/** Needs FAKE_LIGHT_MASK_GLSL before it (it declares the searchlight's slot). */
 export const FAKE_HEADLIGHT_GLSL = `
       uniform int uFakeLightHeadlightStart;
       uniform vec3 uFakeLightHeadlightDir;
+      uniform vec3 uFakeLightSpotDir;
       float fakeHeadlightCone(int slot, vec3 toLight, float distanceSq) {
+        if (slot == uFakeLightSpotSlot) {
+          float along = dot(-toLight * inversesqrt(max(distanceSq, 1e-4)), uFakeLightSpotDir);
+          return smoothstep(${SPOT_COS_OUTER.toFixed(3)}, ${SPOT_COS_INNER.toFixed(3)}, along);
+        }
         if (slot < uFakeLightHeadlightStart) return 1.0;
         float alignment = dot(-toLight * inversesqrt(max(distanceSq, 1e-4)), uFakeLightHeadlightDir);
         return smoothstep(0.82, 0.96, alignment);
@@ -470,11 +493,28 @@ export interface MovingHeadlights {
   strength: number;
 }
 
+/** One far-reaching beam (the cargo ship's searchlight), independent of the headlights. */
+export interface MovingSearchlight {
+  origin: THREE.Vector3;
+  /** World space, unit length. */
+  direction: THREE.Vector3;
+  strength: number;
+}
+
 const LAMP_COLOR = new THREE.Color(1.0, 0.72, 0.38).multiplyScalar(1.7);
 const FIRE_COLOR = new THREE.Color(1.0, 0.48, 0.18).multiplyScalar(2.1);
 const PLAYER_COLOR = new THREE.Color(1.0, 0.78, 0.55).multiplyScalar(0.45);
 const HEADLIGHT_COLOR = new THREE.Color(1.0, 0.86, 0.65).multiplyScalar(1.8);
 const HEADLIGHT_RANGE = 14;
+const SEARCHLIGHT_COLOR = new THREE.Color(1.0, 0.88, 0.66).multiplyScalar(4.5);
+const SEARCHLIGHT_RANGE = 40;
+/** The searchlight fades out between these distances from the camera, then gives its slot back. */
+const SEARCHLIGHT_FADE = 75;
+const SEARCHLIGHT_NEAR = 100;
+const SPOT_HALF_ANGLE = Math.acos(SPOT_COS_OUTER);
+/** How far a cone of unit length reaches along an axis whose cosine with the beam is `c`. */
+const coneReach = (c: number): number =>
+  Math.max(0, Math.cos(Math.max(0, Math.acos(THREE.MathUtils.clamp(c, -1, 1)) - SPOT_HALF_ANGLE)));
 const MAX_HALOS = 96;
 const MAX_GARLAND_LIGHTS = isMobileDevice() ? 3 : 6;
 const MAX_GARLAND_LIGHTS_PER_GROUP = isMobileDevice() ? 2 : 4;
@@ -684,7 +724,8 @@ export class NightLighting {
    * Call after the camera has moved for this frame (light positions are sent in its view space).
    */
   public update(dt: number, camera: THREE.Camera, playerPos: THREE.Vector3 | null, interiors: InteriorLighting,
-    flash: FireworkFlash | null = null, headlights: MovingHeadlights | null = null): void {
+    flash: FireworkFlash | null = null, headlights: MovingHeadlights | null = null,
+    searchlight: MovingSearchlight | null = null): void {
     this.time += dt;
     const night = Math.max(this.weather.nightFactor, this.forcedDark);
 
@@ -733,6 +774,7 @@ export class NightLighting {
     const u = nightLightUniforms;
     u.uFakeLightHeadlightStart.value = MAX_FAKE_LIGHTS;
     u.uFakeLightHeadlightMask.value = 0;
+    u.uFakeLightSpotSlot.value = -1;
     groundLightUniforms.uGroundLightNight.value = night < 0.02 ? 0 : night;
     if (!flash && night < 0.02 && this.daySources.size === 0 && !this.slots.some((slot) => slot.dayWeight > 0)) {
       u.uFakeLightCount.value = 0;
@@ -748,7 +790,9 @@ export class NightLighting {
     const activeHeadlights = headlights && headlights.origins[0].distanceToSquared(cameraPos) < 48 * 48
       ? headlights : null;
     const reservedHeadlights = activeHeadlights ? activeHeadlights.origins.length : 0;
-    const maxFromProps = MAX_FAKE_LIGHTS - (playerPos ? 1 : 0) - reservedHeadlights;
+    const spotDistance = searchlight ? searchlight.origin.distanceTo(cameraPos) : Infinity;
+    const spot = spotDistance < SEARCHLIGHT_NEAR ? searchlight : null;
+    const maxFromProps = MAX_FAKE_LIGHTS - (playerPos ? 1 : 0) - reservedHeadlights - (spot ? 1 : 0);
 
     // Wanted: the nearest sources whose light sphere touches the view frustum (lights behind the
     // camera would waste a slot), a few times per second
@@ -860,6 +904,22 @@ export class NightLighting {
       u.uFakeLightColor.value[n].copy(PLAYER_COLOR).multiplyScalar(night);
       u.uFakeLightBoxMin.value[n].w = 0;
       always |= 1 << n;
+      n++;
+    }
+    if (spot) {
+      const { origin, direction } = spot;
+      const reach = SEARCHLIGHT_RANGE * 1.2; // Precipitation sees a slightly wider pool.
+      u.uFakeLightSpotSlot.value = n;
+      u.uFakeLightSpotDir.value.copy(direction).transformDirection(view);
+      u.uFakeLightSpotArea.value.set(
+        origin.x - reach * coneReach(-direction.x), origin.z - reach * coneReach(-direction.z),
+        origin.x + reach * coneReach(direction.x), origin.z + reach * coneReach(direction.z),
+      );
+      v.copy(origin).applyMatrix4(view);
+      u.uFakeLightPos.value[n].set(v.x, v.y, v.z, SEARCHLIGHT_RANGE);
+      u.uFakeLightColor.value[n].copy(SEARCHLIGHT_COLOR)
+        .multiplyScalar(spot.strength * (1 - THREE.MathUtils.smoothstep(spotDistance, SEARCHLIGHT_FADE, SEARCHLIGHT_NEAR)));
+      u.uFakeLightBoxMin.value[n].w = 0;
       n++;
     }
     if (activeHeadlights) {

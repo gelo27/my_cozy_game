@@ -34,7 +34,7 @@ export function residentAppearance(seed: number, feminine = false): CharacterApp
     // Men and women alternate in the roster, so step once per pair; the stride must share no
     // factor with either list length. Otherwise some styles never appear.
     hair: styles[((i >> 1) * 7 + 2) % styles.length],
-    // The extra shift keeps a hairstyle from always getting the same color: both lists hold 8.
+    // The extra shift keeps a hairstyle from always getting the same few colors when the list lengths share a factor.
     hairColor: HAIR_COLORS[(i * 5 + 3 + (i >> 4)) % HAIR_COLORS.length],
     lashes: feminine,
   };

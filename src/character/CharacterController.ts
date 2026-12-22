@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { seedTreeType } from '../gathering/TreeNursery';
+import { flowerPlanting } from '../world/FlowerSpecies';
 import type { GroundAim, GroundAimHit } from '../gathering/GroundAim';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { PhysicsWorld } from '../physics/PhysicsWorld';
@@ -663,10 +664,10 @@ export class CharacterController {
       const cameraPosition = camera.getPosition();
       const cameraWorldDirection = camera.getWorldDirection();
 
-      // The shovel or tulips in hand: aimed at the ground at once (crosshair, closer camera), like the
+      // The shovel or flowers in hand: aimed at the ground at once (crosshair, closer camera), like the
       // slingshot with RMB (the state checks use last frame's, the abilities that set them run below)
       const held = this.equippedInventoryItem;
-      const groundTool = held === 'shovel' || held === 'dynamite' || !!held?.startsWith('tulip_') || !!seedTreeType(held);
+      const groundTool = held === 'shovel' || held === 'dynamite' || !!flowerPlanting(held) || !!seedTreeType(held);
       const isGroundAiming = groundTool && !this.telemetry.isSwimming && !this.telemetry.isClimbing
         && !this.carryAbility?.isHolding && !this.buildAbility?.isBuildModeActive && !this.stunTimer;
       let groundAim: GroundAimHit | null = null;

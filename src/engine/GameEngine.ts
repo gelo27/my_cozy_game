@@ -7,12 +7,11 @@ import { CharacterController } from '../character/CharacterController';
 import { CharacterModel } from '../character/CharacterModel';
 import { setHairSheen } from '../character/CharacterHair';
 import { setHairWind } from '../character/HairTail';
-import { loadWheatModel } from '../farming/WheatModel';
 import { loadFishModels } from '../entities/FishModels';
 import { loadCropModels } from '../farming/CropModels';
 import { loadCropBillboards } from '../farming/CropBillboards';
-import { loadFlowerBillboard } from '../world/FlowerBillboards';
-import { loadFlowerModels } from '../world/FlowerModels';
+import { loadFlowerBillboard, loadFlowerSpeciesBillboards } from '../world/FlowerBillboards';
+import { loadFlowerModels, loadFlowerSpecies } from '../world/FlowerModels';
 import { FIELD_CELLS } from '../farming/FieldManager';
 import { hitchLog } from './HitchLog';
 import { onUserSettingsChange, userSettings } from '../config/userSettings';
@@ -136,6 +135,8 @@ import { disposeVehicleAsset, loadVehicleAsset } from '../vehicle/VehicleAsset';
 import { MopedController } from '../vehicle/MopedController';
 import { disposeMopedAsset, loadMopedAsset } from '../vehicle/MopedAsset';
 import { BoatController } from '../vehicle/BoatController';
+import { CargoHarbor } from '../vehicle/CargoHarbor';
+import { disposeCargoShipAsset, loadCargoShipAsset } from '../vehicle/CargoShipModel';
 import { BulldozerController } from '../vehicle/BulldozerController';
 import { createBulldozerClearing } from '../vehicle/BulldozerClearing';
 import { getIslandSites } from '../world/IslandSites';
@@ -278,6 +279,7 @@ export interface GameWorld {
   vehicle: VehicleController;
   moped: MopedController;
   boat: BoatController;
+  harbor: CargoHarbor;
   bulldozer: BulldozerController;
   wildlife: WildlifeSystem;
   shadows: StaticShadows;
@@ -560,6 +562,7 @@ export class GameEngine {
     this.vehicleResource?.dispose();
     this.vehicleResource = null;
     this.world?.moped.model.dispose();
+    this.world?.harbor.dispose();
     this.world?.bulldozer.dispose();
     this.world?.props.disposeGeneratedRocks();
     this.world?.debugRenderer.dispose();
@@ -928,7 +931,7 @@ export class GameEngine {
       orchard.onItems = (items) => giveResources(items);
       orchard.isBlocked = (x, z) => !!exploration?.inCave || !!farmingManager.fields.nearest(x, z, 0.9);
       character.gatheringAbility.orchard = orchard;
-      // Tulips: picked by hand (E), planted again from the hotbar (same ground rules as the saplings)
+      // Flowers: picked by hand (E), planted again from the hotbar (same ground rules as the saplings)
       const flowerBeds = new FlowerBeds(scene, props, terrain, physics, particleManager, flowerSway);
       flowerBeds.isBlocked = orchard.isBlocked;
       character.gatheringAbility.flowers = flowerBeds;
@@ -936,15 +939,17 @@ export class GameEngine {
       const nursery = new TreeNursery(scene, props, terrain, physics, particleManager);
       nursery.isBlocked = orchard.isBlocked;
       character.gatheringAbility.nursery = nursery;
-      // RMB with the shovel / tulips: aim at the ground with the crosshair, like the slingshot
+      // RMB with the shovel / flowers: aim at the ground with the crosshair, like the slingshot
       character.groundAim = new GroundAim(terrain);
 
-      const [vehicleAsset, mopedAsset] = await Promise.all([
+      const [vehicleAsset, mopedAsset, shipAsset] = await Promise.all([
         loadVehicleAsset(this.initAbortController.signal), loadMopedAsset(this.initAbortController.signal),
+        loadCargoShipAsset(this.initAbortController.signal),
       ]);
       if (this.isDisposed) {
         disposeVehicleAsset(vehicleAsset);
         disposeMopedAsset(mopedAsset);
+        disposeCargoShipAsset(shipAsset);
         return;
       }
       const vehicle = new VehicleController(physics, scene, vehicleAsset, new THREE.Vector3(7, 1.2, 2), -Math.PI / 2);
@@ -990,6 +995,7 @@ export class GameEngine {
         gameplay.workers?.fastForward(seconds);
         orchard.fastForward(seconds);
         nursery.fastForward(seconds);
+        gameplay.harbor?.fastForward(seconds);
       };
       gameplay.onWake = () => this.scheduleAutosave();
       gameplay.onFaint = () => this.respawnPlayer();
@@ -1064,6 +1070,8 @@ export class GameEngine {
       const boat = new BoatController(physics, scene, terrain, boatSpawn, lighthouse.yaw);
       water.setBoatHull(boat.model.hull);
       boat.shoreReturn.copy(shore);
+      const harbor = new CargoHarbor(scene, physics, terrain, bridges, shipAsset);
+      gameplay.attachHarbor(harbor);
       const wildlife = new WildlifeSystem(scene, terrain, props, weather);
       const shadows = new StaticShadows(terrain, props, forest, rocks, propTrees, buildingManager, bridges);
       shadows.orchard = orchard;
@@ -1137,6 +1145,7 @@ export class GameEngine {
         vehicle,
         moped,
         boat,
+        harbor,
         bulldozer,
         wildlife,
         shadows,
@@ -1176,6 +1185,7 @@ export class GameEngine {
           callbacks.onLog('info', 'Завантажено стандартний світ.');
         } else {
           props.populateDefault();
+          harbor.deserialize();
           exploration.clearSiteProps();
           gameplay.pets.spawnDefaults(SPAWN_POSITION);
         }
@@ -1224,10 +1234,11 @@ export class GameEngine {
   private async prewarmShaders(): Promise<void> {
     const t0 = performance.now();
     try {
-      // The player / NPC model and the wheat load asynchronously: wait for them (capped) so their
+      // The player / NPC model and the crops load asynchronously: wait for them (capped) so their
       // shaders are compiled here too instead of hitching the first frames of play
-      const assets = Promise.allSettled([CharacterModel.preload(), loadWheatModel(), loadCropModels(),
-        loadCropBillboards(), loadFlowerModels(), loadFlowerBillboard(), loadTreeModels(), loadAppleModels()]);
+      const assets = Promise.allSettled([CharacterModel.preload(), loadCropModels(),
+        loadCropBillboards(), loadFlowerModels(), loadFlowerBillboard(),
+        loadFlowerSpecies(), loadFlowerSpeciesBillboards(), loadTreeModels(), loadAppleModels()]);
       await Promise.race([assets, new Promise((r) => setTimeout(r, 6000))]);
       if (this.isDisposed) return;
       await this.showLoadingStage('shaders');
@@ -1285,6 +1296,7 @@ export class GameEngine {
   // Loop state
   private readonly clock = new THREE.Clock(false);
   private frameCount = 0;
+  private readonly shipFrame = { night: 0, player: new THREE.Vector3(), boat: new THREE.Vector3(), camera: new THREE.Vector3() };
   private worldWorkFrame = 0;
   private lastFpsUpdate = 0;
   private autosaveTimer = 60;
@@ -1405,6 +1417,12 @@ export class GameEngine {
     }
 
     hitchLog.mark(1);
+    const shipFrame = this.shipFrame;
+    shipFrame.night = w.weather.nightFactor;
+    shipFrame.player.copy(character.getPosition());
+    w.boat.getPosition(shipFrame.boat);
+    shipFrame.camera.copy(this.camera.camera.position);
+    w.harbor.update(dt, shipFrame);
     const pStart = performance.now();
     if (dt > 0) physics.step(dt, this.stepWorldPhysics);
     const stepTime = performance.now() - pStart;
@@ -1543,7 +1561,8 @@ export class GameEngine {
     const carLights = vehicle.model.updateHeadlights(truckDriving ? beamNight : 0);
     const mopedLight = moped.model.updateHeadlight(mopedDriving ? beamNight : 0);
     const headlights = carLights ?? mopedLight;
-    w.nightLighting.update(dt, tpCamera.camera, lightingPlayerPos, w.interiors, fireworkFlash, headlights);
+    w.nightLighting.update(dt, tpCamera.camera, lightingPlayerPos, w.interiors, fireworkFlash, headlights,
+      w.harbor.updateSearchlight(beamNight));
     this.updateBuildingNightLight(w);
     farmingManager.rainIntensity = w.weather.rainIntensity;
     farmingManager.meltWet = w.weather.melting && !w.exploration.inCave;

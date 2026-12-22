@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { TerrainSystem } from '../world/TerrainSystem';
+import { animalTime } from './AnimalMaterial';
 
 /** What every species reads from the world each frame. */
 export interface WildContext {
@@ -56,6 +57,8 @@ export interface Agent {
   /** Seconds of simulation owed to a far, round-robin-updated agent. */
   owed: number;
   dist2: number;
+  /** Drawn with the distant mesh. */
+  far: boolean;
 }
 
 export interface SpeciesTuning {
@@ -74,27 +77,63 @@ export interface SpeciesTuning {
   radius: number;
   /** Spawn attempts allowed per frame. */
   triesPerFrame: number;
+  /** Beyond this the distant mesh is drawn (species that have one). */
+  lodDist?: number;
 }
 
 const _sphere = new THREE.Sphere();
 const _col = new THREE.Color();
 
+/** One instanced mesh with its per-instance buffers, filled from the start every frame. */
+class Batch {
+  public readonly mesh: THREE.InstancedMesh;
+  public readonly anim: THREE.InstancedBufferAttribute;
+  public count = 0;
+
+  constructor(name: string, geometry: THREE.BufferGeometry, material: THREE.Material, max: number, parent: THREE.Object3D) {
+    this.mesh = new THREE.InstancedMesh(geometry, material, max);
+    this.mesh.name = name;
+    this.mesh.frustumCulled = false; // culled per animal by the species
+    this.mesh.count = 0;
+    this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(max * 3), 3);
+    this.mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+    this.anim = new THREE.InstancedBufferAttribute(new Float32Array(max * 4), 4);
+    this.anim.setUsage(THREE.DynamicDrawUsage);
+    geometry.setAttribute('aAnim', this.anim);
+    parent.add(this.mesh);
+  }
+
+  /** Shows and uploads the instances written this frame. */
+  flush(): void {
+    const n = this.count;
+    this.mesh.count = n;
+    this.mesh.visible = n > 0;
+    if (n === 0) return;
+    for (const attr of [this.mesh.instanceMatrix, this.mesh.instanceColor!, this.anim]) {
+      attr.clearUpdateRanges();
+      attr.addUpdateRange(0, n * attr.itemSize);
+      attr.needsUpdate = true;
+    }
+  }
+}
+
 /**
  * Base for an instanced animal species: a fixed pool of agents spawned in a ring around the
  * player where the habitat allows, released when far; near agents think every frame, far ones
  * round-robin; only agents inside the view distance and the camera frustum are written to the
- * instance buffers (compacted, so the GPU draws exactly the visible count).
+ * instance buffers (compacted, so the GPU draws exactly the visible count). A species with a
+ * distant mesh draws the agents beyond `lodDist` from a second batch.
  */
 export abstract class Species {
   public readonly mesh: THREE.InstancedMesh;
   public readonly agents: Agent[] = [];
   public activeCount = 0;
   public visibleCount = 0;
-  private readonly anim: THREE.InstancedBufferAttribute;
-  private readonly animArr: Float32Array;
-  private readonly matArr: Float32Array;
-  private readonly colArr: Float32Array;
-  private cursor = 0;
+  private readonly near: Batch;
+  private readonly far: Batch | null = null;
+  /** The batch the agent being drawn goes to. */
+  private batch: Batch;
   protected readonly rnd = Math.random;
 
   constructor(
@@ -102,23 +141,16 @@ export abstract class Species {
     public readonly tune: SpeciesTuning,
     geometry: THREE.BufferGeometry,
     material: THREE.Material,
-    parent: THREE.Object3D
+    parent: THREE.Object3D,
+    /** The distant mesh, used when the tuning has a `lodDist`. */
+    distant?: () => THREE.BufferGeometry
   ) {
     const max = tune.capacity * tune.perAgent;
-    this.mesh = new THREE.InstancedMesh(geometry, material, max);
-    this.mesh.name = `Wildlife_${name}`;
-    this.mesh.frustumCulled = false; // culled per animal below
-    this.mesh.count = 0;
-    this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    this.matArr = this.mesh.instanceMatrix.array as Float32Array;
-    this.mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(max * 3), 3);
-    this.mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
-    this.colArr = this.mesh.instanceColor.array as Float32Array;
-    this.animArr = new Float32Array(max * 4);
-    this.anim = new THREE.InstancedBufferAttribute(this.animArr, 4);
-    this.anim.setUsage(THREE.DynamicDrawUsage);
-    geometry.setAttribute('aAnim', this.anim);
-    parent.add(this.mesh);
+    this.near = this.batch = new Batch(`Wildlife_${name}`, geometry, material, max, parent);
+    this.mesh = this.near.mesh;
+    if (distant && tune.lodDist !== undefined) {
+      this.far = new Batch(`Wildlife_${name}_far`, distant(), material, max, parent);
+    }
     for (let i = 0; i < tune.capacity; i++) this.agents.push(newAgent());
   }
 
@@ -208,39 +240,42 @@ export abstract class Species {
     }
 
     // Draw: view distance + frustum, compacted
-    this.cursor = 0;
+    this.near.count = 0;
+    if (this.far) this.far.count = 0;
     const view2 = T.viewDist * T.viewDist;
+    const lod2 = (T.lodDist ?? Infinity) ** 2;
     for (const a of this.agents) {
       if (!a.active || a.dist2 > view2) continue;
       if (frustum && !frustum.intersectsSphere(_sphere.set(_v.set(a.x, a.y, a.z), T.radius))) continue;
+      // A little hysteresis, so an animal on the boundary does not flicker between the meshes
+      a.far = a.dist2 > (a.far ? lod2 * 0.85 : lod2);
+      this.batch = a.far && this.far ? this.far : this.near;
       this.draw(a);
     }
-    this.visibleCount = this.cursor;
-    this.mesh.count = this.cursor;
-    this.mesh.visible = this.cursor > 0;
-    if (this.cursor > 0) {
-      const n = this.cursor;
-      const im = this.mesh.instanceMatrix;
-      im.clearUpdateRanges();
-      im.addUpdateRange(0, n * 16);
-      im.needsUpdate = true;
-      const ic = this.mesh.instanceColor!;
-      ic.clearUpdateRanges();
-      ic.addUpdateRange(0, n * 3);
-      ic.needsUpdate = true;
-      this.anim.clearUpdateRanges();
-      this.anim.addUpdateRange(0, n * 4);
-      this.anim.needsUpdate = true;
-    }
+    this.near.flush();
+    this.far?.flush();
+    this.visibleCount = this.near.count + (this.far?.count ?? 0);
+  }
+
+  /** Draw calls this frame. */
+  public get drawCalls(): number {
+    return +(this.near.count > 0) + +(!!this.far && this.far.count > 0);
+  }
+
+  /** Changes the animation rate without a jump in the cycle. */
+  protected setRate(a: Agent, rate: number): void {
+    a.phase = (a.phase + animalTime.value * (a.rate - rate)) % (Math.PI * 2);
+    a.rate = rate;
   }
 
   /** Appends one instance: transform (yaw, then pitch nose-up, then roll), animation and colour. */
   protected emit(x: number, y: number, z: number, yaw: number, pitch: number, roll: number, s: number, phase: number, rate: number, amp: number, w: number, r: number, g: number, b: number): void {
-    const i = this.cursor++;
+    const batch = this.batch;
+    const i = batch.count++;
     const cy = Math.cos(yaw), sy = Math.sin(yaw);
     const cx = Math.cos(-pitch), sx = Math.sin(-pitch);
     const cz = Math.cos(roll), sz = Math.sin(roll);
-    const m = this.matArr;
+    const m = batch.mesh.instanceMatrix.array;
     const o = i * 16;
     // R = Ry * Rx * Rz, column-major, scaled
     m[o] = (cy * cz + sy * sx * sz) * s;
@@ -260,14 +295,16 @@ export abstract class Species {
     m[o + 14] = z;
     m[o + 15] = 1;
     const k = i * 4;
-    this.animArr[k] = phase;
-    this.animArr[k + 1] = rate;
-    this.animArr[k + 2] = amp;
-    this.animArr[k + 3] = w;
+    const anim = batch.anim.array;
+    anim[k] = phase;
+    anim[k + 1] = rate;
+    anim[k + 2] = amp;
+    anim[k + 3] = w;
     const c = i * 3;
-    this.colArr[c] = r;
-    this.colArr[c + 1] = g;
-    this.colArr[c + 2] = b;
+    const col = batch.mesh.instanceColor!.array;
+    col[c] = r;
+    col[c + 1] = g;
+    col[c + 2] = b;
   }
 
   protected setColor(a: Agent, hex: number, jitter = 0.06): void {
@@ -280,7 +317,8 @@ export abstract class Species {
 
   public clear(): void {
     for (const a of this.agents) a.active = false;
-    this.mesh.count = 0;
+    this.near.mesh.count = 0;
+    if (this.far) this.far.mesh.count = 0;
   }
 }
 
@@ -308,6 +346,7 @@ function resetAgent(a: Agent): Agent {
   a.a0 = a.a1 = 0;
   a.owed = 0;
   a.dist2 = 0;
+  a.far = false;
   return a;
 }
 

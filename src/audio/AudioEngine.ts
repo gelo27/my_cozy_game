@@ -1104,6 +1104,37 @@ class AudioEngine {
     noise.start(t);
   }
 
+  /** A small coaster's horn: a low, slightly rough two-note blast. */
+  public playShipHorn(): void {
+    if (!this.context) {
+      this.pendingPos = null;
+      return;
+    }
+    const ctx = this.context;
+    const out = this.output();
+    if (!out) return;
+    const t = ctx.currentTime;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(320, t);
+    filter.frequency.linearRampToValueAtTime(760, t + 0.25);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.linearRampToValueAtTime(0.3, t + 0.18);
+    gain.gain.setValueAtTime(0.3, t + 1.3);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + 2);
+    filter.connect(gain).connect(out);
+    for (const frequency of [116.5, 117.4, 174.6]) {
+      const osc = ctx.createOscillator();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(frequency * 0.96, t);
+      osc.frequency.linearRampToValueAtTime(frequency, t + 0.2);
+      osc.connect(filter);
+      osc.start(t);
+      osc.stop(t + 2.05);
+    }
+  }
+
   public playHarvest() {
     if (!this.ctx) this.init();
     if (!this.ctx) return;

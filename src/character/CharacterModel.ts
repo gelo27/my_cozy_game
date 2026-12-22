@@ -9,6 +9,7 @@ import { FarmingMeshGenerator } from '../farming/FarmingMeshGenerator';
 import { BakedLocomotion } from './BakedLocomotion';
 import { applyFaceShader, FaceAnimation } from './FaceAnimation';
 import { applyHairShader, CharacterHair } from './CharacterHair';
+import { CharacterHat } from './CharacterHat';
 import { applyClothingShader, CLOTHING_OVERLAY, loadCharacterClothing, type CharacterClothingId } from './CharacterClothing';
 import type { NpcAtlasRegion, NpcRenderPart } from './NpcAppearance';
 import { preloadCharacterAppearance, type CharacterAppearance } from './CharacterAppearance';
@@ -138,6 +139,7 @@ const SURFACE_SWIM_PITCH = -0.32;
 export class CharacterModel {
   public readonly faceAnimation = new FaceAnimation();
   public readonly hair = new CharacterHair();
+  public readonly hat = new CharacterHat(this.hair);
   public group: THREE.Group;
   public leanVisualEntity: THREE.Group;
   public squashGroup: THREE.Group;
@@ -287,8 +289,8 @@ export class CharacterModel {
       box.makeEmpty();
       const visit = (o: THREE.Object3D) => {
         for (const child of o.children) {
-          // Other parts and the tool in hand are not this part
-          if ((child as THREE.Bone).isBone || child === this.weaponPivot) continue;
+          // Other parts, the hat and the tool in hand are not this part
+          if ((child as THREE.Bone).isBone || child === this.weaponPivot || this.hat.owns(child)) continue;
           const mesh = child as THREE.Mesh;
           if (mesh.isMesh) {
             if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
@@ -487,6 +489,7 @@ export class CharacterModel {
         map: isHair ? null : this.clothingTexture,
       });
       mesh.material = lambertMat;
+      if (isHair) this.hair.tail.obstacles = () => this.bodyParts()?.filter(({ bone }) => bone.name === 'body' || bone.name.startsWith('arm_')) ?? null;
       if (isHair) this.hair.bind(mesh as THREE.Mesh<THREE.BufferGeometry, THREE.MeshLambertMaterial>);
       this.materials.push(lambertMat);
       this.waterEffectsProjection?.applyProjectedCaustics(lambertMat);
@@ -504,6 +507,12 @@ export class CharacterModel {
       });
     });
     this.applyClothingMaterials();
+
+    // After the hair is bound, so a hat picked before the model loaded tucks it in
+    const head = cloned.getObjectByName('head_mesh');
+    if (head) this.hat.bind(head as THREE.Mesh);
+    this.materials.push(this.hat.material);
+    this.waterEffectsProjection?.applyProjectedCaustics(this.hat.material);
 
     // Attach weapon pivot to the tool hand; tools are modelled in meters, so undo the model scale
     const toolHand = cloned.getObjectByName(TOOL_HAND_BONE);

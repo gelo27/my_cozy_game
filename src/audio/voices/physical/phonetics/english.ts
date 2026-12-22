@@ -1567,7 +1567,7 @@ const EN_SONG_PRON: Record<string, string[]> = {
 
 /** "Heeey" and "soooo" are "hey" and "so" with one sound held. Finds the plain word and where it was drawn out. */
 function plainWord(word: string): { word: string; runs: Array<{ at: number; vowel: boolean; length: number }> } | null {
-  const parts = word.match(/([a-z'])\1*/g) ?? [], long = parts.filter(p => p.length > 2).length;
+  const parts: string[] = word.match(/([a-z'])\1*/g) ?? [], long = parts.filter(p => p.length > 2).length;
   if (!long || long > 4) return null;
   let best: { word: string; runs: Array<{ at: number; vowel: boolean; length: number }>; rank: number } | null = null;
   for (let pick = 0; pick < 2 ** long; pick++) {

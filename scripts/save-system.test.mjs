@@ -438,6 +438,7 @@ function setup(t) {
     } },
     moped: { getPosition: () => new Vector3(), getYaw: () => 0, place: noop },
     boat: { getPosition: () => new Vector3(), getYaw: () => 0, place: noop },
+    harbor: { serialize: () => undefined, deserialize: noop },
     bulldozer: { getPosition: () => new Vector3(), getYaw: () => 0, place: noop },
     farmingManager: { serializeFields: () => [], deserializeFields: noop },
     orchard: { serialize: () => starter.orchard, deserialize: noop },

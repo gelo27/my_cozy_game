@@ -1,3 +1,4 @@
+import { isHarborSave, type HarborSave } from '../vehicle/CargoHarbor';
 import * as THREE from 'three';
 import { BuildingPieceType, BuildingSceneExportData, isWindowPiece } from '../building/types/BuildingTypes';
 import { isCurtainSettings } from '../building/CurtainSettings';
@@ -73,6 +74,8 @@ export interface WorldSaveData {
   vehicle: { p: [number, number, number]; yaw: number } | null;
   moped?: { p: [number, number, number]; yaw: number };
   boat?: { p: [number, number, number]; yaw: number };
+  /** The cargo ship's voyage (missing in saves from before the harbour: its pier is added). */
+  harbor?: HarborSave;
   bulldozer?: { p: [number, number, number]; yaw: number };
   exploration?: ExplorationSaveData;
   pets: PetSaveData[];
@@ -312,6 +315,7 @@ function isWorldSaveData(value: unknown): value is WorldSaveData {
       (!Array.isArray(value.pets) || value.pets.length > 1000 || !value.pets.every(isPetSave))) return false;
   if (value.moped !== undefined && !isVehicleSave(value.moped)) return false;
   if (value.boat !== undefined && !isVehicleSave(value.boat)) return false;
+  if (value.harbor !== undefined && !isHarborSave(value.harbor)) return false;
   if (value.bulldozer !== undefined && !isVehicleSave(value.bulldozer)) return false;
   if (value.fields !== undefined &&
       (!Array.isArray(value.fields) || value.fields.length > 100_000 ||
@@ -448,6 +452,7 @@ export class SaveSystem {
       vehicle: { p: [vt.x, vt.y + (forRollback ? 0 : 0.3), vt.z], yaw: Math.atan2(fwd.x, fwd.z) },
       moped: { p: w.moped.getPosition().add(new THREE.Vector3(0, forRollback ? 0 : 0.2, 0)).toArray(), yaw: w.moped.getYaw() },
       boat: { p: w.boat.getPosition().toArray() as [number, number, number], yaw: w.boat.getYaw() },
+      harbor: w.harbor.serialize(),
       bulldozer: { p: w.bulldozer.getPosition().toArray(), yaw: w.bulldozer.getYaw() },
       pets: w.gameplay.pets.serialize(),
       workers: w.gameplay.workers?.serialize(),
@@ -543,6 +548,7 @@ export class SaveSystem {
       w.vehicle.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
     }
     if (data.moped) w.moped.place(new THREE.Vector3(...data.moped.p), data.moped.yaw);
+    w.harbor.deserialize(data.harbor);
     if (data.boat) w.boat.place(new THREE.Vector3(...data.boat.p), data.boat.yaw);
     w.bulldozer.place(data.bulldozer ? new THREE.Vector3(...data.bulldozer.p) : undefined, data.bulldozer?.yaw);
     if (data.pets?.length || (restoring && data.pets)) w.gameplay.pets.deserialize(data.pets);

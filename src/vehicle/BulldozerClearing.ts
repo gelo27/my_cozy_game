@@ -6,6 +6,7 @@ import type { TreeNursery } from '../gathering/TreeNursery';
 import type { PropTreeField } from '../gathering/PropTreeField';
 import { stripDistanceSq } from '../terrain/TerrainStrip';
 import { TREE_TYPES, type PropInstance, type PropSystem } from '../world/PropSystem';
+import { isFlowerType } from '../world/FlowerSpecies';
 import { HEDGE_TYPE } from '../world/Hedge';
 import { riverWorld } from '../world/rivers/RiverWorld';
 import type { TerrainSystem } from '../world/TerrainSystem';
@@ -37,13 +38,13 @@ export function createBulldozerClearing({ terrain, props, propTrees, orchard, nu
 
     const midX = (ax + bx) * 0.5, midZ = (az + bz) * 0.5;
     props.forEachNear(midX, midZ, Math.hypot(dx, dz) * 0.5 + halfWidth, prop => {
-      if (!prop.grounded || (prop.type !== 'flowers' && prop.type !== 'couch_grass' && prop.type !== 'bush' &&
+      if (!prop.grounded || (!isFlowerType(prop.type) && prop.type !== 'couch_grass' && prop.type !== 'bush' &&
           prop.type !== HEDGE_TYPE && !TREE_TYPES.has(prop.type))) return;
       if (covers(prop.position.x, prop.position.z)) plants.push(prop);
     });
     // Removing an instance repacks its batch, so collect candidates before changing it.
     for (const plant of plants) {
-      if (plant.type === 'flowers') {
+      if (isFlowerType(plant.type)) {
         const item = flowers.pick(plant.id, false);
         if (item) give(item, 1);
       } else if (plant.type === 'couch_grass') {

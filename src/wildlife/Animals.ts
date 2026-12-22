@@ -1,9 +1,11 @@
 import * as THREE from 'three';
 import { Agent, Species, SpeciesTuning, WildContext, angleTo, turnToward } from './Species';
-import { createAnimalMaterial } from './AnimalMaterial';
-import { butterflyGeometry, fishGeometry, gullGeometry, hareGeometry, turtleGeometry } from './AnimalGeometry';
+import { animalTime, createAnimalMaterial } from './AnimalMaterial';
+import { butterflyGeometry, fishGeometry, turtleGeometry } from './AnimalGeometry';
+import { animalModel } from './AnimalModels';
 import { FARM_POND_FISHING_RADIUS } from '../world/WorldSettings';
 import type { PropInstance, PropSystem } from '../world/PropSystem';
+import { flowerHeight, isFlowerType } from '../world/FlowerSpecies';
 
 const TAU = Math.PI * 2;
 const dist2 = (ax: number, az: number, bx: number, bz: number) => (ax - bx) ** 2 + (az - bz) ** 2;
@@ -27,6 +29,9 @@ function nearOpenSea(ctx: WildContext, x: number, z: number): boolean {
 
 // ======================================================================== seagulls
 
+/** The standing gull's soles are this far below its origin (scale 1). */
+const GULL_STAND = 0.187;
+
 /**
  * Seagulls along the sea coast: soar in wide circles over the shoreline, alternating a few wing
  * beats with long glides, wander along the coast, and now and then land on the beach (wings folded)
@@ -34,7 +39,8 @@ function nearOpenSea(ctx: WildContext, x: number, z: number): boolean {
  */
 export class Gulls extends Species {
   constructor(parent: THREE.Object3D, tune: SpeciesTuning) {
-    super('gulls', tune, gullGeometry(), createAnimalMaterial('flap', 0.45, { doubleSide: true }), parent);
+    super('gulls', tune, animalModel('gull', 0), createAnimalMaterial('gull', 0.45, { flat: false, doubleSide: true }), parent,
+      () => animalModel('gull', 1));
   }
 
   private coast(ctx: WildContext, x: number, z: number): boolean {
@@ -67,16 +73,18 @@ export class Gulls extends Species {
 
   protected think(a: Agent, dt: number, ctx: WildContext, near: boolean): void {
     a.timer -= dt;
+    // Fold the wings and put the feet down on landing, and the other way round on taking off
+    a.gait = a.state === 2 ? Math.min(1, a.gait + dt * 3.5) : Math.max(0, a.gait - dt * 5);
     if (a.state === 2) {
       // Perched on the beach: hop off when the player comes near or after a while
       a.amp = 0;
-      a.gait = 1;
       a.pitch = 0;
       a.roll = 0;
       if (a.timer <= 0 || a.dist2 < 7 * 7) {
         a.state = 0;
         a.timer = 1.5;
-        a.gait = 0;
+        a.amp = 0.8; // beat its way up
+        this.setRate(a, 11);
       }
       return;
     }
@@ -90,7 +98,7 @@ export class Gulls extends Species {
       a.z += Math.cos(a.yaw) * step;
       a.y += (a.ty - a.y) * Math.min(1, dt * (d < 6 ? 3 : 0.8));
       a.amp = d < 3 ? 0.9 : 0.08;
-      a.rate = d < 3 ? 14 : 9;
+      this.setRate(a, d < 3 ? 14 : 9);
       a.roll = 0;
       a.pitch = d < 3 ? 0.3 : -0.1;
       if (d < 0.3 && Math.abs(a.y - a.ty) < 0.15) {
@@ -122,7 +130,6 @@ export class Gulls extends Species {
     if (a.timer <= 0) {
       a.state = 0;
       a.timer = 2 + this.rnd() * 4;
-      a.gait = a.gait > 0 ? 0 : 0; // wings out while flying
       a.amp = a.amp > 0.3 ? 0.07 : 0.65;
       // Sometimes drift along the coast, or come down on the beach
       if (near && this.rnd() < 0.08) {
@@ -135,7 +142,7 @@ export class Gulls extends Species {
             a.state = 1;
             a.tx = lx;
             a.tz = lz;
-            a.ty = gy + 0.08;
+            a.ty = gy + GULL_STAND * a.scale;
             return;
           }
         }
@@ -179,7 +186,7 @@ export class Butterflies extends Species {
       if (!a.active) continue;
       const flower = this.groups.get(a)!.flower!;
       const { x, y, z } = flower.position;
-      if (this.props.get(flower.id) !== flower || flower.type !== 'flowers' || x !== a.x || y !== a.y || z !== a.z) {
+      if (this.props.get(flower.id) !== flower || !isFlowerType(flower.type) || x !== a.x || y !== a.y || z !== a.z) {
         a.active = false;
       }
     }
@@ -192,6 +199,7 @@ export class Butterflies extends Species {
     const range = this.tune.spawnMax;
     const best = { flower: undefined as PropInstance | undefined, score: Infinity, count: 0 };
     this.props.forEachNear(p.x, p.z, range, (flower) => {
+      if (!flowerHeight(flower.type)) return;
       // Stable across visits and prop edits elsewhere in the world.
       const roll = Math.imul(flower.id, 0x9e3779b1) >>> 0;
       if (roll >= 0.18 * 0x100000000) return;
@@ -219,7 +227,7 @@ export class Butterflies extends Species {
       const b = Object.assign(group.members[i], a);
       const angle = a.phase + i * TAU / group.count;
       b.hx = x;
-      b.hy = y + 0.55 * flower.scale;
+      b.hy = y + flowerHeight(flower.type) * flower.scale;
       b.hz = z;
       b.x = x + Math.cos(angle) * 0.4;
       b.y = b.hy + 0.15 + this.rnd() * 0.35;
@@ -310,7 +318,8 @@ export class Butterflies extends Species {
  */
 export class Hares extends Species {
   constructor(parent: THREE.Object3D, tune: SpeciesTuning) {
-    super('hares', tune, hareGeometry(), createAnimalMaterial('walk', 0.5), parent);
+    super('hares', tune, animalModel('hare', 0), createAnimalMaterial('hare', 0.5, { flat: false, doubleSide: true }), parent,
+      () => animalModel('hare', 1));
   }
 
   protected spawn(a: Agent, x: number, z: number, ctx: WildContext): boolean {
@@ -322,7 +331,6 @@ export class Hares extends Species {
     a.y = y;
     a.yaw = this.rnd() * TAU;
     a.scale = 0.9 + this.rnd() * 0.25;
-    a.gait = 1;
     a.rate = 13;
     a.timer = this.rnd() * 3;
     this.setColor(a, ctx.snow > 0.5 || ctx.isSnow(x, z) ? 0xf2f0ea : 0xffffff, 0.08);
@@ -338,10 +346,12 @@ export class Hares extends Species {
       a.timer = 2.5 + this.rnd();
       a.yaw = Math.atan2(a.x - p.x, a.z - p.z) + (this.rnd() - 0.5) * 0.8;
     }
+    // Idle: graze (head down) or sit up and look around. `gait` is how far it sits up
+    const sitting = a.state === 0 && Math.sin(ctx.time * 0.7 + a.phase) > 0.2;
+    a.gait = sitting ? Math.min(1, a.gait + dt * 4) : Math.max(0, a.gait - dt * 8);
+    const stride = a.state === 0 ? 0 : a.state === 2 ? 1.1 : 0.8;
+    a.amp += THREE.MathUtils.clamp(stride - a.amp, -dt * 6, dt * 6);
     if (a.state === 0) {
-      // Idle: graze (head down) or sit up and look around
-      a.amp = 0;
-      a.pitch = Math.sin(ctx.time * 0.7 + a.phase) > 0.2 ? -0.12 : 0.08;
       if (a.timer <= 0) {
         // Pick a dry spot a few metres away, preferring to stay near home
         const ang = this.rnd() * TAU;
@@ -381,9 +391,7 @@ export class Hares extends Species {
         a.z = nz;
         a.y = gy;
       }
-      a.amp = fleeing ? 1.1 : 0.8;
-      a.rate = fleeing ? 17 : 12;
-      a.pitch = 0;
+      this.setRate(a, fleeing ? 17 : 12);
       const arrived = !fleeing && dist2(a.x, a.z, a.tx, a.tz) < 0.09;
       if (arrived || (fleeing && a.timer <= 0)) {
         a.state = 0;
@@ -398,12 +406,10 @@ export class Hares extends Species {
   }
 
   protected draw(a: Agent): void {
-    // Bounding: the body rises over each stride (the legs do the rest in the shader)
-    const hop = a.amp > 0 ? Math.abs(Math.sin((this.clock * a.rate + a.phase) * 0.5)) * 0.12 * a.amp : 0;
+    // Bounding: the body rises over each stride (the poses do the rest in the shader)
+    const hop = a.amp > 0 ? Math.abs(Math.sin((animalTime.value * a.rate + a.phase) * 0.5)) * 0.12 * a.amp : 0;
     this.emit(a.x, a.y + hop, a.z, a.yaw, a.pitch, a.roll, a.scale, a.phase, a.rate, a.amp, a.gait, a.r, a.g, a.b);
   }
-
-  public clock = 0;
 }
 
 // ======================================================================== fish schools

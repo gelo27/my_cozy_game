@@ -9,7 +9,7 @@ type Person = Omit<CharacterVoice, 'gender'> & {
   tuning: AirwayTuning;
 };
 
-// The simulated airway speaks with two young voices: a sparkling girl and a teenage boy.
+// The simulated airway speaks with two young voices: a sparkling girl and a sunny boy.
 const voices: Record<'feminine' | 'masculine', Person> = {
   feminine: {
     pitch: 5.9, resonance: 1.304, size: 1.45, oqBase: 0.57, breathiness: 0.95, pace: 1.03, expression: 1.15,
@@ -19,10 +19,10 @@ const voices: Record<'feminine' | 'masculine', Person> = {
     },
   },
   masculine: {
-    pitch: -5.6, resonance: 1.007, size: 1.12, oqBase: 0.53, breathiness: 0.85, pace: 1.03, expression: 1.05,
+    pitch: -2, resonance: 1.1, size: 1.223, oqBase: 0.54, breathiness: 0.8, pace: 1.05, expression: 1.15,
     tuning: {
       airway: { phase: 50, edge: 2.1, rough: 0.25 },
-      speech: { range: 4.2, peak: 1.8, smile: 0.05, fall: 0.75, curl: 1 },
+      speech: { range: 4.8, peak: 1.8, smile: 0.09, fall: 0.6, curl: 1.6 },
     },
   },
 };

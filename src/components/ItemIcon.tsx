@@ -1,9 +1,10 @@
 import React from 'react';
 import type { InventoryItem } from '../inventory/types/InventoryTypes';
+import { FLOWER_SPECIES, speciesItem } from '../world/FlowerSpecies';
 import atlasUrl from '../inventory/inventory-icons.png?url';
 
 const COLUMNS = 8;
-const ROWS = 8;
+const ROWS = 10;
 
 // Row-major order of the cells in inventory-icons.png.
 const tiles = [
@@ -14,7 +15,9 @@ const tiles = [
   'gold_ore', 'silver_ore', 'crystal', 'gem_ruby', 'sand', 'shell', 'pearl', 'cave_mushroom',
   'fish_carp', 'fish_perch', 'fish_catfish', 'fish_golden', 'fish_trout', 'fish_pike', 'fish_sturgeon', 'fish_mackerel',
   'fish_seabass', 'fish_tuna', 'fish_moonfish', 'flour', 'dish_bread', 'dish_salad', 'dish_soup', 'dish_grilled_fish',
-  'dish_fish_stew', 'dish_mushroom_stew', 'dish_seafood_platter', 'pet_treat', 'coins', 'parcel',
+  'dish_fish_stew', 'dish_mushroom_stew', 'dish_seafood_platter', 'pet_treat', 'coins', 'parcel', '', '',
+  // Baked from the models by tools/bake-flower-impostors.py
+  ...FLOWER_SPECIES.map((s) => speciesItem(s.id)),
 ];
 
 const tileById = new Map(tiles.map((id, index) => [id, index]));
