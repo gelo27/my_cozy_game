@@ -1668,7 +1668,13 @@ const VEG_GROUPS: { title: string; toggle?: [VegBool, string]; note?: string; sl
     ],
   },
   {
-    title: 'Дуб — листя',
+    title: 'Дуб — крона',
+    toggle: ['oakCaps', 'Намальовані шапки замість окремих листків'],
+    note: REBUILD_NOTE,
+    sliders: [],
+  },
+  {
+    title: 'Клен, береза, яблуня — листя',
     toggle: ['oakLeaves', 'Листя на ближньому LOD'],
     note: REBUILD_NOTE,
     sliders: [

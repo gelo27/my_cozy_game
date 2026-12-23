@@ -1,6 +1,6 @@
 import * as THREE from 'three';
-import atlasUrl from './assets/flower-impostors.png?url';
-import speciesAtlasUrl from './assets/flower-species-impostors.png?url';
+import atlasUrl from './assets/flower-impostors.webp?url';
+import speciesAtlasUrl from './assets/flower-species-impostors.webp?url';
 import speciesFrames from './assets/flower-species-impostors.json';
 import { TULIP_COLOR_COUNT } from './FlowerModels';
 import { FLOWER_SPECIES, TULIP_TYPE, speciesType } from './FlowerSpecies';

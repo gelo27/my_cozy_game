@@ -2,11 +2,12 @@
 
     python tools/bake-flower-impostors.py
 
-Writes src/world/assets/flower-species-impostors.png / .json and the flower tiles of
-src/inventory/inventory-icons.png (rows 9 and 10). The tulips keep their own flower-impostors.png.
+Writes flower-species-impostors.png / .json and the flower tiles of inventory-icons.png (rows 9 and
+10). The tulips keep their own flower-impostors.png. The PNG originals live in art/;
+tools/pack-images.py packs them into the game's WebP at the end.
 Needs numpy and Pillow.
 """
-import importlib.util, json, os
+import importlib.util, json, os, subprocess, sys
 import numpy as np
 from PIL import Image
 
@@ -15,8 +16,8 @@ spec = importlib.util.spec_from_file_location("crops", os.path.join(HERE, "bake-
 crops = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(crops)
 crops.PACK = "public/models/flower_species.glb"
-ATLAS, FRAMES = "src/world/assets/flower-species-impostors.png", "src/world/assets/flower-species-impostors.json"
-ICONS = "src/inventory/inventory-icons.png"
+ATLAS, FRAMES = "art/src/world/assets/flower-species-impostors.png", "src/world/assets/flower-species-impostors.json"
+ICONS = "art/src/inventory/inventory-icons.png"
 # Same order as FLOWER_SPECIES in src/world/FlowerSpecies.ts and the tiles in ItemIcon.tsx
 SPECIES = ["dandelion_leaf", "dandelion", "calla", "daisy", "pansy", "morning_glory", "carnation", "lily", "rose", "hyacinth", "cranesbill"]
 TILE, PAD, COLUMNS = 128, 6, 4
@@ -102,6 +103,7 @@ def main():
         json.dump(frames, f, indent=2)
         f.write("\n")
     sheet.save(ICONS, optimize=True)
+    subprocess.run([sys.executable, "tools/pack-images.py", "flower-species-impostors", "inventory-icons"], check=True)
 
 
 main()

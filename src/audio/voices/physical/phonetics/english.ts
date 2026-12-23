@@ -295,7 +295,7 @@ export const EN_LEXICON: Record<string, LexEntry> = {
   'roman': 'r ow m *aa n', 'lesya': 'l *eh s y ax', 'viktor': 'v *ih k t axr', 'nadiya': 'n ax d *iy y ax',
   'andriy': 'aa n d r *iy', 'daryna': 'd ax r *ih n ax',
   "o'clock": 'ax k l *aa k',
-  // The reading that speech needs where the dictionary puts another one first
+  // Words with two readings: the one that speech needs
   'use': 'y *uw z', 'used': 'y *uw z d', 'year': 'y *ih r',
   // Song & choir vocabulary
   'twinkle': 't w *ih ng k ax l', 'wonder': 'w *ah n d axr', 'silver': 's *ih l v axr',
@@ -1373,7 +1373,41 @@ function withS(base: string[]): string[] {
   return EN_SIBILANTS.has(last) ? [...base, 'ih', 'z'] : [...base, EN_VOICELESS_OBS.has(last) ? 's' : 'z'];
 }
 
-// tools/english-words/build.py leaves out the words that these steps restore. Change both together.
+/** What a word can be without its ending: "bak" is bake, "stopp" is stop, "happi" is happy. */
+function knownStem(stem: string): string[] | undefined {
+  const end = stem[stem.length - 1];
+  // Striped comes from stripe: strip would double its p.
+  const single = /(?:^|[^aeiou])[aeiouy][^aeiouwxy]$/.test(stem) ? knownWord(stem + 'e') : undefined;
+  return single ?? knownWord(stem) ?? knownWord(stem + 'e')
+    ?? (stem.length > 2 && end === stem[stem.length - 2] ? knownWord(stem.slice(0, -1)) : undefined)
+    ?? (end === 'i' ? knownWord(stem.slice(0, -1) + 'y') : undefined);
+}
+
+/** Endings that leave the stress of a word where it was. */
+const EN_SUFFIXES: [ending: string, sounds: string[]][] = [
+  ['ness', ['n', 'ax', 's']], ['less', ['l', 'ax', 's']], ['ment', ['m', 'ax', 'n', 't']], ['ful', ['f', 'ax', 'l']],
+  ['able', ['ax', 'b', 'ax', 'l']], ['est', ['ax', 's', 't']], ['er', ['axr']], ['y', ['iy']],
+];
+/** Endings that look like the second half of a compound. */
+const EN_NOT_SECOND = new Set(['able', 'age', 'ant', 'art', 'ate', 'eight', 'end', 'ice', 'ill', 'ion', 'king', 'led', 'one', 'red', 'ring', 'ten']);
+
+/** Birdhouses, flagpoles. */
+function pluralCompound(word: string): string[] | null {
+  const base = compound(word.slice(0, -1));
+  return base ? withS(base) : null;
+}
+
+/** Birdhouse, flagpole: two known words with the stress on the first. */
+function compound(word: string): string[] | undefined {
+  for (let at = word.length - 3; word.length > 6 && at > 2; at--) {
+    const second = word.slice(at), first = word.slice(0, at);
+    if (EN_NOT_SECOND.has(second) || EN_FUNC_WORDS.has(second)) continue;
+    const a = knownWord(first), b = a && knownWord(second);
+    if (b) return [...a, ...b.slice(a[a.length - 1] === b[0] ? 1 : 0).map(p => p.replace('*', ''))];
+  }
+  return undefined;
+}
+
 function lookupWithMorphology(word: string): string[] | null {
   const whole = knownWord(word);
   if (whole) return whole;
@@ -1385,28 +1419,22 @@ function lookupWithMorphology(word: string): string[] | null {
 
   // -ing
   if (word.length > 4 && word.endsWith('ing')) {
-    const stem = word.slice(0, -3);
-    for (const cand of [stem, stem + 'e', stem.length > 2 && stem[stem.length - 1] === stem[stem.length - 2] ? stem.slice(0, -1) : '']) {
-      const base = cand && knownWord(cand);
-      if (base) return [...base, 'ih', 'ng'];
-    }
+    const base = knownStem(word.slice(0, -3));
+    if (base) return [...base, 'ih', 'ng'];
   }
   // -ed
   if (word.length > 3 && word.endsWith('ed')) {
-    const stem = word.slice(0, -2);
-    for (const cand of [stem, stem + 'e', stem.length > 2 && stem[stem.length - 1] === stem[stem.length - 2] ? stem.slice(0, -1) : '']) {
-      const base = cand && knownWord(cand);
-      if (base) {
-        const last = base[base.length - 1]?.replace('*', '');
-        if (last === 't' || last === 'd') return [...base, 'ih', 'd'];
-        if (EN_VOICELESS_OBS.has(last || '')) return [...base, 't'];
-        return [...base, 'd'];
-      }
+    const base = knownStem(word.slice(0, -2));
+    if (base) {
+      const last = base[base.length - 1]?.replace('*', '');
+      if (last === 't' || last === 'd') return [...base, 'ih', 'd'];
+      if (EN_VOICELESS_OBS.has(last || '')) return [...base, 't'];
+      return [...base, 'd'];
     }
   }
   // -s / -es
   if (word.length > 2 && word.endsWith('s') && !word.endsWith('ss')) {
-    const cands = word.endsWith('es') ? [word.slice(0, -2), word.slice(0, -1)] : [word.slice(0, -1)];
+    const cands = word.endsWith('es') ? [word.slice(0, -1), word.slice(0, -2)] : [word.slice(0, -1)];
     if (word.endsWith('ies') && word.length > 4) cands.unshift(word.slice(0, -3) + 'y');
     for (const cand of cands) {
       const base = cand && knownWord(cand);
@@ -1418,19 +1446,18 @@ function lookupWithMorphology(word: string): string[] | null {
   // -ly
   if (word.length > 4 && word.endsWith('ly')) {
     const stem = word.slice(0, -2);
-    const base = knownWord(stem);
-    if (base) return [...base, 'l', 'iy'];
+    const base = lookupWithMorphology(stem);
+    if (base) return [...base.slice(0, base[base.length - 1] === 'l' ? -1 : undefined), 'l', 'iy'];
+    const happy = stem.endsWith('i') && knownWord(stem.slice(0, -1) + 'y');
+    if (happy) return [...happy.slice(0, -1), 'ax', 'l', 'iy'];
   }
-  // -er
-  if (word.length > 4 && word.endsWith('er')) {
-    const stem = word.slice(0, -2);
-    for (const cand of [stem, stem + 'e', stem.length > 2 && stem[stem.length - 1] === stem[stem.length - 2] ? stem.slice(0, -1) : '']) {
-      const base = cand && knownWord(cand);
-      if (base) return [...base, 'axr'];
-    }
+  for (const [ending, sounds] of EN_SUFFIXES) {
+    const base = word.length > ending.length + 2 && word.endsWith(ending) && knownStem(word.slice(0, -ending.length));
+    if (base) return [...base, ...sounds];
   }
-
-  return null;
+  // un-
+  const plain = word.length > 5 && word.startsWith('un') ? lookupWithMorphology(word.slice(2)) : null;
+  return plain ? ['ah', 'n', ...plain] : compound(word) ?? (/[^s]s$/.test(word) ? pluralCompound(word) : null);
 }
 
 interface RawToken {

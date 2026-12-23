@@ -399,9 +399,7 @@ test('English speech links words while preserving focus and phrase boundaries', 
 });
 
 test('Ukrainian stress follows the dictionary and the neighbouring words', async () => {
-  const { installUkrainianStress } = await server.ssrLoadModule('/src/audio/voices/physical/phonetics/UkrainianStress.ts');
   const { textToSegments } = await server.ssrLoadModule('/src/audio/voices/physical/phonetics/ukrainian.ts');
-  installUkrainianStress(gunzipSync(readFileSync(new URL('../src/audio/voices/physical/phonetics/ukrainian-stress.bin', import.meta.url))));
   const marked = text => {
     const words = new Map();
     for (const s of textToSegments(text)) if (s.w) {
@@ -429,12 +427,8 @@ test('Ukrainian stress follows the dictionary and the neighbouring words', async
   assert.equal(marked('за́мок на две́рі'), 'за́мок на две́рі');
 });
 
-const speechTable = name => gunzipSync(readFileSync(new URL(`../src/audio/voices/physical/phonetics/${name}.bin`, import.meta.url)));
-
 test('Russian stress and ё come from the dictionary', async () => {
-  const { installRussianStress } = await server.ssrLoadModule('/src/audio/voices/physical/phonetics/RussianStress.ts');
   const { ruTextToSegments } = await server.ssrLoadModule('/src/audio/voices/physical/phonetics/russian.ts');
-  installRussianStress(speechTable('russian-stress'));
   const stressed = text => {
     const words = new Map();
     for (const s of ruTextToSegments(text)) if (s.w && s.isVowel) words.set(s.w, [...words.get(s.w) ?? [], s.isStressed]);
@@ -452,15 +446,17 @@ test('Russian stress and ё come from the dictionary', async () => {
 });
 
 test('English words, names, clocks and numbers are pronounced from the dictionary', async () => {
-  const { installEnglishWords } = await server.ssrLoadModule('/src/audio/voices/physical/phonetics/EnglishWords.ts');
   const { enTextToSegments } = await server.ssrLoadModule('/src/audio/voices/physical/phonetics/english.ts');
-  installEnglishWords(speechTable('english-words'));
   const said = text => enTextToSegments(text).filter(s => s.type === 'ph').map(s => (s.isStressed ? '*' : '') + s.key).join(' ');
   assert.equal(said('house'), 'hh *aw s');
   assert.equal(said('some'), 's *ah m');
   assert.equal(said('enough'), 'ih n *ah f');
   assert.match(said('cucumbers'), /^k y \*uw k ax m b axr z$/);
   assert.equal(said("Solomiya's"), said('Solomiya') + ' z');
+  // Endings and compounds are built from the words of the dictionary.
+  assert.equal(said('birdhouses'), 'b *er d hh aw s ih z');
+  assert.equal(said('striped'), 's t r *ay p t');
+  assert.equal(said('happiest'), 'hh *ae p iy ax s t');
   for (const [digits, words] of [['7:30', 'seven thirty'], ['10:00', "ten o'clock"], ['10:05', 'ten oh five'], ['14:30', 'two thirty'],
     ['12', 'twelve'], ['1,250', 'one thousand two hundred fifty'], ['21st', 'twenty first'], ['2.5', 'two point five'], ['007', 'zero zero seven']]) {
     assert.equal(said(digits), said(words), digits);

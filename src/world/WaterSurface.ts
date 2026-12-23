@@ -86,7 +86,7 @@ onUserSettingsChange(() => {
   waterSurfaceUniforms.uWsLite.value = Number(userSettings.graphicsQuality === 'performance');
 });
 
-const normals = new THREE.TextureLoader().load(`${import.meta.env.BASE_URL}water_normals.jpg`);
+const normals = new THREE.TextureLoader().load(`${import.meta.env.BASE_URL}water_normals.webp`);
 normals.wrapS = normals.wrapT = THREE.RepeatWrapping;
 normals.colorSpace = THREE.NoColorSpace;
 normals.anisotropy = 4;

@@ -144,6 +144,9 @@ export class InputManager {
     buildSelectSlot: undefined as number | undefined,
   };
 
+  /** The driving pedals and steering of a phone (TouchDriveControls); idle on foot. */
+  public readonly touchDrive = { steer: 0, gas: false, reverse: false, handbrake: false, boost: false };
+
   private cameraTouchId: number | null = null;
   private buildTouch: { id: number; x: number; y: number; time: number } | null = null;
   private buildCanvasTap?: THREE.Vector2;
@@ -499,7 +502,11 @@ export class InputManager {
       right = this.touchJoystickVector.x;
     }
 
-    const jumpDown = !!this.keys['Space'] || this.touchState.jump;
+    const drive = this.touchDrive;
+    if (drive.gas || drive.reverse) forward = drive.reverse ? -1 : 1;
+    if (drive.steer !== 0) right = drive.steer;
+
+    const jumpDown = !!this.keys['Space'] || this.touchState.jump || drive.handbrake;
     const jumpJustPressed = (!!this.keys['Space'] && !this.previousKeys['Space']) || this.touchState.jumpJustPressed;
 
     const dashDown = !!(this.keys['ControlLeft'] || this.keys['KeyZ']) || this.touchState.dashJustPressed;
@@ -545,7 +552,7 @@ export class InputManager {
       right,
       jump: jumpDown,
       jumpJustPressed,
-      sprint: !!(this.keys['ShiftLeft'] || this.keys['ShiftRight']) || this.touchState.sprint,
+      sprint: !!(this.keys['ShiftLeft'] || this.keys['ShiftRight']) || this.touchState.sprint || drive.boost,
       crouch: !!(this.keys['KeyC'] || this.keys['ControlLeft'] || this.keys['ControlRight']) || this.touchState.crouch,
       dash: dashJustPressed,
       reset: false, // Disabling old reset on R
@@ -609,6 +616,15 @@ export class InputManager {
     // Store previous key states for single-frame trigger detection
     this.previousKeys = { ...this.keys };
     this.isMouseDownPrevious = this.isMouseDown;
+  }
+
+  /** Lets go of every held touch control: their buttons swap when the player gets in or out of a vehicle. */
+  public resetTouchControls(): void {
+    Object.assign(this.touchDrive, { steer: 0, gas: false, reverse: false, handbrake: false, boost: false });
+    this.touchJoystickActive = false;
+    this.touchJoystickVector.set(0, 0);
+    this.touchState.jump = this.touchState.sprint = this.touchState.crouch = false;
+    this.touchState.interactHeld = this.touchState.chopHeld = false;
   }
 
   public consumeMouseDelta(): THREE.Vector2 {

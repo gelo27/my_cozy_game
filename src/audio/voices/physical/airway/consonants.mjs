@@ -21,6 +21,9 @@ const likeness = { 'б': 'п', 'м': 'п', 'д': 'т', 'з': 'с', 'ц': 'с', '
 // A language may bring a place of its own: a row like those above instead of a name.
 export const locusOf = s => { if (s.place === null) return; if (Array.isArray(s.place)) return s.place; if (s.place) return loci[s.place]; const key = likeness[s.key] ?? s.key; return loci[s.soft ? key + 'ь' : key]; };
 
+/** When the tongue lets go of ч and ц, as a part of their length. */
+export const PARTING = 0.3;
+
 const mix = (row, from, w) => row[from] * w[0] + row[from + 1] * w[1] + row[from + 2] * w[2];
 
 /** Leads the resonances to each consonant's own place and lets them leave it as slowly as a tongue does. */

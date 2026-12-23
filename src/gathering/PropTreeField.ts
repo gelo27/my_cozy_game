@@ -6,7 +6,7 @@ import { PropSystem, PropInstance, PROP_DEF_MAP } from '../world/PropSystem';
 import { ParticleManager } from '../particles/ParticleManager';
 import { audioEngine } from '../audio/AudioEngine';
 import { GATHERING_CONFIG } from './GatheringConfig';
-import { TREE_MATERIAL, getTreeLods } from '../world/TreeModels';
+import { getTreeLods, treeMaterialFor } from '../world/TreeModels';
 import { CUT_APEX, buildNotchedTree, splitAtCut } from '../world/TreeNotch';
 import { acquireDither, releaseDither, setDitherFade } from '../world/LodDither';
 import type { BushSway } from '../world/BushSway';
@@ -599,7 +599,7 @@ export class PropTreeField {
     if (!st.visual) {
       // Strike side in the tree's local frame (against the swing, towards the player)
       const phi = Math.atan2(-direction.x, -direction.z) - prop.rotationY;
-      const mesh = new THREE.Mesh(buildNotchedTree(source, stage, phi), TREE_MATERIAL);
+      const mesh = new THREE.Mesh(buildNotchedTree(source, stage, phi), treeMaterialFor(source));
       const group = new THREE.Group();
       group.name = `ChoppedTree_${id}`;
       group.add(mesh);
@@ -624,7 +624,7 @@ export class PropTreeField {
     const { stump, top } = splitAtCut(v.mesh.geometry);
     v.mesh.geometry.dispose();
     v.mesh.geometry = stump;
-    const topMesh = new THREE.Mesh(top, TREE_MATERIAL);
+    const topMesh = new THREE.Mesh(top, treeMaterialFor(top));
     topMesh.position.y = -CUT_APEX;
     const pivot = new THREE.Group();
     pivot.name = v.group.name + '_top';
@@ -683,10 +683,11 @@ export class PropTreeField {
     if (!top) return;
     top.removeFromParent();
     const mesh = top.children[0] as THREE.Mesh;
-    if (mesh.material !== TREE_MATERIAL) {
+    const plain = treeMaterialFor(mesh.geometry);
+    if (mesh.material !== plain) {
       // The stump was fading with it: back to the plain material before the dither goes to the pool
       const stump = st.visual!.mesh;
-      if (stump.material === mesh.material) stump.material = TREE_MATERIAL;
+      if (stump.material === mesh.material) stump.material = plain;
       releaseDither([mesh.material as THREE.Material]);
     }
     mesh.geometry.dispose();
@@ -806,7 +807,8 @@ export class PropTreeField {
       // Dissolve with the LOD crossfade's screen-door dither (no shrinking into the ground); the
       // stump shares the top's material, so both fade out in step
       const mesh = top.children[0] as THREE.Mesh;
-      if (mesh.material === TREE_MATERIAL) mesh.material = acquireDither(TREE_MATERIAL, true);
+      const plain = treeMaterialFor(mesh.geometry);
+      if (mesh.material === plain) mesh.material = acquireDither(plain, true);
       const stump = st.visual?.mesh;
       if (stump && stump.material !== mesh.material) stump.material = mesh.material;
       setDitherFade([mesh.material as THREE.Material], Math.min(1, (st.fall - f.vanishAt) / VANISH_SECONDS));

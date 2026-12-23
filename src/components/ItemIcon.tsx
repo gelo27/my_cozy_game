@@ -1,12 +1,12 @@
 import React from 'react';
 import type { InventoryItem } from '../inventory/types/InventoryTypes';
 import { FLOWER_SPECIES, speciesItem } from '../world/FlowerSpecies';
-import atlasUrl from '../inventory/inventory-icons.png?url';
+import atlasUrl from '../inventory/inventory-icons.webp?url';
 
 const COLUMNS = 8;
 const ROWS = 10;
 
-// Row-major order of the cells in inventory-icons.png.
+// Row-major order of the cells in inventory-icons.webp.
 const tiles = [
   'watering_can', 'axe', 'pickaxe', 'shovel', 'fishing_rod', 'slingshot', 'dynamite', 'backpack',
   'wheat_seed', 'carrot_seed', 'tomato_seed', 'strawberry_seed', 'cabbage_seed', 'corn_seed', 'sunflower_seed', 'eggplant_seed',

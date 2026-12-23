@@ -1,13 +1,26 @@
-import { StressTable } from './StressTable';
+import { UKRAINIAN_WORDS } from './ukrainianWords';
+import { WordList } from './WordList';
 
-// "^s" and "^l" hold the genitive and locative singular where they differ: до руки́, на мосту́.
-const table = new StressTable();
-export const installUkrainianStress = (raw: Uint8Array): void => table.install(raw);
+const list = new WordList(UKRAINIAN_WORDS, {
+  any: /^(?:[ауіиеоюяїєйь]|[ая]м(?:и)?|[ая]х|[оеє][юм]|єю|[іїе]в|ей|[оеє]ві|[иії]й|[иії]ми?|[иії]х|ь?ого|ь?ому|ь?ої|ь?ою|[еє]ш|[иї]ш|[иїаяую]ть|[еєиї]мо|[еєиїі]те|[іаяиї]?й?(?:мо|те)|іть|(?:[иаяії]|[ую]ва|ну)(?:в|л[аоиь]|ти|вши|й|ю|є|єш|ємо|єте|ють)|іст(?:ь|ю)|ост(?:і|ей|ями)|)$/,
+  verb: /^(?:в|л[аои]|ти|вши|ю|є|єш|ємо|єте|ють|й|ймо|йте|нн(?:я|ю|ям|і)|нь)$/,
+  plural: /^(?:[іїе]в|ей|[ая]м|[ая]ми|[ая]х)$/,
+  late: /^[еєиї](?:мо|те)$/,
+  early: /^(?:іст|ост)/,
+  order: /^і(?:ть|мо)$/,
+  soften: [[/ц(?=і$)/, 'к'], [/з(?=і$)/, 'г'], [/с(?=і$)/, 'х'], [/л(?=ять$)/, '']],
+  prefix: /^(?:най|не)/,
+});
 
-/** Index of the stressed vowel from the start, or -1 while the dictionary is not loaded. */
-export function dictionaryStress(word: string, vowels: number): number {
-  const fromEnd = table.ending(word);
-  return fromEnd < 0 ? -1 : Math.max(0, vowels - 1 - fromEnd);
+/** Index of the stressed vowel from the start, or -1 for a word outside our dictionary. */
+export function dictionaryStress(word: string): number {
+  // The particle never carries the stress: запита́лася follows запита́ла.
+  const known = list.find(word) ?? (/..(ся|сь)$/.test(word) ? list.find(word.slice(0, -2)) : undefined)
+    ?? (/[еє]ться$/.test(word) ? list.find(word.slice(0, -4)) : undefined);
+  if (known) return known.index;
+  // збира́тиму keeps the stress of збира́ти.
+  const future = /^(.+ти)м(?:у|еш|е|емо|ете|уть)(?:ся|сь)?$/.exec(word);
+  return future ? dictionaryStress(future[1]) : -1;
 }
 
 const words = (list: string) => new Set(list.split(' '));
@@ -30,14 +43,13 @@ export function contextStress(word: string, vowels: number, previous = '', next 
   if (word === 'замок') return previous === 'на' || sentence.some(w => /^(ключ|двер|відч|відімк|замкн|зам[ио]ка|скрин|хвіртк|злама)/.test(w)) ? 1 : 0;
   if (word === 'плачу') return next === 'за' || sentence.some(w => /^(грош|грив|монет|ціну|борг)/.test(w)) ? 1 : 0;
   if (word === 'брати') return /^(мої|твої|наші|ваші|їхні|його|її|ці|ті|обидва|старші|менші)$/.test(previous) ? 1 : 0;
-  if (!table.loaded) return -1;
   const adjective = /(ого|ої|єї)$/.test(previous) && !NOT_ADJECTIVE.has(previous);
   const locative = LOCATIVE.has(previous) || /[іо]й$/.test(previous);
   const plural = /[ії]$/.test(previous) && !GENITIVE.has(previous);
-  if (SINGULAR.has(word) && plural && !adjective) return dictionaryStress(word, vowels);
+  if (SINGULAR.has(word) && plural && !adjective) return dictionaryStress(word);
   const marker = adjective || GENITIVE.has(previous) || SINGULAR.has(word)
     || (previous === 'у' && /^(сестри|жінки|дочки|доньки|тітки|подруги)$/.test(word)) ? 's' : locative ? 'l' : '';
   if (!marker) return -1;
-  const fromEnd = table.exact(word, marker);
-  return fromEnd < 0 ? -1 : Math.max(0, vowels - 1 - fromEnd);
+  const own = list.find(word, marker)?.index ?? -1;
+  return own === dictionaryStress(word) ? -1 : own;
 }

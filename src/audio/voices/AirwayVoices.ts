@@ -54,7 +54,7 @@ export function airwayPerson(own: CharacterVoice | undefined, changes: AirwayTun
 }
 
 // Held notes lay bare what speech hides: breath, rough folds and a loud hum. Consonants must carry over them.
-const sung = { rough: 0.2, mist: 0.3, hum: 3.9, sharp: 0.3, shHiss: 0.1, chHiss: 0.14 };
+const sung = { rough: 0.2, mist: 0.04, hum: 3.9, sharp: 0.3, shHiss: 0.1, chHiss: 0.14 };
 
 /** The same person singing. The melody belongs to the score, so only the voice itself is taken over. */
 export function airwaySinger(own: CharacterVoice | undefined, changes: AirwayTuning): { character: CharacterVoice; tuning: AirwayTuning } {

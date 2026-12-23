@@ -10,7 +10,6 @@ import { danceTrio } from './DanceTrios';
 import { classicTrio } from './ClassicTrios';
 import { birthdayLyrics, birthdayScore, pamPamScore, lyrics as pamLyrics } from './PamPam';
 import { planUtterance, registerInfo, type UtterancePlan } from './articulatory/planner';
-import { loadSpeechWords } from './phonetics/loadSpeechWords';
 import type { DialogueDelivery } from '../DialogueProsody';
 import type { CharacterVoice } from '../CharacterVoice';
 import { airwayTuning, npcVoiceEngine, type NpcVoiceEngine } from '../AirwayTuning';
@@ -296,7 +295,6 @@ export async function renderStudioVoice(
     lines?: readonly string[];
   } = {},
 ): Promise<RenderedStudioVoice | null> {
-  if (!song) await loadSpeechWords(lang);
   const planned = (character?: CharacterVoice, delivery = dialogue) => {
     const basePitch = (chipmunk ? 278 : 154) * 2 ** ((delivery?.pitch ?? character?.pitch ?? 0) / 12);
     const timbre = (chipmunk ? 1.24 : 1) * (character?.resonance ?? 1), oqBase = character?.oqBase ?? 0.58;

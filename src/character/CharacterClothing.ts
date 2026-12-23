@@ -23,7 +23,7 @@ export function loadCharacterClothing(id: CharacterClothingId): Promise<THREE.Te
   let pending = textures.get(id);
   if (!pending) {
     pending = new THREE.TextureLoader().loadAsync(
-      `${import.meta.env.BASE_URL}models/clothing/${id}.png`,
+      `${import.meta.env.BASE_URL}models/clothing/${id}.webp`,
     ).then((texture) => {
       texture.colorSpace = THREE.SRGBColorSpace;
       texture.flipY = false; // The source atlases share the glTF UV layout.

@@ -130,6 +130,7 @@ import { RockField } from '../gathering/RockField';
 import { GATHERING_CONFIG, ROCK_SPOTS, TREE_SPOTS } from '../gathering/GatheringConfig';
 import { GatherPrompt } from '../character/abilities/GatheringAbility';
 import { ConsoleLogEntry } from '../components/ConsoleFooter';
+import type { RideKind } from '../components/promptStore';
 import { VehicleController } from '../vehicle/VehicleController';
 import { disposeVehicleAsset, loadVehicleAsset } from '../vehicle/VehicleAsset';
 import { MopedController } from '../vehicle/MopedController';
@@ -236,6 +237,8 @@ export interface GameEngineCallbacks {
   /** `undefined` toggles the island map, `false` closes it. */
   onMapHotkey(open?: boolean): void;
   onVehicleMenuHotkey(open?: boolean): void;
+  /** Every frame: the vehicle being driven, and the one the interact button would get into. */
+  onRide(current: RideKind | null, near: RideKind | null): void;
   /** Escape with nothing else to close: toggle the pause menu. */
   onPauseHotkey(): void;
   onGameplayHud(state: GameplayHudState): void;
@@ -1720,6 +1723,11 @@ export class GameEngine {
     tpCamera.drawZoom = editing ? 0 : w.gameplay.slingshot.isDrawing ? w.gameplay.slingshot.power : 0;
 
     this.publishInteractionPrompts(w);
+    const target = interactionFocus.current;
+    this.callbacks.onRide(
+      truckDriving ? 'truck' : mopedDriving ? 'moped' : boatDriving ? 'boat' : dozerDriving ? 'bulldozer' : null,
+      target === 'truck' || target === 'moped' || target === 'boat' || target === 'bulldozer' ? target : null,
+    );
 
     this.renderFrame(w, dt, isDriving, editing);
 

@@ -45,7 +45,7 @@ import { DORMER_STYLES } from '../building/RoofDormers';
 import { CURTAIN_STYLES, type CurtainStyle } from '../building/CurtainSettings';
 import { STARTER_BLUEPRINT_ID } from '../building/BuildingBlueprint';
 import { BUILDING_PIECES } from '../building/config/BuildingPiecesConfig';
-import buildingAtlasUrl from '../building/building-previews.png?url';
+import buildingAtlasUrl from '../building/building-previews.webp?url';
 import buildingAtlas from '../building/building-previews.json';
 import { DEFAULT_ROOF_STYLE, ROOF_STYLES, RoofStyle } from '../building/ProceduralRoofSystem';
 import { DEFAULT_ROOF_ATTIC_FINISH, ROOF_ATTIC_FINISHES } from '../building/WallpaperCatalog';
@@ -903,7 +903,7 @@ export const BuildingHUD: React.FC<BuildingHUDProps> = ({
       </ToolColumn>
 
       {ring && hasOptions && optionsOpen && (
-        <div className={`${panel} absolute left-2 top-[72px] short:top-16 right-[68px] short:right-auto short:w-[44vw] max-h-[calc(50dvh-100px)] short:max-h-[calc(100dvh-80px)] overflow-y-auto overscroll-contain rounded-2xl p-2 flex flex-col gap-2 pointer-events-auto`}>
+        <div className={`${panel} absolute left-2 top-[72px] short:top-16 right-[68px] max-w-md landscape:right-auto landscape:w-[44vw] max-h-[calc(50dvh-100px)] short:max-h-[calc(100dvh-80px)] overflow-y-auto overscroll-contain rounded-2xl p-2 flex flex-col gap-2 pointer-events-auto`}>
           {extra}
         </div>
       )}

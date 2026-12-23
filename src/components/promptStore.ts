@@ -13,6 +13,10 @@ let farm: FarmInteractionPrompt | null = null;
 let gather: GatherPrompt | null = null;
 /** Stations, the NPC, pets (pets follow the player, so it flips on every field edge). */
 let play: GameplayPrompt | null = null;
+/** What the player drives, and the vehicle the interact button would get into. */
+export type RideKind = 'truck' | 'moped' | 'boat' | 'bulldozer';
+let ride: RideKind | null = null;
+let nearRide: RideKind | null = null;
 const listeners = new Set<() => void>();
 
 const subscribe = (fn: () => void) => {
@@ -37,8 +41,16 @@ export const promptStore = {
     play = p;
     emit();
   },
+  setRide(current: RideKind | null, near: RideKind | null): void {
+    if (current === ride && near === nearRide) return;
+    ride = current;
+    nearRide = near;
+    emit();
+  },
 };
 
 export const useFarmingPrompt = () => useSyncExternalStore(subscribe, () => farm);
 export const useGatherPrompt = () => useSyncExternalStore(subscribe, () => gather);
 export const useGameplayPrompt = () => useSyncExternalStore(subscribe, () => play);
+export const useRide = () => useSyncExternalStore(subscribe, () => ride);
+export const useNearRide = () => useSyncExternalStore(subscribe, () => nearRide);

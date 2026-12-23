@@ -4,7 +4,7 @@ import { audioEngine } from '../../audio/AudioEngine';
 import { t } from '../../i18n/i18n';
 
 /**
- * The phones' build catalog: two rings around the bottom right corner, under the right thumb.
+ * The phones' and tablets' build catalog: two rings around the bottom right corner, under the right thumb.
  * The inner ring turns through the categories (the one on the diagonal is active), the outer one
  * through the active category's pieces, split into coloured groups; the corner button folds both.
  *
@@ -59,17 +59,32 @@ export interface RadialSize {
   core: number;
 }
 
+/**
+ * A big touch screen that is not a laptop's. The main pointer alone does not tell: tablets with a
+ * pen or a mouse report a fine one, so the system counts too (iPads call themselves Macs).
+ */
+function isTablet(): boolean {
+  return (
+    window.matchMedia('(pointer: coarse)').matches ||
+    /Android|iPad|Tablet/i.test(navigator.userAgent.replace('Tablet PC', '')) ||
+    (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1)
+  );
+}
+
 function measure(): RadialSize | null {
   const w = window.innerWidth;
   const h = window.innerHeight;
-  // Tablets and touch laptops keep the shelf
-  if (!document.documentElement.classList.contains('touch-ui') || Math.min(w, h) >= 600) return null;
+  if (!document.documentElement.classList.contains('touch-ui')) return null;
+  // Touch laptops keep the shelf
+  const tablet = Math.min(w, h) >= 600;
+  if (tablet && !isTablet()) return null;
+  const cap = tablet ? 360 : 310;
   const portrait = h >= w;
-  const outer = Math.round(portrait ? Math.min(w * 0.825, h * 0.38, 310) : Math.min(h * 0.7, 310));
+  const outer = Math.round(portrait ? Math.min(w * 0.825, h * 0.38, cap) : Math.min(h * 0.7, cap));
   return { portrait, outer, inner: Math.round(outer * 0.62), core: Math.round(outer * 0.27) };
 }
 
-/** Ring sizes for this phone, or null on anything that is not one. */
+/** Ring sizes for this phone or tablet, or null on a PC. */
 export function useRadialSize(): RadialSize | null {
   const [size, setSize] = useState(measure);
   useEffect(() => {

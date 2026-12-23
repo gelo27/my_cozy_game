@@ -5,6 +5,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { CHARACTER_CONFIG } from '../config/constants';
 import { createTool, loadToolModel, type ToolModelId } from './ToolModels';
+import { DIG_DURATION, DIG_HAND_SLIDE, DIG_TOP_HAND, digPoseWeight, sampleDigPose, type DigPose } from './DigPose';
 import { FarmingMeshGenerator } from '../farming/FarmingMeshGenerator';
 import { BakedLocomotion } from './BakedLocomotion';
 import { applyFaceShader, FaceAnimation } from './FaceAnimation';
@@ -110,7 +111,7 @@ const AXE_SWING_DURATION = 0.6;
 /** Name of a modelled tool under the weapon pivot (its grip). */
 const TOOL_GRIP_NAME = 'ToolGrip';
 /** Weapon ids (activeWeapon) drawn with a model of their own. */
-const MODELLED_TOOLS: Partial<Record<number, ToolModelId>> = { 6: 'axe', 12: 'pickaxe' };
+const MODELLED_TOOLS: Partial<Record<number, ToolModelId>> = { 6: 'axe', 12: 'pickaxe', 14: 'shovel', 17: 'hammer' };
 /** Wrist tip (rad) through the CHOP / MINE clip: the head comes down level with the fist on the strike. */
 const TOOL_SWING_TILT = 0.6;
 const MINE_SWING_DURATION = 0.7;
@@ -897,6 +898,11 @@ export class CharacterModel {
     this.playOneShot('MINE', MINE_SWING_DURATION);
   }
 
+  /** One stroke of the shovel (DigPose). */
+  public triggerDig(): void {
+    this.digTime = 0;
+  }
+
   public triggerWatering(duration: number = WATERING_DURATION): void {
     this.wateringProgress = duration;
     this.wateringDuration = duration;
@@ -912,6 +918,7 @@ export class CharacterModel {
   public isActionLocked(): boolean {
     // Chopping and mining root the player too, until the swing clip has played out
     return (
+      this.digTime !== null ||
       this.isPlayingOneShot('WATER') ||
       this.isPlayingOneShot('PICKUP_ONE_HAND') ||
       this.isPlayingOneShot('CHOP') ||
@@ -970,7 +977,8 @@ export class CharacterModel {
       this.activeWeapon = 15;
     } else if (itemId === 'dynamite') {
       this.activeWeapon = 16;
-
+    } else if (itemId === 'hammer') {
+      this.activeWeapon = 17;
     } else if (itemId.endsWith('_seed')) {
       this.activeWeapon = 11;
     } else {
@@ -1193,7 +1201,7 @@ export class CharacterModel {
     bakedPoseInterval: number | null = null
   ): void {
     const working = this.isPlayingOneShot('CHOP') || this.isPlayingOneShot('MINE') ||
-      this.isPlayingOneShot('WATER') || state.isAiming || state.isClimbingMoving;
+      this.digTime !== null || this.isPlayingOneShot('WATER') || state.isAiming || state.isClimbingMoving;
     this.faceAnimation.action = !state.isGrounded && !state.isSwimming && state.verticalVelocity < -9
       ? 'surprised' : working || state.isSprinting ? 'focused' :
         this.isPlayingOneShot('PICKUP_ONE_HAND') ? 'happy' : 'calm';
@@ -1311,7 +1319,7 @@ export class CharacterModel {
       this.axeSwingProgress = 0;
       this.wateringProgress = 0;
     }
-    // The axe / pickaxe sticks out forward from the fist; through a swing the wrist tips the head down along the arm
+    // The tool sticks out forward from the fist; through a swing the wrist tips the head down along the arm
     if (MODELLED_TOOLS[this.activeWeapon]) {
       const grip = this.weaponPivot.getObjectByName(TOOL_GRIP_NAME);
       if (grip) {
@@ -1388,9 +1396,10 @@ export class CharacterModel {
     }
     this.detectFootsteps(state);
     if (this.isRiding) this.applyRidingPose();
+    if (this.digTime !== null) this.updateDigPose(dt, state);
     if (state.isSkating || this.skates || state.skateSpin !== undefined) this.updateSkatingPose(dt, state);
     else if (this.restingOnGround || this.groundRestWeight > 0) this.updateGroundRestPose(dt, state, bakedPoseInterval !== 0);
-    if (this.rig && bakedPoseInterval !== 0 && !this.isRiding && !state.isSkating && !this.groundRestWeight &&
+    if (this.rig && this.digTime === null && bakedPoseInterval !== 0 && !this.isRiding && !state.isSkating && !this.groundRestWeight &&
         state.isGrounded && !state.isMoving && !state.isSwimming && !state.isClimbing && !this.oneShot) {
       this.updateSingingPose(dt);
     } else {
@@ -1471,6 +1480,90 @@ export class CharacterModel {
     this.posedLimbs.clear();
     for (const arm of this.reachingArms) arm.bone.scale.copy(arm.scale);
     this.reachingArms.length = 0;
+    if (this.digBody) {
+      this.digBody.bone.position.copy(this.digBody.position);
+      this.digBody = null;
+    }
+  }
+
+  /** Seconds into the shovel stroke, null when not digging. */
+  private digTime: number | null = null;
+  private digGrip: THREE.Object3D | null = null;
+  private digBody: { bone: THREE.Object3D; position: THREE.Vector3 } | null = null;
+  private readonly digPose: DigPose = { lean: 0, twist: 0, drop: 0, shift: 0, x: 0, y: 0, z: 0, pitch: 0, yaw: 0, heel: 0 };
+  private static readonly _digDir = new THREE.Vector3();
+  private static readonly _digSide = new THREE.Vector3();
+  private static readonly _digUp = new THREE.Vector3();
+  private static readonly _digHand = new THREE.Vector3();
+  private static readonly _digHip = new THREE.Vector3();
+  private static readonly _digMat = new THREE.Matrix4();
+  private static readonly _digQ = new THREE.Quaternion();
+
+  /** Ends the stroke. The shovel is cached between swaps, so it is left lying in the hand as it was. */
+  private endDig(): void {
+    this.digTime = null;
+    this.digGrip?.position.set(0, 0, 0);
+    this.digGrip?.quaternion.identity();
+    this.digGrip = null;
+  }
+
+  /** Layers the shovel stroke over the standing pose: feet planted, hands on the shaft, the blade on its path. */
+  private updateDigPose(dt: number, state: AnimationState): void {
+    this.digTime! += dt;
+    const grip = this.activeWeapon === 14 ? this.weaponPivot.getObjectByName(TOOL_GRIP_NAME) : null;
+    const tips = this.limbTipRefs();
+    const body = this.rig?.getObjectByName('body');
+    const t = this.digTime! / DIG_DURATION;
+    if (t >= 1 || !grip || !tips || !this.rig || !body?.parent || state.isSwimming || this.isRiding) {
+      this.endDig();
+      return;
+    }
+    this.digGrip = grip;
+    const w = digPoseWeight(t);
+    const pose = sampleDigPose(t, this.digPose);
+    this.group.updateWorldMatrix(true, true);
+    const root = this.group.getWorldQuaternion(CharacterModel._rootQ);
+
+    // Hips
+    const hip = CharacterModel._digHip;
+    this.digBody = { bone: body, position: body.position.clone() };
+    body.getWorldPosition(hip);
+    hip.add(CharacterModel._digHand.set(0, pose.drop * w, pose.shift * w).applyQuaternion(root));
+    body.position.copy(body.parent.worldToLocal(hip));
+    const lean = pose.lean * w, twist = pose.twist * w;
+    this.poseLimb('body', root, lean, twist, 0);
+    this.poseLimb('head_1', root, -lean * 0.3, -twist * 0.4, 0);
+    for (const name of ['leg_1_right', 'leg_1_left', 'arm_1_right', 'arm_1_left']) this.poseLimb(name, root, 0, 0, 0);
+    this.rig.updateWorldMatrix(false, true);
+
+    // Feet: the one on the lower hand's side leads, the other stands behind and trails the throw
+    const target = CharacterModel._digHand;
+    for (const leg of [2, 3]) {
+      const lead = leg === 3;
+      target.set(lead ? -0.16 : 0.17, lead ? -0.75 : -0.75 + 0.1 * pose.heel, lead ? 0.13 : -0.13 - 0.2 * pose.heel);
+      this.group.localToWorld(target);
+      hip.setFromMatrixPosition(tips[leg].bone.matrixWorld);
+      this.reachGrip(tips[leg], target.sub(hip).multiplyScalar(RIDE_PALM).add(hip), w);
+    }
+
+    const cp = Math.cos(pose.pitch);
+    const dir = CharacterModel._digDir
+      .set(Math.sin(pose.yaw) * cp, -Math.sin(pose.pitch), Math.cos(pose.yaw) * cp).applyQuaternion(root);
+    const side = CharacterModel._digSide.set(Math.cos(pose.yaw), 0, -Math.sin(pose.yaw)).applyQuaternion(root);
+    const hand = this.group.localToWorld(CharacterModel._digHand.set(pose.x, pose.y, pose.z));
+    // Without stretching: the shovel hangs on this arm and would be stretched along
+    this.reachGrip(tips[1], hand, w, false);
+
+    // The shaft points where the stroke wants it, whatever the arm's angle
+    this.weaponPivot.updateWorldMatrix(true, false);
+    const up = CharacterModel._digUp.crossVectors(side, dir);
+    const want = CharacterModel._digQ.setFromRotationMatrix(CharacterModel._digMat.makeBasis(dir, up, side));
+    want.premultiply(this.weaponPivot.getWorldQuaternion(CharacterModel._parentQ).invert());
+    grip.quaternion.identity().slerp(want, w);
+    grip.position.set(-DIG_HAND_SLIDE * w, 0, 0).applyQuaternion(grip.quaternion);
+
+    this.weaponPivot.getWorldPosition(hand).addScaledVector(dir, -DIG_TOP_HAND);
+    this.reachGrip(tips[0], hand, w);
   }
 
   private applyRidingPose(): void {
@@ -1501,20 +1594,23 @@ export class CharacterModel {
   private readonly reachingArms: { bone: THREE.Object3D; scale: THREE.Vector3 }[] = [];
   private static readonly _shoulder = new THREE.Vector3();
   private static readonly _palm = new THREE.Vector3();
+  private static readonly _identityQ = new THREE.Quaternion();
 
   /**
    * Aims a one-piece arm at a grip and closes the fist on it. The arm has no elbow, so what is left
    * of the distance is taken up by its length, within limits that do not read as stretching.
+   * `weight` eases the arm there from where it is.
    */
-  private reachGrip(arm: { bone: THREE.Object3D; tip: THREE.Vector3 }, grip: THREE.Vector3): void {
+  private reachGrip(arm: { bone: THREE.Object3D; tip: THREE.Vector3 }, grip: THREE.Vector3, weight = 1, stretches = true): void {
     const { bone, tip } = arm;
     if (!bone.parent) return;
     bone.updateWorldMatrix(false, false);
     const shoulder = CharacterModel._shoulder.setFromMatrixPosition(bone.matrixWorld);
     const palm = CharacterModel._palm.copy(tip).multiplyScalar(RIDE_PALM).applyMatrix4(bone.matrixWorld).sub(shoulder);
     const toGrip = shoulder.subVectors(grip, shoulder);
-    const stretch = THREE.MathUtils.clamp(toGrip.length() / palm.length(), 0.8, 1.25);
+    const stretch = stretches ? 1 + (THREE.MathUtils.clamp(toGrip.length() / palm.length(), 0.8, 1.25) - 1) * weight : 1;
     const turn = CharacterModel._poseQ.setFromUnitVectors(palm.normalize(), toGrip.normalize());
+    if (weight < 1) turn.slerp(CharacterModel._identityQ, 1 - weight);
     const parent = bone.parent.getWorldQuaternion(CharacterModel._parentQ);
     bone.quaternion.premultiply(parent).premultiply(turn).premultiply(parent.invert());
     this.reachingArms.push({ bone, scale: bone.scale.clone() });

@@ -36,6 +36,12 @@ export const en = {
   'touch.use': 'Use tool',
   'touch.jump': 'Jump',
   'touch.dive': 'Dive (hold)',
+  'drive.steer': 'Steering',
+  'drive.gas': 'Gas',
+  'drive.reverse': 'Brake / reverse',
+  'drive.handbrake': 'Handbrake',
+  'drive.boost': 'Boost (hold)',
+  'drive.enter': 'Get in',
 
   // Gameplay prompts and notifications
   'play.cast': "Hold to cast the line",
@@ -682,7 +688,6 @@ export const en = {
   'pause.invertY': 'Invert Y',
   'pause.voiceLanguage': 'NPC speech language',
   'pause.voiceLanguageAuto': 'Match interface',
-  'pause.voiceCredits': 'Word stress and pronunciation: OpenRussian.org (CC BY-SA 4.0), CMU Pronouncing Dictionary, lang-uk',
   'pause.hint': 'Esc — resume',
   'pause.reset': 'Defaults',
 } as const;

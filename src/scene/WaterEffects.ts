@@ -185,7 +185,7 @@ texture.magFilter = THREE.LinearFilter;
 texture.colorSpace = THREE.NoColorSpace;
 causticsUniforms.uCausticsMap.value = texture;
 
-/** Procedural stand-in, used only if Caustic_Free.jpg cannot be loaded. */
+/** Procedural stand-in, used only if Caustic_Free.webp cannot be loaded. */
 function proceduralGrey(): Uint8Array {
   const out = new Uint8Array(TEX * TEX);
   for (let y = 0; y < TEX; y++) {
@@ -271,7 +271,7 @@ export class WaterEffects {
     applyCausticsSettings(false);
     if (!grey) {
       new THREE.ImageLoader().load(
-        `${import.meta.env.BASE_URL}Caustic_Free.jpg`,
+        `${import.meta.env.BASE_URL}Caustic_Free.webp`,
         (img) => {
           const canvas = document.createElement('canvas');
           canvas.width = canvas.height = TEX;
@@ -284,7 +284,7 @@ export class WaterEffects {
         },
         undefined,
         (err) => {
-          console.warn('[WaterEffects] Caustic_Free.jpg failed to load, using a procedural pattern:', err);
+          console.warn('[WaterEffects] Caustic_Free.webp failed to load, using a procedural pattern:', err);
           setGrey(proceduralGrey());
         }
       );

@@ -142,7 +142,7 @@ export function evener(signal, { segs }, options = {}) {
 
 // How far below its vowel each voiceless sound stays, in dB. The teeth and the palate make some of them ring
 // by chance as loudly as the vowel itself, and such a jet of noise is all the listener notices.
-const below = { 'ш': 12, 'ч': 12, 'дж': 10, 'ц': 12, 'дз': 11, 'с': 13, 'к': 13, 'т': 14, 'х': 14, 'h': 13, 'ф': 16, 'п': 15 };
+const below = { 'ш': 12, 'ч': 12, 'дж': 10, 'ц': 9.5, 'дз': 11, 'с': 10, 'к': 13, 'т': 14, 'х': 14, 'h': 13, 'ф': 16, 'п': 15 };
 
 // The same for voiced sounds, by the plain height of the wave. The hum behind a closed mouth is a trace of the
 // voice, and a ringing й or н beside a thin vowel must not jump out of the word.

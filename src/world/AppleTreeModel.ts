@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { addCrownLeaves } from './CrownLeaves';
+import { markBark } from './BarkTexture';
 import { vegetationSettings as veg } from './VegetationSettings';
 
 const TREE_URL = `${import.meta.env.BASE_URL}models/apple_tree.glb`;
@@ -73,6 +74,8 @@ export function loadAppleModels(): Promise<AppleModels | null> {
       // Apple centres: just out of the leaf scales, half buried among them (no hanging gap below
       // the crown's underside)
       const spots = fruit.map((f) => f.p.clone().addScaledVector(f.n, veg.oakOffset + appleRadius * 0.55));
+      markBark(near);
+      markBark(far);
       models = {
         near, far, blossom, apple: appleGeo,
         appleRadius,

@@ -1,16 +1,17 @@
-"""Bakes crop-impostors.png / .json frames from public/models/crop_stages.glb.
+"""Bakes art/src/farming/assets/crop-impostors.png and its .json frames from public/models/crop_stages.glb.
 
     python tools/bake-crop-impostors.py [crop:stage ...]      (default: every frame)
 
 Every plant is seen from the same raised angle (the sunflower from its face), with whatever is
 below the ground hidden, and lit like the original frames. Run
-scripts/bake-impostor-cutouts.mjs afterwards to add the cutout hulls. Needs numpy and Pillow.
+scripts/bake-impostor-cutouts.mjs afterwards to add the cutout hulls. The game's
+WebP is packed by tools/pack-images.py at the end. Needs numpy and Pillow.
 """
-import json, struct, sys
+import json, struct, subprocess, sys
 import numpy as np
 from PIL import Image
 
-ATLAS, FRAMES, PACK = "src/farming/assets/crop-impostors.png", "src/farming/assets/crop-impostors.json", "public/models/crop_stages.glb"
+ATLAS, FRAMES, PACK = "art/src/farming/assets/crop-impostors.png", "src/farming/assets/crop-impostors.json", "public/models/crop_stages.glb"
 CROPS = ["wheat", "carrot", "tomato", "strawberry", "cabbage", "corn", "sunflower", "eggplant", "pumpkin"]
 CELL_W, CELL_H, PAD, MAX_W, MAX_H, SS = 112, 84, 8, 96, 64, 6
 ELEVATION, AZIMUTH = 34.2, {"sunflower": 10}  # degrees; azimuth 76 for the rest
@@ -138,6 +139,7 @@ def main():
     with open(FRAMES, "w", newline="\n") as f:
         json.dump(frames, f, indent=2)
         f.write("\n")
+    subprocess.run([sys.executable, "tools/pack-images.py", "crop-impostors"], check=True)
 
 
 if __name__ == "__main__":

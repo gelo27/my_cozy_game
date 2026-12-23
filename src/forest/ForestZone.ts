@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { withSnowCover } from '../world/SnowCover';
+import { withBark } from '../world/BarkTexture';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { PhysicsWorld } from '../physics/PhysicsWorld';
 import { COLLISION_GROUPS } from '../config/constants';
@@ -120,9 +121,9 @@ export class ForestZone {
     this.group.add(this.stumpsGroup);
 
     // Initialize shared materials with Zelda BotW color aesthetics
-    this.barkMaterial = new THREE.MeshLambertMaterial({
+    this.barkMaterial = withBark(new THREE.MeshLambertMaterial({
       color: 0x4a2e1b, // Rich deep cedar bark
-      });
+    }));
 
     // Freshly exposed cut wood for chopping notch progress (stages 1 & 2) in Zelda BotW style
     this.freshWoodMaterial = new THREE.MeshLambertMaterial({

@@ -1,10 +1,11 @@
 import * as THREE from 'three';
-import atlasUrl from './assets/tree-impostors.png?url';
+import atlasUrl from './assets/tree-impostors.webp?url';
 import frames from './assets/tree-impostors.json';
 import { injectWaterline } from '../scene/WaterDetails';
 import { FOLIAGE_NIGHT_LIGHTS, injectNightLights } from './NightLighting';
 import { injectSnowCover } from './SnowCover';
 import { ignorePineInstanceTint } from './PineGarlands';
+import { BARK_BASE_GLSL } from './BarkTexture';
 import { withVertexLightingQuality } from './VertexLightingQuality';
 
 const ATLAS_SIZE = 512;
@@ -18,8 +19,11 @@ material.onBeforeCompile = (shader) => {
   shader.vertexShader = shader.vertexShader
     .replace('#include <common>', `#include <common>
       attribute vec4 treeHighPlane; // high-view XY, snow weight, crown centre height
-      attribute vec2 treeHighUv;`)
+      attribute vec2 treeHighUv;
+      attribute float bark;
+      varying float vBark;`)
     .replace('#include <begin_vertex>', `#include <begin_vertex>
+      vBark = bark;
       #ifdef USE_INSTANCING
         vec3 treeOrigin = (modelMatrix * instanceMatrix[3]).xyz;
         vec3 treeX = mat3(modelMatrix) * instanceMatrix[0].xyz;
@@ -39,6 +43,13 @@ material.onBeforeCompile = (shader) => {
           dot(normalize(treeZ).xz, right) * plane.x);
       #endif`)
     .replace('vec3 snN = objectNormal;', 'vec3 snN = vec3(0.0, treeHighPlane.z, 1.0 - treeHighPlane.z);');
+  // The atlas holds flat trunks: give them the hue of the near trees' bark
+  shader.fragmentShader = shader.fragmentShader
+    .replace('#include <common>', `#include <common>
+      varying float vBark;
+      ${BARK_BASE_GLSL}`)
+    .replace('#include <map_fragment>', `#include <map_fragment>
+      if (vBark > 0.5 && diffuseColor.r > diffuseColor.g) diffuseColor.rgb = barkBase(diffuseColor.rgb).rgb * 1.3;`);
 };
 material.customProgramCacheKey = () => 'tree-impostor';
 export const TREE_BILLBOARD_MATERIAL = withVertexLightingQuality(material);
@@ -71,7 +82,7 @@ export function getTreeBillboard(type: string): THREE.BufferGeometry | null {
   const views = frames[type as keyof typeof frames];
   if (!material.map || !views) return null;
   const positions: number[] = [], highPositions: number[] = [];
-  const uvs: number[] = [], highUvs: number[] = [], normals: number[] = [];
+  const uvs: number[] = [], highUvs: number[] = [], normals: number[] = [], bark: number[] = [];
   const indices: number[] = [];
   const crownCenterY = type === 'bush' ? 0.48 : 3.5;
 
@@ -97,6 +108,7 @@ export function getTreeBillboard(type: string): THREE.BufferGeometry | null {
         crownCenterY,
       );
       normals.push(0, 1, 0);
+      bark.push(part === 0 && type !== 'bush' ? 1 : 0);
       // Pixel rectangles are in PNG coordinates, with the origin at the top left.
       const lPy = low.px[3] + ly * (low.px[1] - low.px[3]);
       const hPy = high.px[3] + hy * (high.px[1] - high.px[3]);
@@ -115,6 +127,7 @@ export function getTreeBillboard(type: string): THREE.BufferGeometry | null {
   geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
   geometry.setAttribute('treeHighPlane', new THREE.Float32BufferAttribute(highPositions, 4));
   geometry.setAttribute('treeHighUv', new THREE.Float32BufferAttribute(highUvs, 2));
+  geometry.setAttribute('bark', new THREE.Float32BufferAttribute(bark, 1));
   geometry.setIndex(indices);
   geometry.addGroup(0, indices.length, 0);
   geometry.computeBoundingSphere();

@@ -1,7 +1,7 @@
 // Adjusts a planned phrase towards measured human speech (Lada, Apache 2.0, twenty sentences
 // compared sound by sound): rhythm, melody, vowel colour, joins between sounds and phrase endings.
 import { at, random } from './dsp.mjs';
-import { approach } from './consonants.mjs';
+import { PARTING, approach } from './consonants.mjs';
 import { isLaugh, isCall, isDrawn, isHeld, isScream, keepsTime, markCarriers, scream, screamTune } from './calls.mjs';
 import { breathHue, laughOut, laughTune } from './laugh.mjs';
 import { markShouts, shout, shoutLength } from './shout.mjs';
@@ -22,6 +22,7 @@ export const human = {
   contrast: 0.68, push: 0.5, shine: 0.04, slack: 0.006, blur: 0, hue: 0.3, gleam: 0.6, ring: 0.8, sparkle: 0.7, chance: 0,
   // How unequal syllables are, and how much pressure, brightness, fold closure and vowel colour follow.
   murmur: 0.5, pop: 2.3, even: 1, back: 5, pinch: 1, lip: 8000, // Voice kept up inside closed б, д, ґ, the strength of every release, the place of к and х, and the hiss of в in Hz.
+  sigh: 0.25, // Air that follows the burst of п, т and к out of the open throat, before the folds close again.
   aspirate: 0.026, // Seconds of breath after an English p, t, k before a stressed vowel, before the voice comes back.
   smile: 0, fall: 1, curl: 0, // Spread lips, how deep statements sink, and semitones a phrase turns up at its very end.
   locus: 1, linger: 0.042, ahead: 0.6, within: 1, // How far consonants lead the resonances, for how long, how much before the consonant, and how much м and н keep their own.
@@ -105,9 +106,11 @@ function spendEffort(segs, o, pitchOf, next) {
 // Releases: burst strength, how fast it fades, and how soon the voice follows (seconds).
 // The voice has to return while the mouth is still opening: that movement tells п, т and к apart.
 export const releases = {
-  'п': [0.22, 0.005, 0.008], 'т': [0.3, 0.008, 0.008], 'к': [2, 0.012, 0.028],
-  'б': [0.22, 0.004, 0.004], 'д': [0.28, 0.006, 0.005], 'ґ': [1, 0.009, 0.010],
+  'п': [0.4, 0.007, 0.014], 'т': [0.13, 0.009, 0.012], 'к': [2, 0.011, 0.022],
+  'б': [0.5, 0.005, 0.004], 'д': [0.14, 0.007, 0.005], 'ґ': [1, 0.009, 0.012],
 };
+
+const BURST = { 'п': 1100, 'б': 1000, 'т': 2600, 'д': 2400 }; // Hz, for a mouth of the usual length.
 
 /** The area profile of one moment at a time, on the new clock and free of jumps. Most of a phrase is still
  * ahead when its first sound is needed, so nothing is worked out before its turn. */
@@ -479,6 +482,13 @@ export function lively(take, options = {}) {
   }
   // в hisses where the lip meets the teeth, high and wide, as ф does.
   for (const s of segs) if (s.key === 'в') for (let k = Math.max(0, Math.round((s.t0 - 0.01) * cr)); k < Math.min(N, (s.t1 + 0.01) * cr); k++) { c.nf[k] = o.lip; c.nq[k] = 0.5; }
+  // The tongue lets go of ч and ц after a third of their length. The rest of it is hiss.
+  for (const s of segs) if (s.type === 'ph' && s.c === 'A') {
+    const d = s.t1 - s.t0, from = s.t0 + PARTING * d, full = at(c.af, cr, s.t0 + 0.6 * d);
+    for (let k = Math.max(0, Math.ceil(from * cr)); k < Math.min(N, (s.t0 + 0.6 * d) * cr); k++) c.af[k] = Math.max(c.af[k], full * ease((k / cr - from) / 0.008));
+  }
+  // The burst of п and б comes from the lips and sits low, that of т and д right behind the teeth.
+  for (const s of segs) if (s.type === 'ph' && s.c === 'P' && BURST[s.key] && !s.soft) c.nf.fill(BURST[s.key] * take.timbre, Math.max(0, Math.ceil(s.t0 * cr)), Math.min(N, Math.ceil((s.t1 + 0.02) * cr)));
   const strong = song ? 1 : faceOf(plan.style).pop ?? 1; // An angry speaker spits the stops out.
   segs.forEach((s, i) => {
     const way = s.type === 'ph' && s.c === 'P' && freed[s.key];
@@ -499,8 +509,9 @@ export function lively(take, options = {}) {
       if (place && since > -0.01 && (t < s.t1 || open)) { c.nf[k] = place; c.nq[k] = 2.5; }
       if (open && t > s.release) c.av[k] = Math.max(c.av[k], after * ease((t - s.voiceAt) / 0.010));
       if (t >= s.t1) continue;
+      if (voicedStop && since > 0) c.ah[k] = Math.max(c.ah[k], 0.6 * o.sigh);
       if (voicedStop) c.av[k] = Math.max(hum * (isRest(next) ? 1 - ease((t - s.t0) / (s.t1 - s.t0)) : 1) * (before > 0.05 ? 1 : ease((t - s.t0) / 0.02)), t < s.t0 + 0.01 ? c.av[k] : 0);
-      else { c.av[k] *= 1 - ease((t - s.t0 + 0.004) / 0.014) * (t < s.voiceAt ? 1 : 0); c.ah[k] = since < 0 ? 0 : airy ? 0.3 : 0.05; }
+      else { c.av[k] *= 1 - ease((t - s.t0 + 0.004) / 0.014) * (t < s.voiceAt ? 1 : 0); c.ah[k] = since < 0 ? 0 : airy ? 0.3 : o.sigh; }
     }
   });
 

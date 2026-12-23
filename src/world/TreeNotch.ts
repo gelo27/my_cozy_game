@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import { isCrownColor } from './DerivedTrees';
+import { markBark } from './BarkTexture';
+import { FRESH_WOOD } from './FreshWood';
 
 /** Cut band on the trunk (m above the tree base): bottom rim, apex of the notch, top rim. */
 const BOT = 0.7;
@@ -11,10 +13,10 @@ const TOP = 1.1;
 const TRUNK_R = 1.1;
 /** Half-width of the notch on stage 1, around the strike direction. */
 const WEDGE_HALF_ANGLE = (50 * Math.PI) / 180;
-const FRESH_WOOD = new THREE.Color(0xf5c87a);
 
-/** Vertex while cutting: position, normal, colour. */
-type V = [number, number, number, number, number, number, number, number, number];
+/** Vertex while cutting: position, normal, colour, cap leaves (`capUv`, zero elsewhere). */
+type V = [number, number, number, number, number, number, number, number, number, number, number, number];
+const STRIDE = 12;
 interface RingPt {
   a: number;
   v: V;
@@ -36,10 +38,12 @@ export function buildNotchedTree(source: THREE.BufferGeometry, stage: number, ph
   const P = src.getAttribute('position');
   const Nn = src.getAttribute('normal');
   const C = src.getAttribute('color');
+  const U = src.getAttribute('capUv');
   const out: number[] = [];
   const ringBot: RingPt[] = [];
   const ringTop: RingPt[] = [];
-  const vert = (i: number): V => [P.getX(i), P.getY(i), P.getZ(i), Nn.getX(i), Nn.getY(i), Nn.getZ(i), C.getX(i), C.getY(i), C.getZ(i)];
+  const vert = (i: number): V => [P.getX(i), P.getY(i), P.getZ(i), Nn.getX(i), Nn.getY(i), Nn.getZ(i), C.getX(i), C.getY(i), C.getZ(i),
+    U ? U.getX(i) : 0, U ? U.getY(i) : 0, U ? U.getZ(i) : 0];
   const emitPoly = (poly: V[]): void => {
     for (let k = 1; k + 1 < poly.length; k++) out.push(...poly[0], ...poly[k], ...poly[k + 1]);
   };
@@ -63,7 +67,7 @@ export function buildNotchedTree(source: THREE.BufferGeometry, stage: number, ph
 
   if (ringBot.length >= 3 && ringTop.length >= 3) buildBand(out, ringBot, ringTop, stage, phi);
 
-  return toGeometry(out);
+  return toGeometry(out, !!U);
 }
 
 /**
@@ -75,9 +79,11 @@ export function splitAtCut(geo: THREE.BufferGeometry): { stump: THREE.BufferGeom
   const P = geo.getAttribute('position');
   const Nn = geo.getAttribute('normal');
   const C = geo.getAttribute('color');
+  const U = geo.getAttribute('capUv');
   const below: number[] = [];
   const above: number[] = [];
-  const vert = (i: number): V => [P.getX(i), P.getY(i), P.getZ(i), Nn.getX(i), Nn.getY(i), Nn.getZ(i), C.getX(i), C.getY(i), C.getZ(i)];
+  const vert = (i: number): V => [P.getX(i), P.getY(i), P.getZ(i), Nn.getX(i), Nn.getY(i), Nn.getZ(i), C.getX(i), C.getY(i), C.getZ(i),
+    U ? U.getX(i) : 0, U ? U.getY(i) : 0, U ? U.getZ(i) : 0];
   const emit = (out: number[], poly: V[]): void => {
     for (let k = 1; k + 1 < poly.length; k++) out.push(...poly[0], ...poly[k], ...poly[k + 1]);
   };
@@ -96,25 +102,28 @@ export function splitAtCut(geo: THREE.BufferGeometry): { stump: THREE.BufferGeom
       emit(above, clip(tri, APEX, false));
     }
   }
-  return { stump: toGeometry(below), top: toGeometry(above) };
+  return { stump: toGeometry(below, !!U), top: toGeometry(above, !!U) };
 }
 
-function toGeometry(out: number[]): THREE.BufferGeometry {
-  const n = out.length / 9;
+function toGeometry(out: number[], caps: boolean): THREE.BufferGeometry {
+  const n = out.length / STRIDE;
   const pos = new Float32Array(n * 3);
   const nor = new Float32Array(n * 3);
   const col = new Float32Array(n * 3);
+  const cap = new Float32Array(caps ? n * 3 : 0);
   for (let i = 0; i < n; i++) {
-    pos.set(out.slice(i * 9, i * 9 + 3), i * 3);
-    nor.set(out.slice(i * 9 + 3, i * 9 + 6), i * 3);
-    col.set(out.slice(i * 9 + 6, i * 9 + 9), i * 3);
+    pos.set(out.slice(i * STRIDE, i * STRIDE + 3), i * 3);
+    nor.set(out.slice(i * STRIDE + 3, i * STRIDE + 6), i * 3);
+    col.set(out.slice(i * STRIDE + 6, i * STRIDE + 9), i * 3);
+    if (caps) cap.set(out.slice(i * STRIDE + 9, i * STRIDE + 12), i * 3);
   }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
   g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  if (caps) g.setAttribute('capUv', new THREE.BufferAttribute(cap, 3));
   g.computeBoundingSphere();
-  return g;
+  return markBark(g);
 }
 
 /** Points where the triangle's edges cross the plane y = h. */
@@ -203,7 +212,7 @@ function buildBand(out: number[], botRaw: RingPt[], topRaw: RingPt[], stage: num
     const r = (Math.hypot(b[0] - cx, b[2] - cz) + Math.hypot(t[0] - cx, t[2] - cz)) / 2;
     return { a, b, t, r };
   });
-  const wood = (a: number, r: number, y: number): V => [cx + Math.sin(a) * r, y, cz + Math.cos(a) * r, 0, 1, 0, FRESH_WOOD.r, FRESH_WOOD.g, FRESH_WOOD.b];
+  const wood = (a: number, r: number, y: number): V => [cx + Math.sin(a) * r, y, cz + Math.cos(a) * r, 0, 1, 0, FRESH_WOOD.r, FRESH_WOOD.g, FRESH_WOOD.b, 0, 0, 0];
   const depth = (a: number): number => {
     const d = Math.abs(Math.atan2(Math.sin(a - phi), Math.cos(a - phi)));
     return d >= WEDGE_HALF_ANGLE ? 0 : Math.cos((d / WEDGE_HALF_ANGLE) * (Math.PI / 2));
@@ -241,8 +250,8 @@ function buildBand(out: number[], botRaw: RingPt[], topRaw: RingPt[], stage: num
       quad(out, asWood(p.b), asWood(q.b), cq, cp, mid, true);
       quad(out, cp, cq, asWood(q.t), asWood(p.t), mid, true);
       // Close the hinge: after the split this cap is the centre of the stump's (and the top's) cut
-      const centre: V = [cx, APEX, cz, 0, 1, 0, FRESH_WOOD.r, FRESH_WOOD.g, FRESH_WOOD.b];
-      const up = (v: V): V => [v[0], v[1], v[2], 0, 1, 0, v[6], v[7], v[8]];
+      const centre: V = [cx, APEX, cz, 0, 1, 0, FRESH_WOOD.r, FRESH_WOOD.g, FRESH_WOOD.b, 0, 0, 0];
+      const up = (v: V): V => [v[0], v[1], v[2], 0, 1, 0, v[6], v[7], v[8], 0, 0, 0];
       out.push(...centre, ...up(cp), ...up(cq));
     }
   }
@@ -250,7 +259,7 @@ function buildBand(out: number[], botRaw: RingPt[], topRaw: RingPt[], stage: num
 
 /** The rim point coloured as fresh wood (the cut faces start right at the bark's edge). */
 function asWood(v: V): V {
-  return [v[0], v[1], v[2], v[3], v[4], v[5], FRESH_WOOD.r, FRESH_WOOD.g, FRESH_WOOD.b];
+  return [v[0], v[1], v[2], v[3], v[4], v[5], FRESH_WOOD.r, FRESH_WOOD.g, FRESH_WOOD.b, 0, 0, 0];
 }
 
 const _e1 = new THREE.Vector3();
@@ -272,7 +281,7 @@ function quad(out: number[], a: V, b: V, c: V, d: V, mid: number, flat: boolean)
   const outward = _n.x * Math.sin(mid) + _n.z * Math.cos(mid) >= 0;
   _n.normalize();
   if (!outward) _n.negate();
-  const fix = (v: V): V => (flat ? [v[0], v[1], v[2], _n.x, _n.y, _n.z, v[6], v[7], v[8]] : v);
+  const fix = (v: V): V => (flat ? [v[0], v[1], v[2], _n.x, _n.y, _n.z, v[6], v[7], v[8], v[9], v[10], v[11]] : v);
   const [A, B, Cc, D] = [fix(a), fix(b), fix(c), fix(d)];
   if (outward) out.push(...A, ...B, ...Cc, ...A, ...Cc, ...D);
   else out.push(...A, ...Cc, ...B, ...A, ...D, ...Cc);

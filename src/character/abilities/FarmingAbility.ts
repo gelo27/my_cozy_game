@@ -6,6 +6,7 @@ import { FIELD_CELLS, FIELD_SEED_COST, ShovelTarget } from '../../farming/FieldM
 import { InventoryManager } from '../../inventory/InventoryManager';
 import { FarmInteractionPrompt } from '../../farming/types/FarmingTypes';
 import { audioEngine } from '../../audio/AudioEngine';
+import { DIG_DURATION, DIG_IMPACT, DIG_TOSS } from '../DigPose';
 import { interactionFocus, FOCUS_TOOL } from '../../gameplay/InteractionFocus';
 
 /** The field prompt offers an action (not only shows how the crop is doing). */
@@ -13,8 +14,6 @@ export function farmPromptActionable(p: FarmInteractionPrompt | null): boolean {
   return !!p && (p.canHarvest || p.canWater || p.canPlant || !!p.canDig);
 }
 
-const SWING_TIME = 0.7;
-const SWING_IMPACT = 0.38;
 /** Seconds E / LMB must be held to dig or fill a field (guards against accidental presses). */
 const HOLD_TIME = 0.6;
 
@@ -23,7 +22,6 @@ interface ShovelJob {
   gx: number;
   gz: number;
   fieldId: string | null;
-  swingsLeft: number;
   timer: number;
   impactDone: boolean;
 }
@@ -269,7 +267,6 @@ export class FarmingAbility implements IAbility {
       gx,
       gz,
       fieldId: target.kind === 'dig' ? null : target.field.id,
-      swingsLeft: target.kind === 'dig' ? 2 : 1,
       timer: 0,
       impactDone: false,
     };
@@ -288,7 +285,7 @@ export class FarmingAbility implements IAbility {
   /** The player stands on the field, so they dig the way they already face. */
   private startSwing(context: CharacterContext): void {
     const job = this.shovelJob!;
-    context.model?.triggerMineSwing();
+    context.model?.triggerDig();
     job.timer = 0;
     job.impactDone = false;
   }
@@ -300,7 +297,7 @@ export class FarmingAbility implements IAbility {
     job.timer += dt;
 
     // Shovel bites into the ground: clods where the blade lands, the field fills in under the ghost
-    if (!job.impactDone && job.timer >= SWING_IMPACT) {
+    if (!job.impactDone && job.timer >= DIG_IMPACT) {
       job.impactDone = true;
       const t = context.body.translation();
       const facing = context.model?.group.rotation.y ?? 0;
@@ -310,17 +307,17 @@ export class FarmingAbility implements IAbility {
       if ((fcx - t.x) ** 2 + (fcz - t.z) ** 2 > 2.25 + (FIELD_CELLS / 2) ** 2) bladePos.set(fcx, t.y - 0.9, fcz);
       context.particleManager?.emitDirtClods(bladePos, 12);
       audioEngine.at(bladePos).playShovelDig();
-      job.swingsLeft--;
-      if (job.swingsLeft <= 0) this.finishShovelJob();
+      this.finishShovelJob();
     }
 
-    if (job.timer >= SWING_TIME) {
-      if (job.swingsLeft > 0) {
-        this.startSwing(context);
-      } else {
-        this.shovelJob = null;
-      }
+    // The soil flies off the blade to the side
+    if (job.timer >= DIG_TOSS && job.timer - dt < DIG_TOSS) {
+      const t = context.body.translation();
+      const a = (context.model?.group.rotation.y ?? 0) - 1.1;
+      context.particleManager?.emitDirtClods(this.tmpVec.set(t.x + Math.sin(a) * 0.9, t.y - 0.1, t.z + Math.cos(a) * 0.9), 7);
     }
+
+    if (job.timer >= DIG_DURATION) this.shovelJob = null;
     if (this.shovelJob) fields.showGhost(job.gx, job.gz, job.kind === 'dig' ? 'ok' : 'fill');
   }
 
@@ -329,7 +326,7 @@ export class FarmingAbility implements IAbility {
     const farming = this.farmingManager!;
     const fields = farming.fields;
     if (job.kind === 'dig') {
-      // Re-check: something may have moved in during the swings
+      // Re-check: something may have moved in during the stroke
       const target = fields.resolveShovelTarget(job.gx + FIELD_CELLS / 2, job.gz + FIELD_CELLS / 2);
       if (target.kind !== 'dig' || target.reason || target.gx !== job.gx || target.gz !== job.gz) return;
       const field = fields.createField(job.gx, job.gz);

@@ -23,7 +23,7 @@ const { prepareSongPlan, chyiaTinScore, registerInfo } = await import(pathToFile
 const plan = prepareSongPlan({ song: chyiaTinScore(), lang: 'uk' }).lead, timbre = 1.24, basePitch = 278;
 
 // Held notes lay bare what speech hides: breath, rough folds and a loud hum. Consonants must carry over them.
-const sung = { rough: 0.2, mist: 0.3, hum: 3.9, sharp: 0.3, shHiss: 0.1, chHiss: 0.14 };
+const sung = { rough: 0.2, mist: 0.04, hum: 3.9, sharp: 0.3, shHiss: 0.1, chHiss: 0.14 };
 
 const started = performance.now();
 const { samples: vocal, segs } = speakAirway({ plan, timbre, basePitch, oqBase: 0.58, bass: registerInfo(basePitch, timbre).bass }, { airway: sung });

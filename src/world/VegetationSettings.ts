@@ -47,6 +47,8 @@ export interface VegetationSettings {
 
   // ---- oak leaf scales (rebuild)
   oakLeaves: boolean;
+  /** The oak's crown as painted caps (about 5x fewer triangles) instead of leaf scales. */
+  oakCaps: boolean;
   oakCount: number;
   oakSpacing: number;
   oakSize: number;
@@ -109,6 +111,7 @@ export const VEGETATION_DEFAULTS: Readonly<VegetationSettings> = {
   leafWindSpeed: 1,
 
   oakLeaves: true,
+  oakCaps: true,
   oakCount: MOBILE ? 600 : 1100,
   oakSpacing: MOBILE ? 0.46 : 0.34,
   oakSize: MOBILE ? 0.8 : 0.62,
@@ -136,7 +139,7 @@ export const VEGETATION_DEFAULTS: Readonly<VegetationSettings> = {
 
 /** Settings whose change needs new leaf / needle geometry. */
 export const LEAF_KEYS: (keyof VegetationSettings)[] = [
-  'oakLeaves', 'oakCount', 'oakSpacing', 'oakSize', 'oakOffset', 'oakInnerShade',
+  'oakLeaves', 'oakCaps', 'oakCount', 'oakSpacing', 'oakSize', 'oakOffset', 'oakInnerShade',
   'pineNeedles', 'pineCount', 'pineSpacing', 'pineLength', 'pineWidth', 'pineOffset', 'pineInnerShade', 'pineCrownShade', 'pineKeepCrown', 'pineModelCrown',
   'bushLeaves', 'bushCount', 'bushSpacing', 'bushSize', 'bushOffset', 'bushInnerShade',
 ];

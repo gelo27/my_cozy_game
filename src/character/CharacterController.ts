@@ -226,6 +226,7 @@ export class CharacterController {
   private tempTargetVelocity = new THREE.Vector3();
   public forestZone: any = null;
   private equippedInventoryItem: string | null = null;
+  private holdingHammer = false;
   public buildAbility!: BuildAbility;
   public farmingAbility!: FarmingAbility;
   public gatheringAbility!: GatheringAbility;
@@ -342,8 +343,14 @@ export class CharacterController {
     // Automatically update character model's in-hand item when equipped tool/seed changes
     inventory.subscribe((state) => {
       this.equippedInventoryItem = state.equippedItemId;
-      this.model.equipToolOrProp(state.equippedItemId);
+      this.syncHeldItem();
     });
+  }
+
+  /** The hotbar item is in the hand, except in build mode, where the player holds a hammer. */
+  private syncHeldItem(): void {
+    this.holdingHammer = !!this.buildAbility?.isBuildModeActive;
+    this.model.equipToolOrProp(this.holdingHammer ? 'hammer' : this.equippedInventoryItem);
   }
 
   public setGatheringSystems(forest: ForestZone, rocks: RockField, inventory: InventoryManager, propTrees: PropTreeField | null = null): void {
@@ -735,6 +742,8 @@ export class CharacterController {
       for (const ability of this.abilities) {
         ability.update(dt, context);
       }
+      const building = !!this.buildAbility?.isBuildModeActive;
+      if (building !== this.holdingHammer) this.syncHeldItem();
       // Something holding the player back (a spider web): it gets the last word on the velocity
       if (this.restraint) {
         const lv = this.body.linvel();

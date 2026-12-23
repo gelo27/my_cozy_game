@@ -10,6 +10,8 @@ import { injectNightLights, FOLIAGE_NIGHT_LIGHTS } from './NightLighting';
 import { withVertexLightingQuality } from './VertexLightingQuality';
 import { injectWaterline } from '../scene/WaterDetails';
 import { injectSnowCover } from './SnowCover';
+import { injectBark, markBark } from './BarkTexture';
+import { buildCapTree, injectCrownCaps } from './CrownCaps';
 import { vegetationSettings as veg } from './VegetationSettings';
 import { HEDGE_HEIGHT, HEDGE_TILE, HEDGE_TYPE } from './Hedge';
 import { BIRCH_PAINT, BIRCH_SHAPE, MAPLE_PAINT, MAPLE_SHAPE, TreePaint, crownBrightness, paintTree, reshapeOak } from './DerivedTrees';
@@ -60,7 +62,7 @@ export const uHedgeBendCount = (bendStore.__hedgeBendCount ??= { value: 0 });
  * looking up from below the trunk showed straight through them) and leaf wind. The bush variant
  * also leans the few bushes something is pushing through; trees never pay for that loop.
  */
-function foliageMaterial(bend?: 'bush' | 'hedge', texturedCrown = false, pine = false): THREE.MeshLambertMaterial {
+function foliageMaterial(bend?: 'bush' | 'hedge', texturedCrown = false, pine = false, caps = false): THREE.MeshLambertMaterial {
   const mat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
   mat.onBeforeCompile = (shader) => {
     injectNightLights(shader, FOLIAGE_NIGHT_LIGHTS);
@@ -130,20 +132,26 @@ uniform int uBushBendCount;`;
     }
     shader.vertexShader = shader.vertexShader.replace('#include <common>', head).replace('#include <begin_vertex>', body);
     if (pine) injectPineGarland(shader);
+    if (!bend) injectBark(shader);
+    if (caps) injectCrownCaps(shader);
     injectSnowCover(shader);
   };
-  mat.customProgramCacheKey = () => pine ? 'pine-wind-garland' : texturedCrown ? 'tree-wind-crown-map' : bend ? `${bend}-wind-bend` : 'tree-wind';
+  mat.customProgramCacheKey = () => caps ? 'tree-wind-caps' : pine ? 'pine-wind-garland' : texturedCrown ? 'tree-wind-crown-map' : bend ? `${bend}-wind-bend` : 'tree-wind';
   return withVertexLightingQuality(mat);
 }
 
 export const TREE_MATERIAL = foliageMaterial();
 const PINE_MATERIAL = foliageMaterial(undefined, false, true);
 export const CROWN_LOD_MATERIAL = foliageMaterial(undefined, true);
+/** The near oak: painted leaf caps with cut-out rims (CrownCaps). Plain geometry draws as with TREE_MATERIAL. */
+export const CAP_TREE_MATERIAL = foliageMaterial(undefined, false, false, true);
 export const BUSH_MATERIAL = foliageMaterial('bush');
 const HEDGE_MATERIAL = foliageMaterial('hedge');
 /** The material a model type draws with. */
 export const foliageMaterialOf = (type: string): THREE.Material =>
-  type === 'tree_pine' ? PINE_MATERIAL : type === HEDGE_TYPE ? HEDGE_MATERIAL : type === 'bush' ? BUSH_MATERIAL : TREE_MATERIAL;
+  type === 'tree_pine' ? PINE_MATERIAL : type === HEDGE_TYPE ? HEDGE_MATERIAL : type === 'bush' ? BUSH_MATERIAL : type === 'tree_round' ? CAP_TREE_MATERIAL : TREE_MATERIAL;
+/** The material for a loose copy of a tree's own mesh (chopped, falling). */
+export const treeMaterialFor = (g: THREE.BufferGeometry): THREE.Material => g.hasAttribute('capUv') ? CAP_TREE_MATERIAL : TREE_MATERIAL;
 /** Leaf options from the vegetation panel; seeds keep every rebuild the same tree. */
 const oakLeaves = (): CrownLeafOptions => ({
   count: veg.oakCount, spacing: veg.oakSpacing, size: veg.oakSize, offset: veg.oakOffset,
@@ -237,7 +245,7 @@ export function rebuildTreeLeaves(): TreeLods | null {
 }
 
 /**
- * Near oaks get leaf scales, near pines needle blades and near bushes small scales, over a
+ * Near oaks get painted leaf caps, near maples and birches leaf scales, near pines needle blades and near bushes small scales, over a
  * darkened crown. The middle mesh LOD uses vertex colours.
  * The far oak-derived mesh fallback uses baked leaf relief and a few silhouette scales.
  */
@@ -265,6 +273,8 @@ function buildLods(src: TreeLods): TreeLods {
               pawsPerRow: veg.pineCount, width: veg.pineWidth, droop: veg.pineLength, overhang: veg.pineOffset,
               rowStep: veg.pineSpacing, innerShade: veg.pineInnerShade, keepCrown: veg.pineKeepCrown, seed: 4242,
             })
+          : type === 'tree_round' && veg.oakCaps
+          ? buildCapTree(near)
           : addCrownLeaves(near, leafOptions);
       if (list[0] !== near) near.dispose();
       const farLevel = list.length - 1;
@@ -296,6 +306,7 @@ function buildLods(src: TreeLods): TreeLods {
     }
     const paint = PAINT[type];
     if (paint) for (const g of list) paintTree(g, paint, oakCrownBrightness);
+    if (type !== 'bush') list.forEach(markBark);
     out[type] = list;
   }
   return out;

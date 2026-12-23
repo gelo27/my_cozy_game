@@ -150,7 +150,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
       {hud.fishing && <FishingWidget hud={hud} onHold={onFishHold} onDepth={onFishDepth} />}
 
       {/* Bottom centre: build | hotbar | backpack (the side buttons are PC only) */}
-      <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-2 touch:bottom-2">
+      <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-2 touch:bottom-2 [html[data-driving]_&]:hidden">
       <HudButton label={t('hud.build')} hotkey="B" onClick={onToggleBuild} className="flex touch:hidden pointer-events-auto" big>
         <Hammer className="w-6 h-6" />
       </HudButton>

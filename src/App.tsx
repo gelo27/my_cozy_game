@@ -167,6 +167,7 @@ export default function App() {
       onFarmingPrompt: promptStore.setFarm,
       onGatherPrompt: promptStore.setGather,
       onGameplayPrompt: promptStore.setPlay,
+      onRide: promptStore.setRide,
       onResourcesGathered: (items) => {
         const inventory = engineRef.current?.world?.inventoryManager;
         const text = items.map(({ itemId, amount }) => {

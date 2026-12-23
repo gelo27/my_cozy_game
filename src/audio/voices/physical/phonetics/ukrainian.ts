@@ -36,7 +36,6 @@ export const STRESS_DICT: Record<string, number> = {
 };
 registerAccentedWords(STRESS_DICT, getUkNumeralWordsForStress());
 // Game vocabulary. Keep the accent on the inflected form, not on a guessed suffix.
-// Cross-checked against https://github.com/lang-uk/ukrainian-word-stress-dictionary
 registerAccentedWords(STRESS_DICT, `
   але́ ба́чити бе́рега бу́демо бу́дете було́ ви́бачення ви́бачте ви́сновком вихідни́й ву́дками
   га́рного годи́н дава́й де́рево добува́в добува́ємо добува́єте домо́вились домо́вилися домо́влений
@@ -59,7 +58,7 @@ registerAccentedWords(STRESS_DICT, `
   навчи́тися напе́вно наса́мперед насі́ння невда́лий невда́ло невели́ку нічо́го нія́к нови́ни ново́го новину́
   о́бмаль одну́ пам’ята́ймо перепочи́нку перепочи́ну перепочи́ти перекуси́ти переказа́ли пере́рва пере́рву
   пита́єш пізні́ше поговори́ти поговорі́мо поза́ду по́ки помі́чу попо́внити пориба́лю
-  поспіша́ймо поста́вити потрі́бна почу́ваюся приє́мно приєдна́юся принесу́ принеси́ продо́вжуй про́тягом профе́сію
+  поспіша́ймо поста́вити потрі́бна почува́юся приє́мно приєдна́юся принесу́ принеси́ продо́вжуй про́тягом профе́сію
   ра́зом риболо́вля риболо́влі роби́ти роби́ли робо́та робо́ті розберемо́ся розповісти́ рюкзака́
   своє́ю свої́й свої́ми свою́ скри́ні спра́ву спра́вах те́мпу тро́хи урожа́ю усіма́ фе́рма фе́рмі хвили́нка
   бракува́ло бу́де вдає́ться ви́йде води́ всти́гли відпочи́немо ві́зьмеш га́рно годи́нку го́лодно гря́дку добува́ла
@@ -95,6 +94,9 @@ export function suffixStress(t: string, n: number): number {
     const base = n - (/^(емо|ете)$/.test(future[2]) ? 2 : 1);
     return Object.hasOwn(STRESS_DICT, future[1]) ? STRESS_DICT[future[1]] : suffixStress(future[1], base);
   }
+  // Переко́чувати, розмальо́вую: a verb made longer with -ува- keeps the stress before it. Відчува́ти has чу in its root.
+  const longer = /^((?:пере|ви|за|при|роз|під|на|по|об|від|до|про|з|с|у|в).*(?:[аеєиіїоуюя][^аеєиіїоуюя]*[чшщж]|ов))ува?(?:в|л[аио]|ти|нн[яюі]|ю|єш?|ємо|єте|ють)$/.exec(t);
+  if (longer && !/(?:^|від|по|пере|роз|при|спів|за)чува?/.test(t)) return longer[1].match(/[аеєиіїоуюя]/g)!.length - 1;
   const rules: Array<[RegExp, number]> = [
     [/(ція|ції|цію|сія|сії|сію)$/, n - 3],
     [/(ц|с)ією$/, n - 4],
@@ -2767,7 +2769,7 @@ function wordToSegments(tk: RawToken, allowContextual = false, isSong = false, c
       else if (!isLatin && Object.hasOwn(STRESS_DICT, text)) stressK = Math.min(n - 1, STRESS_DICT[text]);
       else if (isFunc) stressK = -1;
       else {
-        const known = isLatin || isSong ? -1 : dictionaryStress(text, n);
+        const known = isLatin || isSong ? -1 : dictionaryStress(text);
         const sk = isLatin || known >= 0 ? known : suffixStress(text, n);
         stressK = sk >= 0 ? Math.min(n - 1, sk) : (n <= 2 ? 0 : n - 2);
       }

@@ -2,13 +2,23 @@
 // sections, a nasal branch, and sound leaving the lips, nostrils and throat walls.
 // Units are centimetres, grams and seconds.
 import { Biquad, OUT_RATE, at, random, resampler } from './dsp.mjs';
-import { contact } from './consonants.mjs';
+import { PARTING, contact } from './consonants.mjs';
 import { foldCycles, foldOpening } from './folds.mjs';
 
 const C = 35900, RHO = 1.14e-3, M = 24, SECTION = 17.5 / M;
 const VELUM = 11, NOSE = 15;
 const noseShape = [0, 0.9, 1.5, 2.2, 2.9, 3.3, 3.4, 3.2, 2.8, 2.3, 1.9, 1.7, 1.5, 1.2, 0.95];
 const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
+
+/** A place where three tubes meet. Each of them adds to the common pressure by its share of the whole area. The
+ * shares glide from sample to sample: moved in steps, they whistle against the airflow at the rate of the steps. */
+const meeting = () => ({ a: 0, b: 0, c: 0, da: 0, db: 0, dc: 0 });
+function meet(j, a, b, c, a2, b2, c2, steps) {
+  const half = (a + b + c) / 2, half2 = (a2 + b2 + c2) / 2;
+  j.a = a / half; j.b = b / half; j.c = c / half;
+  j.da = (a2 / half2 - j.a) / steps; j.db = (b2 / half2 - j.b) / steps; j.dc = (c2 / half2 - j.c) / steps;
+}
+const slip = j => { j.a += j.da; j.b += j.db; j.c += j.dc; };
 const ease = x => { x = clamp(x, 0, 1); return x * x * (3 - 2 * x); };
 
 // Two small pockets beside the larynx. They break up the even row of upper resonances a plain pipe has.
@@ -115,10 +125,12 @@ const settle = (rows, reach) => { const calm = settler(rows, reach); return rows
 function gripOf(s, t, next, snap, part) {
   const d = s.t1 - s.t0, first = t < (s.t0 + s.t1) / 2;
   if (s.c === 'P' || s.c === 'A') {
-    const release = s.release ?? s.t0 + d * (s.c === 'A' ? 0.39 : 0.6), shutting = s.release ? 0.75 * snap : 0.026, slot = s.c === 'A' ? 0.12 : 0;
+    const release = s.release ?? s.t0 + d * (s.c === 'A' ? PARTING : 0.6), shutting = s.release ? 0.75 * snap : 0.026, slot = s.c === 'A' ? 0.12 : 0;
     if (t < release) return 1.4 * (1 - ease((t - s.t0 + shutting) / (shutting + 0.006)));
     const open = slot ? s.t1 - (s.strike ? part : 0.010) : release;
-    return slot * ease((t - release) / 0.006) + (1.4 - slot) * ease((t - open) / (s.c === 'A' ? s.strike ? 0.026 : 0.034 : snap));
+    // The air behind a stop throws the lips or the tongue apart: the gap grows fastest at the very start.
+    if (!slot) { const x = clamp((t - open) / snap, 0, 1); return 1.4 * x * (2 - x); }
+    return slot * ease((t - release) / 0.006) + (1.4 - slot) * ease((t - open) / (s.strike ? 0.026 : 0.034));
   }
   // Before another closed consonant the mouth stays shut until that one has taken over.
   const hold = next && 'NPA'.includes(next.c) ? 0.022 : 0;
@@ -208,13 +220,13 @@ export function mouthShapes({ plan, timbre }, { calmBody, calmBend, lateral, cha
   return { frames, areas, fill };
 }
 
-export const settings = { pressure: 8000, opening: 0.11, breath: 0.36, hiss: 0.41, wall: 3.5, loss: 0.6, damp: 0.06, edge: 1.9, drain: 0.08, nasal: 3.2, liquid: 2.1, buzz: 3, bar: 1, throat: 20, lateral: 1, hollow: 5, channel: 0.45, teeth: 2, snap: 0.03, part: 0.016, palate: 1, broad: 1.5, slide: 3, dorsum: 0.4, alert: 0.8, crisp: 1, gloss: 8, soft: 0.45, buzzHiss: 0.17, air: 15000, mist: 1.5, rough: 0.4, phase: 0, skew: 0.24, twin: 0, lively: 1, leak: 0.004, quick: -0.04, sharp: 0.19, burst: 0.25, hum: 6, calm: 0.9, zh: 0.9, z: 0.9, zhHiss: 0.055, zHiss: 0.063, shHiss: 0.16, chHiss: 0.2, flow: 2, roll: 2.8, buzzLevel: 2, loose: 0.2, keen: 1.6, narrow: 1.2, follow: 1.2, calmBody: 5, calmBend: 4, seed: 1 };
+export const settings = { pressure: 8000, opening: 0.11, breath: 0.36, hiss: 0.41, wall: 3.5, loss: 0.6, damp: 0.06, edge: 1.9, drain: 0.08, nasal: 3.2, liquid: 2.1, buzz: 3, bar: 1, throat: 32, lateral: 1, hollow: 5, channel: 0.45, teeth: 2, snap: 0.05, part: 0.016, palate: 1, broad: 1.5, slide: 3, dorsum: 0.4, alert: 0.8, crisp: 1, gloss: 8, soft: 0.45, buzzHiss: 0.17, air: 15000, crown: 17, crownAt: 9000, crownHiss: 0.35, crownBuzz: 0.9, mist: 0.12, rough: 0.4, phase: 0, skew: 0.24, twin: 0, lively: 1, leak: 0.004, quick: -0.04, sharp: 0.24, burst: 0.25, hum: 6, calm: 0.9, zh: 0.6, gh: 1.7, body: 0.35, thud: 0.12, z: 0.9, zhHiss: 0.038, zHiss: 0.056, shHiss: 0.16, chHiss: 0.2, flow: 2, roll: 2.8, buzzLevel: 2, loose: 0.2, keen: 1.6, narrow: 1.2, follow: 1.2, calmBody: 5, calmBend: 4, seed: 1 };
 
 // The planner lowers the voice itself in sonorants because its filters cannot lose energy.
 // Here the closed mouth already does that, so the folds keep working almost as in a vowel.
 // How far each sound carries next to a vowel, balanced against recordings of a real speaker.
 const carry = (s, o) => s.c === 'N' ? o.hum : s.c === 'L' ? o.flow : s.c === 'T' ? o.roll : 'зжг'.includes(s.key) ? o.buzzLevel : 1;
-const voiceEffort = (s, o) => s.c === 'N' ? o.nasal : s.c === 'L' ? o.liquid : s.c === 'F' ? (s.key === 'ж' ? o.zh : s.key === 'з' ? o.z : 1) * o.buzz : s.c === 'P' || s.c === 'A' ? o.bar : vowelEffort[s.key] ?? 1;
+const voiceEffort = (s, o) => s.c === 'N' ? o.nasal : s.c === 'L' ? o.liquid : s.c === 'F' ? (s.key === 'ж' ? o.zh : s.key === 'з' ? o.z : s.key === 'г' ? o.gh : 1) * o.buzz : s.c === 'P' || s.c === 'A' ? o.bar : vowelEffort[s.key] ?? 1;
 // Narrow vowels let less sound out. Speakers push them a little so that they stay clear beside а.
 const vowelEffort = { 'а': 0.84, 'е': 0.97, 'о': 1.08, 'у': 1.18, 'и': 1.18, 'і': 1.3 };
 // The lips of в only come near each other, so it hums almost like a vowel and hardly hisses.
@@ -331,14 +343,20 @@ export function* renderTract(take, options = {}, shapes = mouthShapes(take, { ..
   const reflect = (e, x) => { const y = e.b0 * x + e.b1 * e.x - e.a1 * e.y; e.x = x; e.y = y; return y; };
   radiate(nostril, An[NOSE - 1]);
 
-  const out = new Float64Array(length), STEP = 24, goal = new Float64Array(M), dr = new Float64Array(M);
+  const atVelum = meeting(), atTongue = meeting(), atPocket = meeting();
+  const portAt = x => { const i = Math.floor(x); return palate[i] + (palate[Math.min(N - 1, i + 1)] - palate[i]) * (x - i); };
+  const neckAt = x => { const i = Math.floor(x); return 0.00035 * o.wall * (neck[i] + ((neck[i + 1] ?? neck[i]) - neck[i]) * (x - i)); };
+  const out = new Float64Array(length), STEP = 12, goal = new Float64Array(M), dr = new Float64Array(M);
   const flat = shapes.areas;
   let mouth = 1, dMouth = 0, mouthOpen = 1, noseOpen = true;
-  let puffing = 1, dark = false, sideOpen = false, sideArea = 0, sumS = 1, teeth = 0, mist = 0, wall = 0, av = 0, ah = 0, af = 0, port = 0, place = 16, lastLip = 0, lastNose = 0, throat = 0, throat2 = 0, sumJ = 1, sumP = 1, spread = 0, oq = 0.6;
+  let puffing = 1, dark = false, sideOpen = false, teeth = 0, mist = 0, wall = 0, dWall = 0, dAv = 0, av = 0, ah = 0, af = 0, port = 0, place = 16, lastLip = 0, lastNose = 0, throat = 0, throat2 = 0, impedance = 1, dImpedance = 0, deep = 0, dNose = 0, spread = 0, oq = 0.6;
   // Flow derivative per second, back to the size the rest of the chain expects.
   const air = new Biquad('lowpass', rate).set(o.air, -2);
   // Rounded lips hide the upper overtones more than in a real mouth, whose cheeks and lips also ring.
   const gloss = new Biquad('peaking', rate), round = perSound(plan, s => s.key === 'о' || s.key === 'у' ? 2 : 1, 0.02);
+  // Waves shorter than the mouth is wide no longer run along it, and one row of sections loses them. A live voice
+  // keeps its overtones up to 15 kHz, so they get their strength back here. Hisses need only a part of that.
+  const crown = new Biquad('highshelf', rate), struck = perSound(plan, s => s.c === 'P' ? 1 : 0), hissing = perSound(plan, s => s.key === 'з' || s.key === 'ж' || s.key === 'в' ? o.crownBuzz : 'PAF'.includes(s.c) && s.key !== 'г' ? 1 : 0);
   const scale = plan.gain * rate / 48000 * 0.01, dry = new Float32Array(length), convert = resampler(dry, rate, OUT_RATE, sound);
   let loud = 0, slope = 0;
   for (let from = 0; from < length; from += BLOCK) {
@@ -358,7 +376,7 @@ export function* renderTract(take, options = {}, shapes = mouthShapes(take, { ..
         r[j] = (A[j] - A[j + 1]) / (A[j] + A[j + 1]);
         dr[j] = ((goal[j] - goal[j + 1]) / (goal[j] + goal[j + 1]) - r[j]) / STEP;
       }
-      wall = 0.00035 * o.wall * (neck[i] + ((neck[i + 1] ?? neck[i]) - neck[i]) * f);
+      wall = neckAt(x); dWall = (neckAt(later) - wall) / STEP;
       mist = o.mist * at(airy, cr, t) / Math.max(1, at(level, cr, t)); // Hums are raised later; their breath must not rise with them.
       puffing = Math.min(1.5, (at(voice, cr, t) / 0.7) ** o.lively);
       mouthOpen = Math.min(1, shapes.frames[i].tightest / 1.2);
@@ -366,7 +384,7 @@ export function* renderTract(take, options = {}, shapes = mouthShapes(take, { ..
       for (let j = 0; j < M; j++) loss[j] = 1 - o.loss * Math.min(0.05, 0.0032 + 0.0030 / Math.sqrt(A[j]));
       for (let j = 1; j < M; j++) { const g = o.damp * Math.min(A[j - 1], A[j]); ahead[j - 1] = g / A[j - 1]; behind[j] = g / A[j]; }
       ahead[M - 1] = 0;
-      av = at(strength, cr, t); zipper.set(at(c.tilt, cr, t) * o.edge * at(vigour, cr, t), -3); ah = at(c.ah, cr, t); af = at(c.af, cr, t) * at(rush, cr, t); oq = at(m.oq, cr, t);
+      av = at(strength, cr, t); dAv = (at(strength, cr, t + STEP / rate) - av) / STEP; zipper.set(at(c.tilt, cr, t) * o.edge * at(vigour, cr, t), -3); ah = at(c.ah, cr, t); af = at(c.af, cr, t) * at(rush, cr, t); oq = at(m.oq, cr, t);
       // Between phrases nothing sounds, so nothing is computed.
       if (av + ah + af < 1e-6) {
         let e = 0;
@@ -374,27 +392,32 @@ export function* renderTract(take, options = {}, shapes = mouthShapes(take, { ..
         for (let j = 0; j < NOSE; j++) e = Math.max(e, Math.abs(Rn[j]), Math.abs(Ln[j]));
         if (e < 0.05) { for (const x of [R, L, Rn, Ln, Rp, Lp]) x.fill(0); lip.x = lip.y = nostril.x = nostril.y = lastLip = lastNose = throat = throat2 = 0; n += STEP - 1; continue; }
       }
-      port = palate[i] + (palate[Math.min(N - 1, i + 1)] - palate[i]) * f;
-      An[0] = 1e-4 + 1.6 * port ** 1.5;
-      rn[0] = (An[0] - An[1]) / (An[0] + An[1]);
+      port = portAt(x);
+      const nose = 1e-4 + 1.6 * port ** 1.5, nose2 = 1e-4 + 1.6 * portAt(later) ** 1.5;
+      rn[0] = (nose - An[1]) / (nose + An[1]); dNose = ((nose2 - An[1]) / (nose2 + An[1]) - rn[0]) / STEP;
       // With the palate shut and the last hum gone, the nose has nothing to do.
       if (port > 1e-4) noseOpen = true;
       else if (noseOpen) { let e = 0; for (let q = 0; q < NOSE; q++) e = Math.max(e, Math.abs(Rn[q]), Math.abs(Ln[q])); if (e < 0.02) { noseOpen = false; Rn.fill(0); Ln.fill(0); lastNose = 0; } }
       place = a.place; teeth = a.teeth ? o.teeth : 0; dark = a.dark; // The jet strikes the teeth and hisses there, not at the tongue.
-      sideArea = o.lateral * at(aside, cr, t); sumS = A[TONGUE] + A[TONGUE + 1] + sideArea;
-      if (sideArea > 1e-3) sideOpen = true; else if (sideOpen) { sideOpen = false; Rs.fill(0); Ls.fill(0); }
+      const side = o.lateral * at(aside, cr, t), side2 = o.lateral * at(aside, cr, t + STEP / rate);
+      if (Math.max(side, side2) > 1e-3) sideOpen = true; else if (sideOpen) { sideOpen = false; Rs.fill(0); Ls.fill(0); }
       // Turbulent air in front of a narrowing drains the small cavity there.
       for (let j = place + 1; j < M; j++) loss[j] *= 1 - o.drain * Math.min(1, af * 2);
       for (let j = 0; j < M; j++) { stay[j] = (1 - ahead[j] - behind[j]) * loss[j]; ahead[j] *= loss[j]; behind[j] *= loss[j]; }
       radiate(lip, A[M - 1]);
       hiss.set(at(c.nf, cr, t) * (at(c.nf, cr, t) > 5000 ? o.keen : 1), Math.max(0.5, at(c.nq, cr, t) * (at(c.nf, cr, t) > 5000 ? o.narrow : 0.55)));
+      deep = o.body * at(bright, cr, t) + o.thud * at(struck, cr, t); // The jet of с and ц also rustles softly below its whistle, and a burst thuds.
       if (dark) hollowHiss.set(at(c.nf, cr, t), 1.6);
       // Folds stand apart for voiceless breath and stay slightly open in soft voices.
       spread = o.leak + 0.02 * clamp(oq - 0.55, 0, 0.3) + 0.10 * ease(ah * 8) * (1 - ease(av * 6));
-      sumJ = A[VELUM] + A[VELUM + 1] + An[0]; sumP = A[POCKET] + A[POCKET + 1] + pocketArea;
+      meet(atVelum, A[VELUM], A[VELUM + 1], nose, goal[VELUM], goal[VELUM + 1], nose2, STEP);
+      meet(atPocket, A[POCKET], A[POCKET + 1], pocketArea, goal[POCKET], goal[POCKET + 1], pocketArea, STEP);
+      if (sideOpen) meet(atTongue, A[TONGUE], A[TONGUE + 1], side, goal[TONGUE], goal[TONGUE + 1], side2, STEP);
+      impedance = RHO * C / A[0]; dImpedance = (RHO * C / goal[0] - impedance) / STEP;
     }
+    av += dAv;
     // Airflow through the folds reacts to the pressure the throat sends back.
-    const back = L[0] * stay[0] + L[1] * ahead[0], z = RHO * C / A[0], lung = o.pressure * av * av;
+    const back = L[0] * stay[0] + L[1] * ahead[0], z = impedance += dImpedance, lung = o.pressure * av * av;
     // Real folds close like a zip, not all at once, which rounds the edge of every pulse.
     const Ag = o.opening * Math.max(0, zipper.run(opening[n])) + spread, drive = lung - 2 * back;
     const k2 = 0.5 * RHO * 1.2 / (Ag * Ag), k1 = z + 1.2e-2 * 1.8e-2 / (Ag ** 3) * 0.3;
@@ -403,12 +426,12 @@ export function* renderTract(take, options = {}, shapes = mouthShapes(take, { ..
     const puff = 1 - voiced + voiced * (0.15 + 1.5 * opening[n]);
     // Breath leaving an open mouth: faint, above 7 kHz, in time with the folds. Without it the mouth sounds covered.
     out[n] += mistEdge.run(mistTone.run(white)) * Math.min(1.2, av) * puffing * (0.25 + opening[n]) * mouthOpen * mist;
-    const gust = breathTone.run(white) * (ah + 0.02 * av) * puff * 900 * o.breath;
+    const soft = breathTone.run(white), gust = soft * (ah + 0.02 * av) * puff * 900 * o.breath;
     const into = back + z * u + gust;
 
     // Scattering between neighbouring sections.
     // The long cavity in front of к and х lets only its own pitch through.
-    const raw = hiss.run(white), hissNow = (dark ? 2 * hollowHiss.run(raw) : raw) * af * 5200 * o.hiss * (1 + 0.8 * voiced * (opening[n] - 0.5));
+    const raw = hiss.run(white) + deep * soft, hissNow = (dark ? 2 * hollowHiss.run(raw) : raw) * af * 5200 * o.hiss * (1 + 0.8 * voiced * (opening[n] - 0.5));
     const spot = Math.min(M - 1, place + 1 + teeth);
     let before = R[0], here = R[0], lastL = L[0], right = here * stay[0] + R[1] * ahead[0];
     R[0] = into;
@@ -429,7 +452,8 @@ export function* renderTract(take, options = {}, shapes = mouthShapes(take, { ..
       before = here; here = R[k]; lastL = l;
       const nextRight = here * c0 + before * b + R[k + 1] * a;
       if (j === VELUM) {
-        const nose = Ln[0] * lossN[0], p = 2 * (A[j] * right + A[k] * left + An[0] * nose) / sumJ;
+        slip(atVelum); rn[0] += dNose;
+        const nose = Ln[0] * lossN[0], p = atVelum.a * right + atVelum.b * left + atVelum.c * nose;
         L[j] = p - right; R[k] = p - left;
         // Nasal branch.
         let rr = Rn[0] * lossN[0], was = Rn[0], now = Rn[0], wasL = Ln[0]; Rn[0] = p - nose;
@@ -444,14 +468,16 @@ export function* renderTract(take, options = {}, shapes = mouthShapes(take, { ..
         Ln[NOSE - 1] = reflected;
         out[n] += uN - lastNose; lastNose = uN;
       } else if (j === TONGUE) {
-        const side = Ls[0] * 0.98, p = 2 * (A[j] * right + A[k] * left + sideArea * side) / sumS, last = o.hollow - 1;
+        slip(atTongue);
+        const side = Ls[0] * 0.98, p = atTongue.a * right + atTongue.b * left + atTongue.c * side, last = o.hollow - 1;
         L[j] = p - right; R[k] = p - left;
         const end = Rs[last] * 0.98;
         for (let q = last; q > 0; q--) Rs[q] = Rs[q - 1];
         for (let q = 0; q < last; q++) Ls[q] = Ls[q + 1];
         Rs[0] = p - side; Ls[last] = end;
       } else {
-        const side = Lp[0] * 0.93, p = 2 * (A[j] * right + A[k] * left + pocketArea * side) / sumP;
+        slip(atPocket);
+        const side = Lp[0] * 0.93, p = atPocket.a * right + atPocket.b * left + atPocket.c * side;
         L[j] = p - right; R[k] = p - left;
         const end = Rp[POCKET_LENGTH - 1] * 0.93;
         for (let q = POCKET_LENGTH - 1; q > 0; q--) Rp[q] = Rp[q - 1];
@@ -466,16 +492,17 @@ export function* renderTract(take, options = {}, shapes = mouthShapes(take, { ..
     out[n] += uL - lastLip; lastLip = uL;
     // The voice bar of б, д, ґ reaches the air through the throat walls.
     throat += (into + back - throat) * 0.035; throat2 += (throat - throat2) * 0.035;
-    out[n] += throat2 * wall;
+    out[n] += throat2 * (wall += dWall);
   }
   for (let n = from; n < stop; n++) {
     if (n % 64 === 0) {
       const t = n / rate, dim = m.dim ? 1 - 0.62 * at(m.dim, cr, t) : 1;
       air.set(o.air * dim + 3800 * at(bright, cr, t) * Math.min(1, 3 * at(c.af, cr, t)), -2);
+      crown.set(o.crownAt, 0.8, o.crown * dim * (1 - (1 - o.crownHiss) * at(hissing, cr, t) - o.crownHiss * at(struck, cr, t)));
       gloss.set(3300, 0.55, o.gloss * (at(round, cr, t) - 1));
       loud = at(level, cr, t) * scale; slope = (at(level, cr, t + 64 / rate) * scale - loud) / 64;
     }
-    dry[n] = gloss.run(air.run(out[n])) * loud * full;
+    dry[n] = gloss.run(crown.run(air.run(out[n]))) * loud * full;
     loud += slope;
   }
   yield convert(stop, stop === length);

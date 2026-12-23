@@ -10,7 +10,8 @@ import { WORLD_HALF, isMobileDevice, worldSettings } from './WorldSettings';
 import { riverWorld } from './rivers/RiverWorld';
 import { coastRadius, fbm } from './IslandGenerator';
 import { TerrainTileType } from '../terrain/types/TerrainTypes';
-import { BUSH_MATERIAL, CROWN_LOD_MATERIAL, TREE_MATERIAL, TreeLods, foliageMaterialOf, getTreeLods, loadTreeModels, rebuildTreeLeaves, stepTreeWind } from './TreeModels';
+import { withBark } from './BarkTexture';
+import { BUSH_MATERIAL, CAP_TREE_MATERIAL, CROWN_LOD_MATERIAL, TREE_MATERIAL, TreeLods, foliageMaterialOf, getTreeLods, loadTreeModels, rebuildTreeLeaves, stepTreeWind } from './TreeModels';
 import { getTreeBillboard, TREE_BILLBOARD_MATERIAL } from './TreeBillboards';
 import { HEDGE_HEIGHT, HEDGE_TILE, HEDGE_TYPE } from './Hedge';
 import { HEDGE_CORNERS, HEDGE_DIRECTIONS, hedgeLods, loadHedgeShapes, resetHedgeLeaves } from './HedgeModels';
@@ -191,12 +192,12 @@ export interface PropSaveData {
 // ------------------------------------------------------------------ shared materials
 
 const M = {
-  bark: new THREE.MeshLambertMaterial({ color: 0x6b4426 }),
+  bark: withBark(new THREE.MeshLambertMaterial({ color: 0x6b4426 })),
   pine: withSnowCover(new THREE.MeshLambertMaterial({ color: 0x2f6b3a })),
   leaf: withSnowCover(new THREE.MeshLambertMaterial({ color: 0x4f9a3c })),
   mapleLeaf: withSnowCover(new THREE.MeshLambertMaterial({ color: 0xe8861e })),
   birchLeaf: withSnowCover(new THREE.MeshLambertMaterial({ color: 0xa8cc48 })),
-  birchBark: new THREE.MeshLambertMaterial({ color: 0xe6e1d4 }),
+  birchBark: withBark(new THREE.MeshLambertMaterial({ color: 0xe6e1d4 })),
   bush: withSnowCover(new THREE.MeshLambertMaterial({ color: 0x3f8a3a })),
   rock: withSnowCover(new THREE.MeshLambertMaterial({ color: 0x8a8580, flatShading: true })),
   wood: new THREE.MeshLambertMaterial({ color: 0xa87444 }),
@@ -753,6 +754,17 @@ export class PropSystem {
     const crownWarm = new THREE.InstancedMesh(warm.geometry, [
       CROWN_LOD_MATERIAL, acquireInstancedDither(CROWN_LOD_MATERIAL), acquireDistanceDither(CROWN_LOD_MATERIAL, TREE_FADE_RANGE),
     ], 1);
+    const capWarm = new THREE.InstancedMesh(warm.geometry, [
+      acquireInstancedDither(CAP_TREE_MATERIAL), acquireDistanceDither(CAP_TREE_MATERIAL, TREE_FADE_RANGE),
+    ], 1);
+    capWarm.visible = false;
+    capWarm.name = 'CapTreePrewarm';
+    this.group.add(capWarm);
+    // A chopped oak is a plain mesh, solid and then dissolving
+    const capWarm2 = new THREE.Mesh(warm.geometry, [CAP_TREE_MATERIAL, acquireDither(CAP_TREE_MATERIAL, true)]);
+    capWarm2.visible = false;
+    capWarm2.name = 'CapTreePrewarm2';
+    this.group.add(capWarm2);
     crownWarm.visible = false;
     crownWarm.name = 'CrownLodPrewarm';
     this.group.add(crownWarm);

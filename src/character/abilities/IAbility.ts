@@ -44,7 +44,7 @@ export interface CharacterContext {
   canMantle?: boolean;
   isMantling?: boolean;
   isBuildModeActive?: boolean;
-  activeWeapon: number; // held tool visual: 0=none, 6=axe, 10=watering can, 11=seeds, 12=pickaxe
+  activeWeapon: number; // held tool visual: 0=none, 6=axe, 10=watering can, 11=seeds, 12=pickaxe, 14=shovel, 17=hammer
   isAiming: boolean;
   /**
    * RMB held with the shovel or something plantable in hand: where the crosshair meets the ground

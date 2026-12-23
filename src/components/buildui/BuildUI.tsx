@@ -71,9 +71,9 @@ export const ModeBar: React.FC<{
 };
 
 /** Right: the column of tool buttons. */
-/** `row`: one line on short screens, above the phones' build rings. */
+/** `row`: one line in landscape, above the build rings. */
 export const ToolColumn: React.FC<{ row?: boolean; children: React.ReactNode }> = ({ row, children }) => (
-  <div className={`absolute right-3 top-1/2 -translate-y-1/2 touch:top-20 touch:translate-y-0 short:top-16 pointer-events-auto flex flex-col gap-2.5 touch:gap-2 short:gap-1.5 ${row ? 'short:flex-row' : 'short:grid short:grid-cols-2'}`}>
+  <div className={`absolute right-3 top-1/2 -translate-y-1/2 touch:top-20 touch:translate-y-0 short:top-16 pointer-events-auto flex flex-col gap-2.5 touch:gap-2 short:gap-1.5 ${row ? 'landscape:flex-row' : 'short:grid short:grid-cols-2'}`}>
     {children}
   </div>
 );

@@ -187,7 +187,7 @@ try {
   const data = { tileSize, columns, pieces: entries.map(({ id }) => id) };
   manifest.href = `data:application/json,${encodeURIComponent(JSON.stringify(data, null, 2) + '\n')}`;
   manifest.hidden = false;
-  status.textContent = 'Save both files to src/building.';
+  status.textContent = 'Save the PNG to art/src/building and the manifest to src/building, then run python tools/pack-images.py building-previews.';
 } catch (error) {
   status.textContent = String(error);
   throw error;

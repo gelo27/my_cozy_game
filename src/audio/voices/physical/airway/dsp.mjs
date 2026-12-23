@@ -30,6 +30,10 @@ export class Biquad {
     } else if (this.type === 'bandpass') {
       const al = s / (2 * Q);
       b0 = al; b1 = 0; b2 = -al; a0 = 1 + al; a1 = -2 * c; a2 = 1 - al;
+    } else if (this.type === 'highshelf') {
+      const A = 10 ** (gain / 40), k = 2 * Math.sqrt(A) * s / (2 * Q);
+      b0 = A * (A + 1 + (A - 1) * c + k); b1 = -2 * A * (A - 1 + (A + 1) * c); b2 = A * (A + 1 + (A - 1) * c - k);
+      a0 = A + 1 - (A - 1) * c + k; a1 = 2 * (A - 1 - (A + 1) * c); a2 = A + 1 - (A - 1) * c - k;
     } else {
       const al = s / (2 * 10 ** (Q / 20)), k = this.type === 'lowpass' ? 1 - c : 1 + c;
       b0 = b2 = k / 2; b1 = this.type === 'lowpass' ? k : -k; a0 = 1 + al; a1 = -2 * c; a2 = 1 - al;

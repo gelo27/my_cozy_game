@@ -1,5 +1,0 @@
-russian-stress.bin is made from the tables of https://github.com/Badestrand/russian-dictionary
-(c) OpenRussian.org and its contributors, CC BY-SA 4.0: https://creativecommons.org/licenses/by-sa/4.0/
-
-Changes: only the stressed vowel of each word form is kept, packed as rules for word endings.
-The packed table russian-stress.bin is shared under the same licence, CC BY-SA 4.0.

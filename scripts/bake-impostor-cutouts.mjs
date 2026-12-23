@@ -281,7 +281,7 @@ function padPoly(poly, targetLength) {
 }
 
 // 1. Trees
-const treeImg = readPng('src/world/assets/tree-impostors.png');
+const treeImg = readPng('art/src/world/assets/tree-impostors.png');
 const treeJson = JSON.parse(fs.readFileSync('src/world/assets/tree-impostors.json', 'utf8'));
 let treeOrigArea = 0;
 let treeNewArea = 0;
@@ -307,7 +307,7 @@ fs.writeFileSync('src/world/assets/tree-impostors.json', JSON.stringify(treeJson
 console.log(`Trees fill area: ${((treeNewArea / treeOrigArea) * 100).toFixed(1)}% (saved ${(100 - (treeNewArea / treeOrigArea) * 100).toFixed(1)}%)`);
 
 // 2. Crops
-const cropImg = readPng('src/farming/assets/crop-impostors.png');
+const cropImg = readPng('art/src/farming/assets/crop-impostors.png');
 const cropJson = JSON.parse(fs.readFileSync('src/farming/assets/crop-impostors.json', 'utf8'));
 let cropOrigArea = 0;
 let cropNewArea = 0;

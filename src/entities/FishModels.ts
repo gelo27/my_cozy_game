@@ -1,6 +1,5 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { shapeFishGeometry } from './FishFlockSystem';
 
 const models = new Map<string, { geometry: THREE.BufferGeometry; lip: number }>();
 let loading: Promise<void> | undefined;
@@ -28,6 +27,37 @@ export function loadFishModels(): Promise<void> {
 
 export function fishLip(id: string): number {
   return models.get(id)?.lip ?? 0.48;
+}
+
+/**
+ * Tapers a segmented box (length along Z) into a stylised fish: pointed snout at +Z, full belly,
+ * narrow peduncle and a flat, flared tail at -Z.
+ */
+function shapeFishGeometry(geometry: THREE.BufferGeometry, length: number): void {
+  const pos = geometry.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    let x = pos.getX(i);
+    let y = pos.getY(i);
+    const z = pos.getZ(i);
+    const nz = z / length;
+    if (nz > 0.4) {
+      x *= 0.1;
+      y *= 0.2;
+    } else if (nz > 0.1) {
+      x *= 0.8;
+      y *= 0.9;
+    } else if (nz > -0.2) {
+      // full body
+    } else if (nz > -0.4) {
+      x *= 0.2;
+      y *= 0.5;
+    } else {
+      x *= 0.05; // tail is flat
+      y *= 1.5; // and flares out
+    }
+    pos.setXYZ(i, x, y, z);
+  }
+  geometry.computeVertexNormals();
 }
 
 export function fishModel(id: string, length: number, fallbackTint: number): THREE.BufferGeometry {

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import atlasUrl from './assets/crop-impostors.png?url';
+import atlasUrl from './assets/crop-impostors.webp?url';
 import frames from './assets/crop-impostors.json';
 import { FOLIAGE_NIGHT_LIGHTS, injectNightLights } from '../world/NightLighting';
 import { injectPlantBillboard } from '../world/PlantBillboard';

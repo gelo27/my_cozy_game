@@ -1,7 +1,9 @@
 import React, { useRef, useState, useEffect, useSyncExternalStore } from 'react';
-import { ArrowUp, ArrowDown, Move, Hand, Footprints, Sparkles, LogOut, Octagon } from 'lucide-react';
+import { ArrowUp, ArrowDown, Move, Hand, Footprints, Sparkles, CarFront } from 'lucide-react';
 import { InputManager } from '../input/InputManager';
 import { t } from '../i18n/i18n';
+import { useNearRide, useRide } from './promptStore';
+import { TouchDriveControls } from './TouchDriveControls';
 import type { BulldozerController } from '../vehicle/BulldozerController';
 
 interface ControlsOverlayProps {
@@ -14,6 +16,8 @@ interface ControlsOverlayProps {
 export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({ inputManager, telemetry, bulldozer }) => {
   const dozer = useSyncExternalStore(bulldozer.subscribe, bulldozer.getControls);
   const drivingDozer = dozer !== 'off';
+  const ride = useRide();
+  const nearRide = useNearRide();
   const [isTouchDevice, setIsTouchDevice] = useState(false);
   const joystickTouchIdRef = useRef<number | null>(null);
   const joystickOriginRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -89,6 +93,14 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({ inputManager, 
     }
   };
 
+  // The joystick unmounts under the thumb when the player gets in: its touchend never arrives
+  useEffect(() => {
+    if (!ride) return;
+    joystickTouchIdRef.current = null;
+    setIsJoystickActive(false);
+    setJoystickThumbPos({ x: 0, y: 0 });
+  }, [ride]);
+
   const updateJoystickPos = (touch: React.Touch, originX: number, originY: number) => {
     if (!inputManager) return;
     const dx = touch.clientX - originX;
@@ -151,7 +163,8 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({ inputManager, 
           )}
         </div>
       )}
-      {isTouchDevice && (
+      {isTouchDevice && ride && inputManager && <TouchDriveControls ride={ride} dozer={dozer} inputManager={inputManager} />}
+      {isTouchDevice && !ride && (
         <>
           {/* Floating joystick: touch anywhere in the lower-left area */}
           <div
@@ -160,7 +173,7 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({ inputManager, 
             onTouchMove={handleLeftZoneTouchMove}
             onTouchEnd={handleLeftZoneTouchEnd}
             onTouchCancel={handleLeftZoneTouchEnd}
-            className="pointer-events-auto absolute bottom-20 short:bottom-14 [html[data-building]_&]:bottom-[150px] short:[html[data-building]_&]:bottom-[120px] short:[html[data-radial-menu]_&]:!bottom-4 [html[data-building]_&]:h-[45%] left-0 w-[45%] h-[55%] touch-none z-20"
+            className="pointer-events-auto absolute bottom-20 short:bottom-14 [html[data-building]_&]:bottom-[150px] short:[html[data-building]_&]:bottom-[120px] landscape:[html[data-radial-menu]_&]:!bottom-4 [html[data-building]_&]:h-[45%] left-0 w-[45%] h-[55%] touch-none z-20"
           >
             {isJoystickActive && joystickCenterPos ? (
               <div
@@ -180,32 +193,15 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({ inputManager, 
           </div>
 
           {/* Action cluster, kept above the hotbar */}
-          {drivingDozer ? (
-            <div className="pointer-events-auto absolute bottom-20 right-3 short:bottom-3 short:right-2 grid grid-cols-2 gap-2 justify-items-end">
-              <button type="button" aria-label={t('dozer.exit')} onClick={() => {
-                if (inputManager) inputManager.touchState.interactJustPressed = true;
-              }} className={`${roundBtn} w-12 h-12`}>
-                <LogOut className="w-5 h-5" />
-              </button>
-              <button type="button" aria-label={t('dozer.brake')} onTouchStart={tap('jumpJustPressed')}
-                onTouchEnd={releaseJump} onTouchCancel={releaseJump} className={`${roundBtn} w-12 h-12`}>
-                <Octagon className="w-5 h-5" />
-              </button>
-              <button type="button" aria-pressed={dozer !== 'raised'} onClick={() => {
-                if (inputManager) inputManager.touchState.bladeToggleJustPressed = true;
-              }} className={`${roundBtn} col-span-2 min-h-12 gap-1.5 px-3 text-xs font-semibold ${dozer !== 'raised' ? '!bg-amber-100' : ''}`}>
-                {dozer === 'raised' ? <ArrowDown className="w-4 h-4" /> : <ArrowUp className="w-4 h-4" />}
-                {bladeAction}
-              </button>
-            </div>
-          ) : (
           <div className="pointer-events-auto absolute bottom-20 right-3 short:bottom-3 short:right-2 [html[data-fishing]_&]:hidden [html[data-building]_&]:hidden grid grid-cols-2 gap-2 items-end select-none">
             <button
               onTouchStart={tap('interactJustPressed')}
               onTouchEnd={release('interactHeld')}
               onTouchCancel={release('interactHeld')}
-              className={`${roundBtn} w-12 h-12`} title={t('touch.interact')}>
-              <Hand className="w-5 h-5" />
+              className={`${roundBtn} w-12 h-12 ${nearRide ? '!bg-amber-400 !text-white !border-amber-300' : ''}`}
+              title={t(nearRide ? 'drive.enter' : 'touch.interact')}
+              aria-label={t(nearRide ? 'drive.enter' : 'touch.interact')}>
+              {nearRide ? <CarFront className="w-6 h-6" /> : <Hand className="w-5 h-5" />}
             </button>
             <button
               onTouchStart={(e) => {
@@ -246,7 +242,6 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({ inputManager, 
               <ArrowUp className="w-7 h-7" />
             </button>
           </div>
-          )}
         </>
       )}
     </div>
