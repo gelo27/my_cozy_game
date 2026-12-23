@@ -683,6 +683,28 @@ class AudioEngine {
     osc.stop(t + 0.25);
   }
 
+  private lastWheelTick = 0;
+  /** Light mechanical click of the build catalog's rings, one per step (skipped when they fly by faster). */
+  public playWheelTick(low = false): void {
+    const ctx = this.context;
+    const out = this.output();
+    if (!ctx || !out) return;
+    const t = ctx.currentTime;
+    if (t - this.lastWheelTick < 0.03) return;
+    this.lastWheelTick = t;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(low ? 560 : 880, t);
+    osc.frequency.exponentialRampToValueAtTime(110, t + 0.022);
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.linearRampToValueAtTime(0.06, t + 0.002);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.024);
+    osc.connect(gain).connect(out);
+    osc.start(t);
+    osc.stop(t + 0.026);
+  }
+
   /**
    * UI piece selection click
    */

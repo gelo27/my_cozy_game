@@ -1,6 +1,6 @@
 import { t, useLang, localName } from '../i18n/i18n';
 import type { TKey } from '../i18n/en';
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import {
   LayoutGrid,
   Square,
@@ -38,6 +38,7 @@ import {
   X,
   ScrollText,
   FilePlus2,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { BuildingPieceType, BuildingTelemetry, DormerAction, HouseRoofKind, PieceCategory } from '../building/types/BuildingTypes';
 import { DORMER_STYLES } from '../building/RoofDormers';
@@ -49,7 +50,8 @@ import buildingAtlas from '../building/building-previews.json';
 import { DEFAULT_ROOF_STYLE, ROOF_STYLES, RoofStyle } from '../building/ProceduralRoofSystem';
 import { DEFAULT_ROOF_ATTIC_FINISH, ROOF_ATTIC_FINISHES } from '../building/WallpaperCatalog';
 import { InputManager } from '../input/InputManager';
-import { AimStatus, Chip, Crosshair, ModeBar, PrimaryAction, Shelf, ShelfCard, ShelfSection, ToolButton, ToolColumn } from './buildui/BuildUI';
+import { AimStatus, Chip, Crosshair, ModeBar, PrimaryAction, Shelf, ShelfCard, ShelfSection, ToolButton, ToolColumn, panel } from './buildui/BuildUI';
+import { RadialBuildMenu, placeButtonStyle, useRadialSize, type RadialGroup } from './buildui/RadialBuildMenu';
 
 const WindowGlyph: React.FC<{ shape: 'single' | 'arch' | 'palladian' | 'round' | 'bay' }> = ({ shape }) => (
   <svg viewBox="0 0 32 32" className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -477,15 +479,42 @@ const CATEGORY_TABS: { id: PieceCategory | 'ALL'; name: string; icon: React.Reac
   { id: PieceCategory.FURNITURE, name: 'build.cat.furniture', icon: <Sofa className="w-3.5 h-3.5" /> },
 ];
 
+/** The coloured groups of the phones' piece ring; a piece without one goes under its category's name. */
+const RING_GROUPS: Array<{ title: TKey; types: BuildingPieceType[] }> = [
+  { title: 'build.group.floor', types: [BuildingPieceType.WOOD_FLOOR_2X2] },
+  { title: 'build.group.foundation', types: [BuildingPieceType.STONE_FOUNDATION_2X2] },
+  { title: 'build.group.rect', types: [BuildingPieceType.WOOD_WALL_WINDOW_1X2, BuildingPieceType.WOOD_WALL_WINDOW_1X1_5, BuildingPieceType.WOOD_WALL_WINDOW_2X2, BuildingPieceType.WOOD_WALL_WINDOW_SINGLE_HUNG] },
+  { title: 'build.group.shaped', types: [BuildingPieceType.WOOD_WALL_WINDOW_ARCH, BuildingPieceType.WOOD_WALL_WINDOW_PALLADIAN, BuildingPieceType.WOOD_WALL_WINDOW_ROUND, BuildingPieceType.WOOD_WALL_WINDOW_BAY] },
+  { title: 'build.group.openings', types: [BuildingPieceType.WOOD_WALL_DOORWAY_2X2, BuildingPieceType.WOOD_WALL_DOORWAY_1X2, BuildingPieceType.WOOD_WALL_DOORWAY_ARCH_1X2, BuildingPieceType.WOOD_WALL_DOORWAY_ARCH_2X2] },
+  { title: 'build.group.single', types: [BuildingPieceType.WOOD_DOOR_SINGLE, BuildingPieceType.DOOR_WHITE_2PANEL_1X2, BuildingPieceType.DOOR_COTTAGE_WINDOW_1X2, BuildingPieceType.DOOR_COLONIAL_6PANEL_1X2, BuildingPieceType.WOOD_DOOR_ARCH] },
+  { title: 'build.group.double', types: [BuildingPieceType.WOOD_DOOR_DOUBLE, BuildingPieceType.DOOR_GRAND_SIDELITES_2X2, BuildingPieceType.DOOR_FRENCH_2X2] },
+  { title: 'build.group.straight', types: [BuildingPieceType.WOOD_RAILING_2M, BuildingPieceType.WOOD_RAILING_1M, BuildingPieceType.WHITE_DECORATIVE_FENCE_1M] },
+  { title: 'build.group.forStairs', types: [BuildingPieceType.WOOD_STAIR_RAILING_2X1, BuildingPieceType.WOOD_STAIR_RAILING_2X3] },
+  { title: 'build.group.sections', types: [BuildingPieceType.ROOF_GABLE_2X2, BuildingPieceType.ROOF_HIP_2X2, BuildingPieceType.ROOF_SHED_2X2, BuildingPieceType.ROOF_GAMBREL_2X2, BuildingPieceType.ROOF_MANSARD_2X2] },
+  { title: 'build.group.chimney', types: [BuildingPieceType.ROOF_STONE_CHIMNEY] },
+  { title: 'build.group.tables', types: [BuildingPieceType.FURN_DINING_TABLE, BuildingPieceType.FURN_COFFEE_TABLE] },
+  { title: 'build.group.seats', types: [BuildingPieceType.FURN_WOOD_CHAIR, BuildingPieceType.FURN_ARMCHAIR, BuildingPieceType.FURN_SOFA] },
+  { title: 'build.group.beds', types: [BuildingPieceType.FURN_BED_SINGLE, BuildingPieceType.FURN_BED_DOUBLE] },
+  { title: 'build.group.storage', types: [BuildingPieceType.FURN_WARDROBE, BuildingPieceType.FURN_DRESSER, BuildingPieceType.FURN_NIGHTSTAND, BuildingPieceType.FURN_BOOKSHELF] },
+  { title: 'build.group.light', types: [BuildingPieceType.FURN_CHANDELIER, BuildingPieceType.FURN_TABLE_LAMP, BuildingPieceType.FURN_STONE_FIREPLACE] },
+  { title: 'build.cat.walls', types: [BuildingPieceType.GLASS_WALL_2X3, BuildingPieceType.GLASS_WALL_1X3] },
+  { title: 'build.cat.doors', types: [BuildingPieceType.GLASS_DOORWAY_1X3, BuildingPieceType.GLASS_DOOR_1X3] },
+  { title: 'build.cat.roofs', types: [BuildingPieceType.GLASS_ROOF_GABLE_2X2, BuildingPieceType.GLASS_ROOF_SHED_2X2] },
+];
+const RING_GROUP_OF = new Map(RING_GROUPS.flatMap(({ title, types }) => types.map((type) => [type, title] as const)));
 
 const CARD_LABEL = 'text-[9px] font-bold leading-[1.15] text-center px-1 w-full line-clamp-2 break-words';
+/** Preview size on the phones' ring, px */
+const RING_PREVIEW = 58;
 const BUILDING_PREVIEW_TILES = new Map(buildingAtlas.pieces.map((id, index) => [id, index]));
 
-function BuildingPreview({ tile, fallback }: { tile: number | undefined; fallback: React.ReactNode }) {
+function BuildingPreview({ tile, fallback, size }: { tile: number | undefined; fallback: React.ReactNode; size?: number }) {
   if (tile === undefined) {
+    if (size) return <span className="flex items-center justify-center [&_svg]:w-9 [&_svg]:h-9" style={{ height: size }}>{fallback}</span>;
     return <span className="text-[#7a5a35] [&_svg]:w-6 [&_svg]:h-6 touch:[&_svg]:w-5 touch:[&_svg]:h-5 mt-2">{fallback}</span>;
   }
-  const { tileSize, columns } = buildingAtlas;
+  const { columns } = buildingAtlas;
+  const tileSize = size ?? buildingAtlas.tileSize;
   return (
     <span
       aria-hidden="true"
@@ -494,10 +523,62 @@ function BuildingPreview({ tile, fallback }: { tile: number | undefined; fallbac
         width: tileSize,
         height: tileSize,
         backgroundImage: `url(${buildingAtlasUrl})`,
+        backgroundSize: size ? `${columns * size}px auto` : undefined,
         backgroundPosition: `${-(tile % columns) * tileSize}px ${-Math.floor(tile / columns) * tileSize}px`,
       }}
     />
   );
+}
+
+/** The active category's pieces for the phones' ring, in coloured groups. */
+function ringGroups(category: PieceCategory | 'ALL' | 'BLUEPRINTS', savedBlueprints: BuildingTelemetry['savedBlueprints']): RadialGroup[] {
+  if (category === 'BLUEPRINTS') {
+    const home = <BuildingPreview tile={undefined} fallback={<Home />} size={RING_PREVIEW} />;
+    return [
+      {
+        id: 'capture',
+        title: t('build.blueprint.tab'),
+        items: [{ id: 'capture', label: t('build.blueprint.capture'), preview: <BuildingPreview tile={undefined} fallback={<FilePlus2 />} size={RING_PREVIEW} /> }],
+      },
+      {
+        id: 'saved',
+        title: t('build.group.myBlueprints'),
+        items: [
+          { id: `blueprint:${STARTER_BLUEPRINT_ID}`, label: t('build.blueprint.cabin'), preview: home },
+          ...(savedBlueprints ?? []).map(({ id, name }) => ({ id: `blueprint:${id}`, label: name, preview: home })),
+        ],
+      },
+    ];
+  }
+  const all = category === 'ALL';
+  const groups = new Map<string, RadialGroup>();
+  const add = (title: string, item: RadialGroup['items'][number]) => {
+    const group = groups.get(title);
+    if (group) group.items.push(item);
+    else groups.set(title, { id: title, title, items: [item] });
+  };
+  for (const item of PIECE_ITEMS) {
+    if (!all && item.category !== category) continue;
+    const def = BUILDING_PIECES[item.type];
+    const categoryName = CATEGORY_TABS.find((tab) => tab.id === item.category)!.name as TKey;
+    // "All" is long: there the groups are the categories themselves
+    add(t(all ? categoryName : RING_GROUP_OF.get(item.type) ?? categoryName), {
+      id: `piece:${item.type}`,
+      label: localName(def),
+      badge: def ? `🌲${def.woodCost}` : undefined,
+      preview: <BuildingPreview tile={BUILDING_PREVIEW_TILES.get(item.type)} fallback={item.icon} size={RING_PREVIEW} />,
+    });
+  }
+  if (all || category === PieceCategory.ROOFS) {
+    for (const item of HOUSE_ROOF_ITEMS) {
+      add(t('build.group.house'), {
+        id: `roof:${item.kind}`,
+        label: t(item.name),
+        preview: <BuildingPreview tile={BUILDING_PREVIEW_TILES.get(`house-roof-${item.kind}`)} fallback={item.icon} size={RING_PREVIEW} />,
+      });
+    }
+  }
+  return [...groups.values()];
 }
 
 function BlueprintNameForm({ count, onSave, onCancel }: { count: number; onSave(name: string): void; onCancel(): void }) {
@@ -566,6 +647,10 @@ export const BuildingHUD: React.FC<BuildingHUDProps> = ({
   const roofStyle = telemetry.currentRoofStyle ?? DEFAULT_ROOF_STYLE;
   const touch = typeof document !== 'undefined' && document.documentElement.classList.contains('touch-ui');
 
+  // Phones get two rings in the corner instead of the shelf
+  const ring = useRadialSize();
+  const [optionsOpen, setOptionsOpen] = useState(false);
+
   const filteredPieces = useMemo(
     () => (activeCategory === 'ALL' ? PIECE_ITEMS : PIECE_ITEMS.filter((item) => item.category === activeCategory)),
     [activeCategory]
@@ -595,11 +680,11 @@ export const BuildingHUD: React.FC<BuildingHUDProps> = ({
   else if (telemetry.gableWindowTool) status = { tone: 'info', text: t('build.gableWindow.aim') };
   else if (selectedPieceType || blueprintSelected)
     status = isValidPlacement
-      ? { tone: 'ok', text: t(blueprintSelected ? 'build.blueprint.ready' : 'bui.ready'), icon: <CheckCircle2 className="w-3.5 h-3.5" /> }
+      ? { tone: 'ok', text: (ring && blueprintName ? `${blueprintName}: ` : '') + t(blueprintSelected ? 'build.blueprint.ready' : 'bui.ready'), icon: <CheckCircle2 className="w-3.5 h-3.5" /> }
       : { tone: 'bad', text: telemetry.placementReason || t('build.blocked'), icon: <AlertCircle className="w-3.5 h-3.5" /> };
   else if (telemetry.selectedWallId) status = { tone: 'info', text: t('bui.selected') };
   else if (aimingAtPieceId) status = { tone: 'bad', text: t(touch ? 'bui.targetTouch' : 'bui.target'), icon: <Trash2 className="w-3.5 h-3.5" /> };
-  else status = { tone: 'info', text: t('bui.pickPiece') };
+  else status = { tone: 'info', text: t(ring ? 'bui.pick' : 'bui.pickPiece') };
 
   const showRoofStyles =
     activeCategory === PieceCategory.ROOFS || (!!selectedPieceType && selectedPieceType.startsWith('ROOF_')) || !!telemetry.isRoofSelected || !!telemetry.houseRoofTool;
@@ -723,12 +808,56 @@ export const BuildingHUD: React.FC<BuildingHUDProps> = ({
     </>
   );
 
-  const anchorActionToShelf = open && activeCategory !== 'BLUEPRINTS';
+  // Phones: the settings of what is selected open by themselves, the rest behind a tool button
+  const hasOptions =
+    namingBlueprint || (!!selectedWindowId && !inHand && !blueprintSelectionStage) || showRoofStyles || !!telemetry.canPlaceGableWindow || !!telemetry.dormer;
+  const optionsFor = namingBlueprint ? 'name' : selectedWindowId && !inHand ? selectedWindowId : telemetry.isRoofSelected ? 'roof' : '';
+  useEffect(() => setOptionsOpen(!!optionsFor), [optionsFor]);
+
+  const ringCategories = useMemo(
+    () => [
+      { id: 'BLUEPRINTS', label: t('build.blueprint.tab'), icon: <ScrollText /> },
+      ...CATEGORY_TABS.map((tab) => ({ id: tab.id as string, label: t(tab.name as TKey), icon: tab.icon })),
+    ],
+    [lang]
+  );
+  const savedKey = savedBlueprints?.map(({ id, name }) => `${id}:${name}`).join('|');
+  const isPhone = !!ring;
+  const groups = useMemo(
+    () => (isPhone ? ringGroups(activeCategory, savedBlueprints) : []),
+    [isPhone, activeCategory, savedKey, lang] // eslint-disable-line react-hooks/exhaustive-deps
+  );
+  const ringSelected = blueprintSelectionStage ? 'capture'
+    : activeBlueprintId ? `blueprint:${activeBlueprintId}`
+    : telemetry.houseRoofTool ? `roof:${telemetry.houseRoofTool}`
+    : selectedPieceType ? `piece:${selectedPieceType}` : null;
+  const selectCategory = (id: string) => {
+    if (id !== 'BLUEPRINTS' && blueprintSelectionStage) onCancelBlueprintTool();
+    setActiveCategory(id as typeof activeCategory);
+  };
+  const pickFromRing = (id: string) => {
+    const value = id.slice(id.indexOf(':') + 1);
+    if (id === 'capture') onStartBlueprintSelection();
+    else if (id.startsWith('blueprint:')) onSelectBlueprint(value);
+    else if (id.startsWith('roof:')) onSelectHouseRoofTool?.(value as HouseRoofKind);
+    else onSelectPiece(value as BuildingPieceType);
+  };
+  // The telemetry re-renders this HUD many times a second: steady callbacks keep the rings out of it
+  const ringActions = useRef({ selectCategory, pickFromRing });
+  ringActions.current = { selectCategory, pickFromRing };
+  const onRingCategory = useCallback((id: string) => ringActions.current.selectCategory(id), []);
+  const onRingPick = useCallback((id: string) => ringActions.current.pickFromRing(id), []);
+  const onRingToggle = useCallback(() => setOpen((v) => !v), []);
+  // The keyboard needs the room while a blueprint is being named
+  const ringOpen = open && !namingBlueprint;
+
+  const anchorActionToShelf = !ring && open && activeCategory !== 'BLUEPRINTS';
   const placementAction = !namingBlueprint && (
     <PrimaryAction
       label={t(blueprintSelectionStage ? 'build.blueprint.chooseHouse' : 'bui.place')}
       disabled={blueprintSelectionStage ? !telemetry.blueprintCanMark : !inHand || ((!!selectedPieceType || blueprintSelected) && !isValidPlacement)}
       aboveShelf={anchorActionToShelf}
+      style={ring ? placeButtonStyle(ring, ringOpen) : undefined}
       onPress={onPlace}
     >
       {blueprintSelectionStage ? <FilePlus2 className="w-6 h-6" /> : <Hammer className="w-7 h-7" />}
@@ -750,7 +879,7 @@ export const BuildingHUD: React.FC<BuildingHUDProps> = ({
         <span className="truncate">{status.text}</span>
       </AimStatus>
 
-      <ToolColumn>
+      <ToolColumn row={!!ring}>
         <ToolButton label={t('bui.rotate')} hotkey="R" disabled={!!blueprintSelectionStage} onClick={onRotatePiece}>
           <RotateCw className="w-5 h-5" />
         </ToolButton>
@@ -766,20 +895,41 @@ export const BuildingHUD: React.FC<BuildingHUDProps> = ({
             <Trash2 className="w-5 h-5" />
           </ToolButton>
         )}
+        {ring && hasOptions && (
+          <ToolButton label={t('bui.options')} active={optionsOpen} onClick={() => setOptionsOpen((v) => !v)}>
+            <SlidersHorizontal className="w-5 h-5" />
+          </ToolButton>
+        )}
       </ToolColumn>
 
+      {ring && hasOptions && optionsOpen && (
+        <div className={`${panel} absolute left-2 top-[72px] short:top-16 right-[68px] short:right-auto short:w-[44vw] max-h-[calc(50dvh-100px)] short:max-h-[calc(100dvh-80px)] overflow-y-auto overscroll-contain rounded-2xl p-2 flex flex-col gap-2 pointer-events-auto`}>
+          {extra}
+        </div>
+      )}
+
+      {ring && (
+        <RadialBuildMenu
+          size={ring}
+          open={ringOpen}
+          onToggle={onRingToggle}
+          categories={ringCategories}
+          category={activeCategory}
+          onCategory={onRingCategory}
+          groups={groups}
+          selectedId={ringSelected}
+          onPick={onRingPick}
+        />
+      )}
       {!anchorActionToShelf && placementAction}
 
-      <Shelf
+      {!ring && <Shelf
         tabs={[
           { id: 'BLUEPRINTS', label: t('build.blueprint.tab'), icon: <ScrollText className="w-3.5 h-3.5" /> },
           ...CATEGORY_TABS.map((tab) => ({ id: tab.id, label: t(tab.name as TKey), icon: tab.icon })),
         ]}
         active={activeCategory}
-        onTab={(id) => {
-          if (id !== 'BLUEPRINTS' && blueprintSelectionStage) onCancelBlueprintTool();
-          setActiveCategory(id as typeof activeCategory);
-        }}
+        onTab={selectCategory}
         open={open}
         onToggle={() => setOpen((v) => !v)}
         extra={extra}
@@ -851,7 +1001,7 @@ export const BuildingHUD: React.FC<BuildingHUDProps> = ({
               </ShelfCard>
             );
           })}
-      </Shelf>
+      </Shelf>}
     </div>
   );
 };

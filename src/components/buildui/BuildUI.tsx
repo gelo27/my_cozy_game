@@ -35,12 +35,13 @@ export const ModeBar: React.FC<{
       }`}
     >
       <Icon className="w-4 h-4" />
-      <span>{label}</span>
+      {/* Narrow phones: only the active mode is spelled out, so Done stays on screen beside the confirm */}
+      <span className={tab === id ? '' : 'touch:max-sm:hidden'}>{label}</span>
       <span className={`${keyBadge} ${tab === id ? '!hidden' : ''}`}>{key}</span>
     </button>
   );
   return (
-    <div className="absolute top-3 left-1/2 -translate-x-1/2 pointer-events-auto flex items-center gap-2 max-w-[calc(100vw-16px)]">
+    <div className="absolute top-3 left-1/2 -translate-x-1/2 pointer-events-auto flex items-center gap-2 touch:max-sm:gap-1.5 max-w-[calc(100vw-16px)]">
       <div className={`${panel} flex items-center gap-1 p-1 rounded-2xl`}>
         {seg('build', t('bui.build'), 'B', Hammer)}
         {seg('paint', t('bui.paint'), 'P', Paintbrush)}
@@ -59,9 +60,9 @@ export const ModeBar: React.FC<{
       <button
         onClick={onDone}
         title={`${t('bui.done')} (Esc)`}
-        className={`${panel} relative h-12 touch:h-11 px-4 rounded-2xl font-bold text-sm flex items-center gap-1.5 hover:bg-amber-50 active:scale-95 transition`}
+        className={`${panel} relative h-12 touch:h-11 px-4 touch:max-sm:px-3 rounded-2xl font-bold text-sm flex items-center gap-1.5 hover:bg-amber-50 active:scale-95 transition`}
       >
-        <Check className="w-4 h-4 text-amber-600" />
+        <Check className="w-4 h-4 text-amber-600 touch:max-sm:hidden" />
         <span>{t('bui.done')}</span>
         <span className={keyBadge}>Esc</span>
       </button>
@@ -70,8 +71,9 @@ export const ModeBar: React.FC<{
 };
 
 /** Right: the column of tool buttons. */
-export const ToolColumn: React.FC<{ children: React.ReactNode }> = ({ children }) => (
-  <div className="absolute right-3 top-1/2 -translate-y-1/2 touch:top-20 touch:translate-y-0 short:top-16 pointer-events-auto flex flex-col gap-2.5 touch:gap-2 short:grid short:grid-cols-2 short:gap-1.5">
+/** `row`: one line on short screens, above the phones' build rings. */
+export const ToolColumn: React.FC<{ row?: boolean; children: React.ReactNode }> = ({ row, children }) => (
+  <div className={`absolute right-3 top-1/2 -translate-y-1/2 touch:top-20 touch:translate-y-0 short:top-16 pointer-events-auto flex flex-col gap-2.5 touch:gap-2 short:gap-1.5 ${row ? 'short:flex-row' : 'short:grid short:grid-cols-2'}`}>
     {children}
   </div>
 );
@@ -104,10 +106,11 @@ export const ToolButton: React.FC<{
 );
 
 /** Phones: the big primary button (place / paint) under the right thumb. */
-export const PrimaryAction: React.FC<{ label: string; disabled?: boolean; aboveShelf?: boolean; onPress(): void; children: React.ReactNode }> = ({
+export const PrimaryAction: React.FC<{ label: string; disabled?: boolean; aboveShelf?: boolean; style?: React.CSSProperties; onPress(): void; children: React.ReactNode }> = ({
   label,
   disabled,
   aboveShelf,
+  style,
   onPress,
   children,
 }) => (
@@ -118,6 +121,7 @@ export const PrimaryAction: React.FC<{ label: string; disabled?: boolean; aboveS
       if (!disabled) onPress();
     }}
     aria-label={label}
+    style={style}
     className={`hidden touch:flex absolute pointer-events-auto w-[72px] h-[72px] short:w-16 short:h-16 rounded-full flex-col items-center justify-center gap-0.5 text-white font-bold text-[10px] border-4 shadow-[0_10px_30px_rgba(60,40,10,0.4)] active:scale-90 transition touch-none ${
       aboveShelf ? 'bottom-full mb-2 right-1 short:right-[96px]' : 'bottom-[156px] right-3 short:bottom-[136px] short:right-[104px]'
     } ${
@@ -125,7 +129,7 @@ export const PrimaryAction: React.FC<{ label: string; disabled?: boolean; aboveS
     }`}
   >
     {children}
-    <span className="leading-none">{label}</span>
+    <span className="leading-none text-[9px] tracking-tighter">{label}</span>
   </button>
 );
 
