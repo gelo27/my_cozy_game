@@ -1,10 +1,11 @@
 // A planned phrase in, finished sound out: the whole airway voice, piece by piece or in one call.
-import { OUT_RATE, closing, finisher } from './dsp.mjs';
+import { OUT_RATE, closing, engineFinisher, finisher } from './dsp.mjs';
+import { openEngine } from './native/engine.mjs';
 import { human, lively, releases } from './lively.mjs';
 import { translate } from './languages.mjs';
 import { bands } from './bands.mjs';
 import { evener, husher, openness, steadiness, toner } from './tone.mjs';
-import { mouthShapes, renderTract, settings } from './tract.mjs';
+import { mouthShapes, renderTract, settings, tractRate } from './tract.mjs';
 
 /** Every number the voice can be adjusted with, by stage. */
 export const defaults = { speech: human, airway: settings, tone: openness, loudness: steadiness, closing, bands, releases };
@@ -65,19 +66,22 @@ export const openAirway = (take, tuning = {}) => take.plan.isSong ? openSong(tak
 function openLine(take, tuning) {
   const person = lively(translate(take), { ...tuning.speech, releases: overlay(releases, tuning.releases) }), { plan } = person;
   const airway = { ...settings, ...tuning.airway }, length = Math.ceil((plan.total + 0.05) * OUT_RATE);
-  const raw = new Float32Array(length), samples = new Float32Array(length);
+  const samples = new Float32Array(length);
   function* pieces() {
-    const tone = toner(raw, plan, overlay(bands, tuning.bands), tuning.tone), even = evener(raw, plan, tuning.loudness), hush = husher(raw, plan, tuning.loudness);
-    const finish = finisher(raw, samples, take.bass, INTO, tuning.closing);
+    const engine = openEngine({ ...plan, total: plan.total + 0.05 }, tractRate(person.timbre), OUT_RATE, length), raw = engine?.v.RAW ?? new Float32Array(length);
+    const tone = toner(raw, plan, overlay(bands, tuning.bands), tuning.tone, engine), even = evener(raw, plan, tuning.loudness, engine), hush = husher(raw, plan, tuning.loudness, engine);
+    const finish = engine ? engineFinisher(engine, take.bass, INTO, tuning.closing, OUT * plan.gain) : finisher(raw, samples, take.bass, INTO, tuning.closing);
     let done = 0;
-    for (const ready of renderTract(person, airway, mouthShapes(person, airway), raw)) {
+    for (const ready of renderTract(person, airway, mouthShapes(person, airway, engine), raw, engine)) {
       const last = ready === length, end = finish(hush(even(tone(ready), last), last), last);
-      for (let i = done; i < end; i++) {
+      if (engine) samples.set(engine.v.SAMPLES.subarray(done, end), done);
+      else for (let i = done; i < end; i++) {
         const v = samples[i] * OUT * plan.gain, size = Math.abs(v);
         samples[i] = size < 0.8 ? v : Math.sign(v) * (0.8 + 0.18 * Math.tanh((size - 0.8) / 0.18)); // Room for a rare high peak.
       }
       if (end > done) { if (!Number.isFinite(samples[end - 1])) throw Error('The airway voice produced no usable sound'); yield done = end; }
     }
+    engine?.release();
   }
   return { segs: plan.segs.map(named), length, samples, pieces };
 }

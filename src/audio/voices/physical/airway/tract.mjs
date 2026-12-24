@@ -148,7 +148,7 @@ function gripOf(s, t, next, snap, part) {
 /** Planner curves -> mouth shape every 2 ms, with real closures and releases.
  * The grips are cheap and known for the whole phrase at once. The shapes themselves are worked out
  * by `fill` only as far as the sound has come, so the first syllable never waits for the last one. */
-export function mouthShapes({ plan, timbre }, { calmBody, calmBend, lateral, channel, hollow, snap, part, palate, broad, slide, dorsum } = settings) {
+export function mouthShapes({ plan, timbre }, { calmBody, calmBend, lateral, channel, hollow, snap, part, palate, broad, slide, dorsum } = settings, engine) {
   const { curves: c, telemetry: m, cr, N, segs } = plan;
   const ph = segs.filter(s => s.type === 'ph'), grips = [], cursors = [], tights = [], frames = [];
   for (let i = 0, cursor = 0, last = 16; i < N; i++) {
@@ -181,6 +181,26 @@ export function mouthShapes({ plan, timbre }, { calmBody, calmBend, lateral, cha
     if (own?.c === 'L' && own.key !== 'й' && !own.narrow) for (let j = 0; j < M; j++) body[j] = Math.max(body[j], 0.65);
     if (lateral && own?.key === 'л') for (let j = TONGUE + 1; j <= TONGUE + hollow; j++) body[j] = channel;
     return body.map(Math.log);
+  }
+
+  if (engine) {
+    const { x, v } = engine;
+    engine.set({ CR: cr, N, CALMBODY: calmBody, CALMBEND: calmBend });
+    for (let i = 0; i < N; i++) {
+      const [tightest, place, kind] = tights[i], open = ease((tightest - 0.1) / 0.6);
+      v.GN[i] = grips[i].length;
+      grips[i].forEach(([idx, gap, width], k) => v.GRIP.set([idx, gap, width], i * 9 + k * 3));
+      v.TIGHT[i] = tightest; v.PLACE[i] = place;
+      v.SHUT[i] = !kind || 'FT'.includes(kind.c) ? 0 : kind.c === 'N' ? 1 : kind.c === 'A' ? 2 : 3;
+      v.TARGET.set([c.f1[i] / timbre, c.f2[i] / timbre, c.f3[i] / timbre, c.f4[i] / timbre], i * 4);
+      v.WEIGHT.set([open, 0.25 + 0.75 * open, 0.15 + 0.45 * open, 0.03 + 0.12 * open], i * 4);
+    }
+    x.shapes_init();
+    let ready = 0;
+    return { frames, areas: v.AREAS, fill(count) {
+      for (const end = Math.min(N, count + calmBend + calmBody + 2); ready < end; ready++) v.LOGS.set(bodyAt(ready), ready * M);
+      x.shapes(count);
+    } };
   }
 
   const bodies = [], bends = [], frees = [], shapes = [], q = new Array(BASIS).fill(0);
@@ -220,6 +240,9 @@ export function mouthShapes({ plan, timbre }, { calmBody, calmBend, lateral, cha
   return { frames, areas, fill };
 }
 
+/** One sample is exactly one section, so a shorter tract simply runs faster. */
+export const tractRate = timbre => C / SECTION * timbre;
+
 export const settings = { pressure: 8000, opening: 0.11, breath: 0.36, hiss: 0.41, wall: 3.5, loss: 0.6, damp: 0.06, edge: 1.9, drain: 0.08, nasal: 3.2, liquid: 2.1, buzz: 3, bar: 1, throat: 32, lateral: 1, hollow: 5, channel: 0.45, teeth: 2, snap: 0.05, part: 0.016, palate: 1, broad: 1.5, slide: 3, dorsum: 0.4, alert: 0.8, crisp: 1, gloss: 8, soft: 0.45, buzzHiss: 0.17, air: 15000, crown: 17, crownAt: 9000, crownHiss: 0.35, crownBuzz: 0.9, mist: 0.12, rough: 0.4, phase: 0, skew: 0.24, twin: 0, lively: 1, leak: 0.004, quick: -0.04, sharp: 0.24, burst: 0.25, hum: 6, calm: 0.9, zh: 0.6, gh: 1.7, body: 0.35, thud: 0.12, z: 0.9, zhHiss: 0.038, zHiss: 0.056, shHiss: 0.16, chHiss: 0.2, flow: 2, roll: 2.8, buzzLevel: 2, loose: 0.2, keen: 1.6, narrow: 1.2, follow: 1.2, calmBody: 5, calmBend: 4, seed: 1 };
 
 // The planner lowers the voice itself in sonorants because its filters cannot lose energy.
@@ -258,14 +281,12 @@ function hissPerSound({ segs, cr, N }, o) {
 }
 
 /** Simulates the phrase in order. After every block it yields how many samples of `out` are final. */
-export function* renderTract(take, options = {}, shapes = mouthShapes(take, { ...settings, ...options }), sound) {
+export function* renderTract(take, options = {}, shapes = mouthShapes(take, { ...settings, ...options }), sound, engine) {
   const o = { ...settings, ...options }, { plan, timbre } = take, { curves: c, telemetry: m, cr, N } = plan;
-  // One sample is exactly one section, so a shorter tract simply runs faster.
-  const rate = C / SECTION * timbre, total = plan.total + 0.05, length = Math.ceil(total * rate);
-  const cycles = foldCycles(take, o.seed, o.rough, o.alert, o.twin).map(k => ({ ...k, oq: k.oq - o.quick })), folds = foldOpening(cycles, length, rate, o), opening = folds.area, noise = random((o.noise ?? o.seed) * 104729);
+  const rate = tractRate(timbre), total = plan.total + 0.05, length = Math.ceil(total * rate);
+  const cycles = foldCycles(take, o.seed, o.rough, o.alert, o.twin).map(k => ({ ...k, oq: k.oq - o.quick }));
   const full = 0.11 / o.opening; // Folds that open less let less sound out; the later steps expect the usual strength.
-  const mistTone = new Biquad('highpass', rate).set(8000, 0), mistEdge = new Biquad('highpass', rate).set(8000, 2), hiss = new Biquad('bandpass', rate), hollowHiss = new Biquad('bandpass', rate).set(1500, 1.6), breathTone = new Biquad('bandpass', rate).set(2200, 0.35);
-  const zipper = new Biquad('lowpass', rate), effort = perSound(plan, s => voiceEffort(s, o)), rush = hissPerSound(plan, o), level = perSound(plan, s => s.c === 'N' ? 1 : carry(s, o), 0.018), bright = perSound(plan, s => 'сцз'.includes(s.key) ? 1 : 0), airy = perSound(plan, s => s.key === 'у' ? 0.65 : 1, 0.02); // Pursed lips let less breath through.
+  const effort = perSound(plan, s => voiceEffort(s, o)), rush = hissPerSound(plan, o), level = perSound(plan, s => s.c === 'N' ? 1 : carry(s, o), 0.018), bright = perSound(plan, s => 'сцз'.includes(s.key) ? 1 : 0), airy = perSound(plan, s => s.key === 'у' ? 0.65 : 1, 0.02); // Pursed lips let less breath through.
   // The extra hum of м and н belongs to the closed mouth only. Any left over once it opens would burst into the vowel.
   // While closing it takes over early, as the mouth fades; while opening it lets go at once.
   const shut = shapes.frames.map((f, i, all) => [f.nasal ? 1 - ease(f.tightest / (all[Math.min(i + 2, N - 1)].tightest < f.tightest ? 0.9 : 0.3)) : 0]);
@@ -316,6 +337,35 @@ export function* renderTract(take, options = {}, shapes = mouthShapes(take, { ..
     palate[i] = s / w;
   }
 
+  const aside = perSound(plan, s => s.key === 'л' ? 1 : 0, 0.016), round = perSound(plan, s => s.key === 'о' || s.key === 'у' ? 2 : 1, 0.02);
+  const struck = perSound(plan, s => s.c === 'P' ? 1 : 0), hissing = perSound(plan, s => s.key === 'з' || s.key === 'ж' || s.key === 'в' ? o.crownBuzz : 'PAF'.includes(s.c) && s.key !== 'г' ? 1 : 0);
+
+  if (engine) {
+    const { x, v } = engine;
+    engine.set({
+      RATE: rate, LEN: length, LOSS: o.loss, DAMP: o.damp, WALL: o.wall, MIST: o.mist, LIVELY: o.lively, LATERAL: o.lateral, HOLLOW: o.hollow, DRAIN: o.drain, KEEN: o.keen, NARROW: o.narrow,
+      BODY: o.body, THUD: o.thud, EDGE: o.edge, LEAK: o.leak, OPENING: o.opening, PRESS: o.pressure, BREATH: o.breath, HISS: o.hiss, AIR: o.air, CROWN: o.crown, CROWNAT: o.crownAt, CROWNHISS: o.crownHiss,
+      GLOSS: o.gloss, SCALE: plan.gain * rate / 48000 * 0.01 * full, TIMBRE: timbre, SKEW: o.skew ?? 0.24, PHASE: o.phase ?? 0, TEETHN: o.teeth,
+    });
+    engine.fill({ STRENGTH: strength, VOICE: voice, LEVEL: level, AIRY: airy, TILT: c.tilt, VIGOUR: vigour, AH: c.ah, AF: c.af, RUSH: rush, OQ: m.oq, ASIDE: aside, NF: c.nf, NQ: c.nq, BRIGHT: bright, STRUCK: struck, PALATE: palate, NECK: neck, ROUND: round, HISSING: hissing });
+    if (m.dim) engine.fill({ DIM: m.dim }); else engine.omit('DIM');
+    shapes.frames.forEach((f, i) => { v.TEETH[i] = f.teeth ? 1 : 0; v.DARK[i] = f.dark ? 1 : 0; v.PLACE[i] = f.place; });
+    x.tract_init(((o.noise ?? o.seed) * 104729) >>> 0);
+    x.rs_init(rate / OUT_RATE);
+    let next = 0;
+    for (let from = 0; from < length; from += BLOCK) {
+      const stop = Math.min(length, from + BLOCK);
+      for (; next < cycles.length && cycles[next].t * rate <= stop; next++) { const k = cycles[next]; x.fold(k.t, k.period, k.oq, k.gain, k.loose); }
+      shapes.fill(Math.ceil((stop + 12) / rate * cr) + 3);
+      x.tract(from, stop);
+      yield x.resample(stop, stop === length ? 1 : 0, v.RAW.length);
+    }
+    return;
+  }
+
+  const folds = foldOpening(cycles, length, rate, o), opening = folds.area, noise = random((o.noise ?? o.seed) * 104729);
+  const mistTone = new Biquad('highpass', rate).set(8000, 0), mistEdge = new Biquad('highpass', rate).set(8000, 2), hiss = new Biquad('bandpass', rate), hollowHiss = new Biquad('bandpass', rate).set(1500, 1.6), breathTone = new Biquad('bandpass', rate).set(2200, 0.35);
+  const zipper = new Biquad('lowpass', rate);
   // One spare zero at the end spares the inner loop a bounds check.
   const R = new Float64Array(M + 1), L = new Float64Array(M + 1), Rn = new Float64Array(NOSE), Ln = new Float64Array(NOSE);
   shapes.fill(1);
@@ -331,7 +381,7 @@ export function* renderTract(take, options = {}, shapes = mouthShapes(take, { ..
   // The pocket's walls are soft. Hard ones would cut the same overtones out of every sound, like a pipe.
   const pocketArea = POCKET_AREA * 0.85;
   const Rp = new Float64Array(POCKET_LENGTH), Lp = new Float64Array(POCKET_LENGTH);
-  const Rs = new Float64Array(o.hollow), Ls = new Float64Array(o.hollow), aside = perSound(plan, s => s.key === 'л' ? 1 : 0, 0.016);
+  const Rs = new Float64Array(o.hollow), Ls = new Float64Array(o.hollow);
   const end = () => ({ x: 0, y: 0, b0: 0, b1: 0, a1: 0 });
   const lip = end(), nostril = end();
   const radiate = (e, area) => { // Reflection from a piston in a baffle: resistance beside inductance.
@@ -353,10 +403,10 @@ export function* renderTract(take, options = {}, shapes = mouthShapes(take, { ..
   // Flow derivative per second, back to the size the rest of the chain expects.
   const air = new Biquad('lowpass', rate).set(o.air, -2);
   // Rounded lips hide the upper overtones more than in a real mouth, whose cheeks and lips also ring.
-  const gloss = new Biquad('peaking', rate), round = perSound(plan, s => s.key === 'о' || s.key === 'у' ? 2 : 1, 0.02);
+  const gloss = new Biquad('peaking', rate);
   // Waves shorter than the mouth is wide no longer run along it, and one row of sections loses them. A live voice
   // keeps its overtones up to 15 kHz, so they get their strength back here. Hisses need only a part of that.
-  const crown = new Biquad('highshelf', rate), struck = perSound(plan, s => s.c === 'P' ? 1 : 0), hissing = perSound(plan, s => s.key === 'з' || s.key === 'ж' || s.key === 'в' ? o.crownBuzz : 'PAF'.includes(s.c) && s.key !== 'г' ? 1 : 0);
+  const crown = new Biquad('highshelf', rate);
   const scale = plan.gain * rate / 48000 * 0.01, dry = new Float32Array(length), convert = resampler(dry, rate, OUT_RATE, sound);
   let loud = 0, slope = 0;
   for (let from = 0; from < length; from += BLOCK) {

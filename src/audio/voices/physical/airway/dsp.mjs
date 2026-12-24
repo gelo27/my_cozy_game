@@ -103,13 +103,14 @@ const spray = (() => {
 const ALLPASS = [19, 31, 47, 71], LATE = 150;
 export const closing = { space: 0.1, spread: 0.35, warmth: -1.5, presence: 2.5 };
 
+const closingFilters = (bass, o) => [new Biquad('highpass', OUT_RATE).set(105, 0), new Biquad('peaking', OUT_RATE).set(220, 0.8, o.warmth + 3.5 * bass), new Biquad('peaking', OUT_RATE).set(3000, 0.7, o.presence)];
+
 /** The closing chain: fold pulses spread over a few milliseconds without touching the spectrum, as the uneven
  * hollows of a real head do, then the nearest echoes, rumble filter, warmth, presence and soft limiter.
  * Takes `input` in order and returns how many samples of `out` are final. */
 export function finisher(input, out, bass, scale, options = {}) {
   const o = { ...closing, ...options }, size = input.length, stages = ALLPASS.map(() => new Float32Array(size)), kept = new Float32Array(size);
-  const hp = new Biquad('highpass', OUT_RATE).set(105, 0), warm = new Biquad('peaking', OUT_RATE).set(220, 0.8, o.warmth + 3.5 * bass);
-  const presence = new Biquad('peaking', OUT_RATE).set(3000, 0.7, o.presence);
+  const [hp, warm, presence] = closingFilters(bass, o);
   let taken = 0, scattered = 0, given = 0;
   return (ready, last) => {
     for (; taken < ready; taken++) input[taken] *= scale;
@@ -124,6 +125,23 @@ export function finisher(input, out, bass, scale, options = {}) {
     out.set(kept.subarray(given, end), given);
     for (const [delay, gain] of spray) { const g = gain * o.space; for (let i = Math.max(given, delay); i < end; i++) out[i] += g * kept[i - delay]; }
     for (let i = given; i < end; i++) out[i] = Math.tanh(1.5 * presence.run(warm.run(hp.run(out[i])))) / 1.5;
+    return given = end;
+  };
+}
+
+/** The same chain inside the engine. It also brings the sound to its final strength, `gain`. */
+export function engineFinisher({ x, v, filters }, bass, scale, options, gain) {
+  const o = { ...closing, ...options }, size = v.RAW.length;
+  filters(x.bfin(), 0, closingFilters(bass, o));
+  let scattered = 0, given = 0;
+  return (ready, last) => {
+    ALLPASS.forEach((delay, k) => x.allpass(k, scattered, ready, delay, o.spread, k ? 1 : scale));
+    scattered = ready;
+    const end = last ? size : Math.max(given, ready - LATE);
+    v.KEPT.set(v.S3.subarray(given + LATE, Math.min(size, end + LATE)), given);
+    v.SAMPLES.set(v.KEPT.subarray(given, end), given);
+    for (const [delay, size] of spray) x.echo(given, end, delay, size * o.space);
+    x.tail(given, end, gain);
     return given = end;
   };
 }

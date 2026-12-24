@@ -1,5 +1,7 @@
 import type { AirwayReply, AirwayRequest } from './AirwayVoiceClient';
 import { openAirway } from './airway/voice.mjs';
+import { useVoiceModule, usesVoiceModule } from './airway/native/engine.mjs';
+import { voiceModule } from './voiceModule';
 
 const scope = self as unknown as {
   onmessage: ((e: MessageEvent<AirwayRequest>) => void) | null;
@@ -10,7 +12,8 @@ const lines: Line[] = [];
 const turn = new MessageChannel();
 
 // Lines take turns, piece by piece, and speech goes before a song, which has sound in hand. A new one starts at once even if an earlier one is still being worked out.
-scope.onmessage = ({ data: { id, take, tuning, cancel } }) => {
+scope.onmessage = async ({ data: { id, take, tuning, cancel } }) => {
+  await voiceModule; // Messages keep their order: each one waits for the same promise.
   if (cancel) {
     const i = lines.findIndex(line => line.id === id);
     if (i >= 0) lines.splice(i, 1);
@@ -41,6 +44,8 @@ turn.port1.onmessage = () => {
       lines.push(line);
     }
   } catch (error) {
+    // Whatever went wrong inside the module, the next lines are safer without it.
+    if (usesVoiceModule()) useVoiceModule();
     scope.postMessage({ id, error: String(error) });
   }
   if (lines.length) turn.port2.postMessage(0);

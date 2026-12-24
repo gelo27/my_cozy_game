@@ -115,13 +115,25 @@ const BURST = { 'п': 1100, 'б': 1000, 'т': 2600, 'д': 2400 }; // Hz, for a m
 /** The area profile of one moment at a time, on the new clock and free of jumps. Most of a phrase is still
  * ahead when its first sound is needed, so nothing is worked out before its turn. */
 function calmAreas({ areas, clock, cr, N }, reach) {
-  const rows = [], w = Array.from({ length: 2 * reach + 1 }, (_, k) => 1 + Math.cos(Math.PI * (k - reach) / (reach + 1)));
-  const row = j => rows[j] ??= Float32Array.from(areas, a => clock ? at(a, cr, clock[j]) : a[j]);
-  return i => Array.from(areas, (_, section) => {
-    let v = 0, sum = 0;
-    for (let k = -reach; k <= reach; k++) { const j = i + k; if (j < 0 || j >= N) continue; v += w[k + reach] * row(j)[section]; sum += w[k + reach]; }
-    return Math.fround(v / sum);
-  });
+  const count = areas.length, w = Float64Array.from({ length: 2 * reach + 1 }, (_, k) => 1 + Math.cos(Math.PI * (k - reach) / (reach + 1)));
+  // One flat table, a row per moment. Moments are asked for in order, so it fills up as far as needed.
+  const rows = new Float32Array(N * count), total = w.reduce((a, b) => a + b, 0), filled = new Uint8Array(N);
+  function fill(j) {
+    filled[j] = 1;
+    for (let s = 0, to = j * count; s < count; s++) rows[to + s] = clock ? at(areas[s], cr, clock[j]) : areas[s][j];
+  }
+  return i => {
+    const from = Math.max(0, i - reach), to = Math.min(N - 1, i + reach), out = new Array(count).fill(0.5);
+    let sum = total;
+    if (to - from < 2 * reach) { sum = 0; for (let j = from; j <= to; j++) sum += w[j - i + reach]; }
+    for (let j = from; j <= to; j++) if (!filled[j]) fill(j);
+    for (let s = 0; s < count; s++) {
+      let v = 0;
+      for (let j = from, at = from * count + s, k = from - i + reach; j <= to; j++, at += count, k++) v += w[k] * rows[at];
+      out[s] = Math.fround(v / sum);
+    }
+    return out;
+  };
 }
 
 /** Gives every sound the length its place in the phrase asks for and moves all curves onto the new clock. */

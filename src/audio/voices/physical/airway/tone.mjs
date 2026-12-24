@@ -7,6 +7,9 @@ import { breathDepth, breathDip } from './laugh.mjs';
 export const BANDS = [240, 480, 900, 1500, 2500, 3500, 4800, 7000];
 const WIDTH = [1.3, 1.3, 1.3, 1.5, 1.9, 2.1, 2, 1.6];
 
+/** A filter that changes nothing, for the empty places in a row of four. */
+const plain = { b0: 1, b1: 0, b2: 0, a1: 0, a2: 0 };
+
 const ease = x => { x = Math.min(1, Math.max(0, x)); return x * x * (3 - 2 * x); };
 
 /** A plain tube has the same strong upper resonances in every vowel. Soft cheeks, lips and
@@ -16,7 +19,7 @@ const ease = x => { x = Math.min(1, Math.max(0, x)); return x * x * (3 - 2 * x);
 // A tube rings a little too much near 7 kHz, and a microphone hears hardly anything above 17 kHz.
 export const openness = { ring: 4.5, sparkle: 3.5, air: 5, dip: -3, top: 17000, floor: 0.8, size: 1 };
 /** Works on `signal` in place, in order, up to the sample it is given. */
-export function toner(signal, { segs, curves }, gains = bands, options = {}) {
+export function toner(signal, { segs, curves }, gains = bands, options = {}, engine) {
   const o = { ...openness, ...options };
   const step = 48, count = Math.ceil(signal.length / step) + 1, reach = Math.round(0.02 * OUT_RATE / step);
   const rows = BANDS.map(() => new Float32Array(count));
@@ -41,6 +44,14 @@ export function toner(signal, { segs, curves }, gains = bands, options = {}) {
   // Puffs of air leave a rumble below the voice itself, which a live recording does not have. The border follows the speaker's lowest notes.
   const notes = [...curves.f0].filter((_, i) => curves.av[i] > 0.1).sort((a, b) => a - b), lowest = notes[Math.floor(notes.length * 0.03)] ?? 100;
   const rumble = o.floor ? [-5.3, 2.3].map(q => new Biquad('highpass', OUT_RATE).set(Math.max(30, lowest * o.floor), q)) : [];
+  if (engine) {
+    const { x, v } = engine;
+    rows.forEach((row, b) => v.TROWS.set(row, b * count)); hues.forEach((row, b) => v.HUES.set(row, b * count));
+    v.GAIN.set(gain); v.GAIN[count] = gain[count - 1];
+    engine.filters(x.btone(), 0, [...(rumble.length ? rumble : [plain, plain]), ...filters.map(() => plain), ring, sparkle, air, dip, top, plain]);
+    let done = 0;
+    return ready => done = x.tone(done, ready, count, o.size);
+  }
   let n = 0;
   return ready => {
     while (n < ready) {
@@ -76,14 +87,18 @@ const carried = { hum: -19, hiss: -25 };
 /** Brings every syllable to the strength the speaker meant it to have. Chance swings of the mouth shape go.
  * A syllable only has to be compared with the next one, so the sound can leave one syllable behind the simulation.
  * Works on `signal` in place and returns how many samples are final. */
-export function evener(signal, { segs }, options = {}) {
+export function evener(signal, { segs }, options = {}, engine) {
   const o = { ...steadiness, ...options }, size = signal.length, win = Math.round(0.012 * OUT_RATE);
-  const ear = earing();
-  const power = new Float64Array(size + 1);
+  const ear = earing(), power = engine?.v.POW ?? new Float64Array(size + 1);
+  engine?.x.ear_init();
   const level = t => { const i = Math.round(t * OUT_RATE), a = Math.max(0, i - win), b = Math.min(size, i + win); return 10 * Math.log10((power[b] - power[a]) / Math.max(1, b - a) + 1e-12); };
   const spots = segs.filter(s => s.isVowel || s.carries).map(s => ({ s, t: (s.t0 + s.t1) / 2, half: (s.t1 - s.t0) * 0.3, gain: 0, lift: 0 }));
   // Raising a quiet syllable must not raise the burst before it as well, or it pops out like a click.
   const bursts = segs.filter(s => s.release && 'птк'.includes(s.key)), filled = filler(signal, segs), heard = [];
+  if (engine) {
+    spots.forEach((s, i) => engine.v.SPOTS.set([s.t, s.half, 0, 0], i * 4));
+    bursts.forEach((s, i) => engine.v.BURSTS.set([s.t0, s.release], i * 2));
+  }
   let known = 0, weighed = 0, given = 0, k = 0, j = 0;
   function weigh({ s }, spot) {
     if (s.carries) { // A word without vowels has nothing to be compared with. It gets a fixed level of its own.
@@ -122,9 +137,15 @@ export function evener(signal, { segs }, options = {}) {
     spot.gain = lift - middle + USUAL + room + loud; // Against one fixed level, the same for every line.
   }
   return (ready, last) => {
+    if (engine && ready > known) { engine.x.ear(0, known, ready); known = ready; }
     for (; known < ready; known++) power[known + 1] = power[known] + ear(signal[known]) ** 2;
     while (weighed < spots.length && (last || Math.round(spots[weighed].s.t1 * OUT_RATE) + win <= known)) weigh(spots[weighed], spots[weighed++]);
     const next = spots[weighed], end = !next || last ? ready : weighed ? Math.min(ready, Math.floor((spots[weighed - 1].t + spots[weighed - 1].half) * OUT_RATE)) : 0;
+    if (engine && end > given) {
+      spots.slice(0, weighed).forEach((s, i) => engine.v.SPOTS.set([s.gain, s.lift], i * 4 + 2));
+      if (spots.length) engine.x.even(given, end, spots.length, bursts.length, o.burst);
+      given = end;
+    }
     for (; given < end; given++) {
       if (!spots.length) continue;
       const t = given / OUT_RATE;
@@ -150,9 +171,9 @@ const humming = { 'б': -9, 'д': -9, 'ґ': -9 }, RINGING = 0.5, EDGE = 1.5;
 
 /** Holds hisses, bursts and hums under the vowel they belong to. Weak ones are left as they are.
  * The strength of each vowel (`plain`) comes from the evener, which hands a consonant over after both its vowels. */
-export function husher(signal, { segs }, { calm = 1 } = {}) {
+export function husher(signal, { segs }, { calm = 1 } = {}, engine) {
   const hop = Math.round(OUT_RATE / 1000), size = signal.length, steps = Math.ceil(size / hop) + 1, win = 5, wide = 7, hold = 3, soft = 4, look = wide + hold + soft + 1;
-  const cap = new Float32Array(steps).fill(Infinity), power = new Float64Array(size + 1), raw = new Float32Array(steps), gain = new Float32Array(steps);
+  const cap = new Float32Array(steps).fill(Infinity), power = engine?.v.POWH ?? new Float64Array(size + 1), raw = engine?.v.HRAW ?? new Float32Array(steps), gain = engine?.v.HGAIN ?? new Float32Array(steps);
   const ear = earing(), run = segs.filter(s => s.t1 > s.t0);
   run.forEach((s, i) => {
     const depth = calm && s.type === 'ph' && (s.carries === 'hiss' ? 3 : breathDepth(s) || below[s.key]);
@@ -168,7 +189,7 @@ export function husher(signal, { segs }, { calm = 1 } = {}) {
       cap[k] = Math.min(cap[k], most - breathDip(s, t) + open * (depth + 8));
     }
   });
-  const plain = new Float64Array(size + 1), vowelBy = (i, way) => { for (let n = 1; n < 4; n++) { const v = run[i + way * n]; if (!v || v.type !== 'ph') return; if (v.isVowel) return v; } };
+  const level = engine?.v.PLAIN ?? new Float64Array(size + 1), vowelBy = (i, way) => { for (let n = 1; n < 4; n++) { const v = run[i + way * n]; if (!v || v.type !== 'ph') return; if (v.isVowel) return v; } };
   /** The highest plain level a voiced sound may have at this moment. */
   function ceiling(t, i) {
     const s = run[i];
@@ -183,7 +204,8 @@ export function husher(signal, { segs }, { calm = 1 } = {}) {
   }
   let known = 0, judged = 0, shaped = 0, given = 0, at = 0;
   return (ready, last) => {
-    for (; known < ready; known++) { power[known + 1] = power[known] + ear(signal[known]) ** 2; plain[known + 1] = plain[known] + signal[known] ** 2; }
+    if (engine && ready > known) { engine.x.ear(1, known, ready); known = ready; }
+    for (; known < ready; known++) { power[known + 1] = power[known] + ear(signal[known]) ** 2; level[known + 1] = level[known] + signal[known] ** 2; }
     const sure = last ? steps : Math.floor(ready / hop);
     for (; judged < (last ? steps : sure - wide); judged++) {
       const a = Math.max(0, (judged - win) * hop), b = Math.min(ready, (judged + win) * hop);
@@ -191,9 +213,14 @@ export function husher(signal, { segs }, { calm = 1 } = {}) {
       const t = judged / 1000;
       while (at < run.length - 1 && t >= run[at].t1) at++;
       const most = calm ? ceiling(t, at) : Infinity, c = Math.max(0, (judged - wide) * hop), d = Math.min(ready, (judged + wide) * hop);
-      if (most < Infinity && d > c) raw[judged] = Math.min(raw[judged], most - 10 * Math.log10((plain[d] - plain[c]) / (d - c) + 1e-12));
+      if (most < Infinity && d > c) raw[judged] = Math.min(raw[judged], most - 10 * Math.log10((level[d] - level[c]) / (d - c) + 1e-12));
     }
-    for (; shaped < (last ? steps : judged - hold - soft); shaped++) {
+    const settled = last ? steps : judged - hold - soft;
+    if (engine && settled > shaped) {
+      engine.x.hshape(shaped, settled, steps); shaped = settled;
+      if (last) gain[steps] = gain[steps - 1];
+    }
+    for (; shaped < settled; shaped++) {
       let sum = 0, weight = 0;
       for (let k = -soft; k <= soft; k++) {
         let least = 0;
@@ -204,6 +231,7 @@ export function husher(signal, { segs }, { calm = 1 } = {}) {
       gain[shaped] = 10 ** (sum / weight / 20);
     }
     const end = last ? ready : Math.max(given, Math.min(ready, (sure - look) * hop));
+    if (engine && end > given) { engine.x.hgain(given, end); given = end; }
     for (; given < end; given++) { const k = Math.floor(given / hop), f = given / hop - k; signal[given] *= gain[k] + ((gain[k + 1] ?? gain[k]) - gain[k]) * f; }
     return given;
   };
