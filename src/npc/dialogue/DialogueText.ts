@@ -1,4 +1,5 @@
 import { composeSentence } from './SentenceGenerator';
+import { talkText } from './TalkLines';
 import type { Lang } from '../../i18n/i18n';
 import { Intent, type DialogueAct } from './DialogueProtocol';
 import { ukNameForm, ukNameGender, ukQuantity, ukWork } from './UkrainianMorphology';
@@ -19,7 +20,7 @@ function restTime(due: number, uk: boolean, day?: number): string {
 }
 
 export function dialogueText(act: DialogueAct, lang: Lang, name: (id: number) => string | undefined, day?: number): string {
-  const composed = composeSentence(act, lang, name);
+  const composed = talkText(act, lang, name) ?? composeSentence(act, lang, name);
   if (composed) return composed;
   const uk = lang === 'uk';
   const warm = act.style === 'warm';
@@ -94,6 +95,17 @@ export function dialogueText(act: DialogueAct, lang: Lang, name: (id: number) =>
     case Intent.PlayerNews:
     case Intent.PlayerMemory:
     case Intent.PlayerEncourage:
+    case Intent.PlayerWhatsWrong:
+    case Intent.PlayerCheer:
+    case Intent.PlayerMakePeace:
+    case Intent.PlayerSorry:
+    case Intent.PlayerAllow:
+    case Intent.PlayerRefuse:
+    case Intent.PlayerOuting:
+    case Intent.PlayerTaste:
+    case Intent.PlayerStory:
+    case Intent.PlayerMore:
+    case Intent.PlayerLaugh:
       return dialogueChoiceText(act.intent, lang);
     case Intent.PlayerCheckIn:
       if (act.status === 'hunger') return uk ? 'Поки що голодно. Зараз би щось перекусити.' : 'I’m hungry. A little snack would help.';
@@ -203,17 +215,27 @@ export function dialogueText(act: DialogueAct, lang: Lang, name: (id: number) =>
       return uk ? `Схоже, нещодавно ${task}. Так мені переказали.` : `They may have been ${task}. That’s what I heard.`;
     }
     case Intent.Doubt:
-      return uk ? 'Можливо. З переказу важко знати напевно.' : 'Maybe. It’s hard to be sure secondhand.';
+      return uk ? variant('Можливо. З переказу важко знати напевно.', 'Ой, чого тільки люди не кажуть.', 'Не вірю, поки не побачу.') :
+        variant('Maybe. It’s hard to be sure secondhand.', 'Oh, people say all sorts of things.', 'I won’t believe it until I see it.');
     case Intent.Praise:
-      return uk ? 'Добре, коли хтось береться за справу.' : 'It’s good when someone gets things moving.';
+      return uk ? variant('Добре, коли хтось береться за справу.', 'Молодці! На таких ферма й тримається.', 'Оце я розумію, робота!') :
+        variant('It’s good when someone gets things moving.', 'Well done! That’s what keeps the farm going.', 'Now that’s what I call work!');
     case Intent.Complain:
-      return uk ? 'Сьогодні сил обмаль. Хочеться спокійнішого темпу.' : 'I’m running low today. A slower pace would help.';
+      return uk ? variant('Сьогодні сил обмаль. Хочеться спокійнішого темпу.', 'Ох, ноги вже не несуть.', 'Щось я сьогодні як сонна муха.') :
+        variant('I’m running low today. A slower pace would help.', 'Oh, my legs are giving out.', 'I’m as slow as a sleepy fly today.');
     case Intent.Joke:
-      return uk ? 'Ще трохи — і грядки самі попросять вихідний.' : 'At this rate, the garden beds will ask for a day off.';
+      return uk ? variant('Ще трохи — і грядки самі попросять вихідний.', 'А хто не працював, той мені пиріг винен!', 'Гляди, скоро лопата тобі почне снитися.') :
+        variant('At this rate, the garden beds will ask for a day off.', 'And whoever skipped work owes me a pie!', 'Careful, you’ll soon be dreaming of shovels.');
     case Intent.Tease:
-      return uk ? 'Ого, ще трохи — і ферма замовить тобі медаль.' : 'Careful, the farm might order you a medal.';
+      return uk ? variant('Ого, ще трохи — і ферма замовить тобі медаль.', 'Обережно, бо зазнаєшся!', 'Та ми вже чули. Разів десять.') :
+        variant('Careful, the farm might order you a medal.', 'Watch out, it’ll go to your head!', 'We’ve heard. About ten times.');
     case Intent.Thank:
-      return uk ? 'Дякую за розповідь.' : 'Thanks for telling me.';
+      if (act.replyToIntent === Intent.Praise) {
+        return uk ? variant('Дякую на доброму слові!', 'Приємно це чути.', 'Та пусте, але дякую!') :
+          variant('Thanks for the kind words!', 'That’s nice to hear.', 'Oh, it’s nothing, but thanks!');
+      }
+      return uk ? variant('Дякую за розповідь.', 'Добре, що ти мені кажеш.', 'Буду знати!') :
+        variant('Thanks for telling me.', 'I’m glad you told me.', 'Good to know!');
     case Intent.RequestHelp:
       return uk ? `${group ? 'Підкажіть' : 'Підкажи'}, що тут нещодавно робили?` : 'Could someone tell me what’s been done here lately?';
     case Intent.OfferHelp:
@@ -226,7 +248,8 @@ export function dialogueText(act: DialogueAct, lang: Lang, name: (id: number) =>
         variant('Є хвилинка поговорити?', 'Маєте час на розмову?', 'Поговоримо трохи?') :
         variant('Have a minute to talk?', 'Can we talk for a moment?', 'Up for a quick chat?');
     case Intent.Agree:
-      return uk ? 'Так, маю хвилинку.' : 'Yes, I have a minute.';
+      return uk ? variant('Так, маю хвилинку.', 'Авжеж, кажи.', 'Слухаю тебе уважно.') :
+        variant('Yes, I have a minute.', 'Sure, go on.', 'I’m all ears.');
     case Intent.Decline:
       if (act.replyToIntent === Intent.Apologize) return uk ? 'Дякую за вибачення. Мені ще треба трохи часу.' : 'Thanks for apologizing. I still need a little time.';
       return uk ? 'Дякую, цього разу побіжу у справах.' : 'Thanks, I’ll get back to my errands this time.';
@@ -253,7 +276,8 @@ export function dialogueText(act: DialogueAct, lang: Lang, name: (id: number) =>
       if (appointment) return uk ? `Пам’ятаймо про зустріч тут ${appointment}.` : `Remember, we’re meeting here ${appointment}.`;
       return uk ? 'Пам’ятаймо, що домовилися трохи перепочити.' : 'Remember, we agreed to take a short break.';
     case Intent.Surprise:
-      return uk ? 'Ого, цікаво це чути.' : 'Oh, that’s interesting to hear.';
+      return uk ? variant('Ого, цікаво це чути.', 'Та невже?', 'От тобі й маєш!') :
+        variant('Oh, that’s interesting to hear.', 'You don’t say?', 'Well, look at that!');
     case Intent.Boast:
       return uk ? `Гадаю, мені це добре вдалося. ${dialogueText({ ...act, intent: Intent.Report }, lang, name, day)}` :
         `I’m proud of that. ${dialogueText({ ...act, intent: Intent.Report }, lang, name, day)}`;
@@ -284,6 +308,17 @@ const playerLabels: Partial<Record<Intent, [string, string]>> = {
   [Intent.SetHarvest]: ['Змінити професію на збір урожаю', 'Switch to harvesting'],
   [Intent.StayOnJob]: ['Продовжуй свою роботу', 'Keep your current job'],
   [Intent.PlayerEncourage]: ['Дякую за новину!', 'Thanks for the news!'],
+  [Intent.PlayerWhatsWrong]: ['Що сталося?', 'What’s wrong?'],
+  [Intent.PlayerCheer]: ['Тримайся, усе буде добре!', 'Hang in there, it’ll be fine!'],
+  [Intent.PlayerMakePeace]: ['Помиріться, сварка того не варта', 'Make up, it’s not worth a fight'],
+  [Intent.PlayerSorry]: ['Вибач, це моя провина', 'I’m sorry, that’s my fault'],
+  [Intent.PlayerAllow]: ['Гаразд, роби те, що любиш', 'All right, do what you love'],
+  [Intent.PlayerRefuse]: ['Ні, не зараз', 'No, not now'],
+  [Intent.PlayerOuting]: ['Ходімо посидимо разом', 'Let’s go and sit together'],
+  [Intent.PlayerTaste]: ['Яка робота тобі до душі?', 'What work do you enjoy?'],
+  [Intent.PlayerStory]: ['Розкажи щось цікаве', 'Tell me a story'],
+  [Intent.PlayerMore]: ['І що далі?', 'And then what?'],
+  [Intent.PlayerLaugh]: ['Ха-ха, оце історія!', 'Ha-ha, what a story!'],
 };
 
 export function dialogueChoiceText(intent: Intent, lang: Lang): string {

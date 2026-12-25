@@ -1,5 +1,7 @@
 import { Vector3 } from 'three';
-import { describePlayerTopic, playerChoices, playerReply, type PlayerActions } from './PlayerDialogue';
+import { describePlayerTopic, humanReply, playerChoices, playerReply, type PlayerActions } from './PlayerDialogue';
+import { bond, moodOf, nextStory, pickSubject, quarrelCause, replyTone, reproachHeat, roll, snapHeat, subjectKey, type TalkScene, type TalkSubject } from './SmallTalk';
+import type { QuarrelCause } from '../cognition/Temper';
 import type { CrewPlaybackState } from './CrewSpeech';
 import type { WorkerNPC } from '../WorkerNPC';
 import { ACTIONS } from '../cognition/CognitiveCore';
@@ -39,6 +41,9 @@ interface CrewConversation {
   proposer?: WorkerNPC;
   due?: number;
   votes: WorkerNPC[];
+  /** What has been talked about here: nobody repeats it. */
+  subjects: string[];
+  clash?: { from: WorkerNPC; to: WorkerNPC; cause: QuarrelCause };
 }
 const WORK_ACTION = ACTIONS.indexOf('work') + 1;
 const TALK_RADIUS = 3;
@@ -48,8 +53,24 @@ const SESSION_TIMEOUT = 25;
 const REPORT_CONFIDENCE = 150;
 const CREW_TURN_INTERVAL = 2.5;
 const CREW_TURN_LIMIT = 8;
+/** Longer when people also talk about themselves. */
+const PERSONAL_TURN_LIMIT = 10;
 const CREW_TIMEOUT = 30;
 const CREW_LIMIT = 2;
+/** Personal lines are longer than news: time for one, and for the rest of the talk after it (s). */
+const TALK_TURN_INTERVAL = 5.2;
+const REPLY_TURN_INTERVAL = 3.6;
+const TALK_TIME_LEFT = 14;
+/** Someone who has just had a quarrel does not start the next one (game min). */
+const QUARREL_REST = 360;
+/** One scene at a time: the next quarrel anywhere on the farm comes no sooner (s). */
+const SCENE_PAUSE = 90;
+/** Above this bond two people greet each other as friends. */
+const FRIENDLY = 0.18;
+/** Heat at which a reproach slips out. */
+const REPROACH = 0.45;
+/** Topics a person does not come back to straight away. */
+const RECENT_SUBJECTS = 6;
 export function talkStyle(profile: Profile): DialogueAct['style'] {
   if (profile.playfulness >= 0.67) return 'playful';
   return profile.sociability >= 0.5 ? 'warm' : 'plain';
@@ -128,6 +149,7 @@ export class DialogueEngine {
     turns: number; seen: Set<string> } | null = null;
   private visit: { worker: WorkerNPC; until: number; opening?: DialogueAct } | null = null;
   private nextVisit = 5;
+  private nextScene = 0;
   private fishingPartner: { worker: WorkerNPC; until: number } | null = null;
 
   public get waitingToFish(): WorkerNPC | null { return this.fishingPartner?.worker ?? null; }
@@ -150,7 +172,72 @@ export class DialogueEngine {
   private visitCursor = 0;
   private readonly playerFeet = new Vector3();
 
-  public constructor(private readonly restCommitments?: RestCommitments, private readonly playerActions?: PlayerActions) {}
+  private readonly talked = new WeakMap<WorkerNPC, string[]>();
+  /** Game minute of the last apology a person took part in: nobody starts over right after it. */
+  private readonly settled = new WeakMap<WorkerNPC, number>();
+  private lastVisitNews = false;
+
+  /** With `scene` people also talk about themselves and each other; without it only about news and plans. */
+  public constructor(private readonly restCommitments?: RestCommitments, private readonly playerActions?: PlayerActions,
+    private readonly scene?: (worker: WorkerNPC) => TalkScene) {}
+
+  /** Nobody walks away in the middle of a story or leaves a reproach hanging. */
+  private unfinished(group: CrewConversation): boolean {
+    const { intent, tone } = group.last;
+    return !!this.scene && group.turns < this.turnLimit + 4 && ([Intent.SmallTalk, Intent.Reproach, Intent.SnapBack, Intent.CalmDown].includes(intent) ||
+      intent === Intent.SmallTalkReply && tone === 'curious');
+  }
+
+  private get turnLimit(): number {
+    return this.scene ? PERSONAL_TURN_LIMIT : CREW_TURN_LIMIT;
+  }
+
+  private recentSubjects(worker: WorkerNPC): readonly string[] {
+    return this.talked.get(worker) ?? [];
+  }
+
+  private noteSubject(worker: WorkerNPC, subject: TalkSubject): void {
+    const keys = [subjectKey(subject), ...this.recentSubjects(worker).filter((key) => key !== subjectKey(subject))];
+    this.talked.set(worker, keys.slice(0, RECENT_SUBJECTS));
+  }
+
+  private choicesFor(worker: WorkerNPC, act: DialogueAct, turns: number): Intent[] {
+    return playerChoices(worker, act, turns, this.scene && { outing: this.canGoOut(worker) });
+  }
+
+  private canGoOut(worker: WorkerNPC): boolean {
+    return !!this.playerActions?.outing?.(worker);
+  }
+
+  /** What the person wants to tell the player before anything else. */
+  private personalOpening(worker: WorkerNPC, visiting: boolean): (Partial<DialogueAct> & { intent: Intent }) | undefined {
+    if (!this.scene) return undefined;
+    const mind = worker.cognition;
+    const { temper } = mind;
+    const recent = this.recentSubjects(worker);
+    const scene = this.scene(worker);
+    const talk = (subject: TalkSubject) => ({ intent: Intent.SmallTalk, subject });
+    if (temper.broken && !recent.includes('promise/') && mind.minute - temper.broken < 1440) return talk({ theme: 'promise', toPlayer: true });
+    const whim = mind.whim(worker.role);
+    if (whim === 'job') {
+      const least = WORK_EVENTS.findIndex((kind) => kind === worker.role) + 1 || mind.leastLiked;
+      return { intent: Intent.WhimRequest, whim, wanted: WORK_EVENTS.indexOf(mind.favoriteJob) + 1, subject: { theme: 'dislike', job: least } };
+    }
+    if (moodOf(worker, scene.raining).grumpy) return visiting ? undefined : { intent: Intent.Grumble };
+    if (whim === 'company' && this.canGoOut(worker)) return { intent: Intent.WhimRequest, whim };
+    if (temper.gift && !recent.includes('gift/') && mind.minute - temper.gift > 90 && mind.minute - temper.gift < 1440) return talk({ theme: 'gift', toPlayer: true });
+    if (visiting ? !this.lastVisitNews || !this.freshNews(worker) : this.lastExchange.has(worker) || !topicFor(worker, () => true)) {
+      return talk(pickSubject(worker, scene, this.playerActions?.acquaintances() ?? [], [], recent, this.actSequence, true) ?? nextStory(worker));
+    }
+    return undefined;
+  }
+
+  private applyOpening(act: DialogueAct, worker: WorkerNPC, opening: Partial<DialogueAct>): void {
+    Object.assign(act, opening);
+    if (opening.intent === Intent.SmallTalk && opening.subject) this.noteSubject(worker, opening.subject);
+    // Asked once: left without an answer, it keeps the wish to itself for a while
+    if (opening.intent === Intent.WhimRequest) worker.cognition.temper.whim = worker.cognition.minute + 480;
+  }
 
   public get visitor(): WorkerNPC | null {
     return this.visit?.opening ? this.visit.worker : null;
@@ -173,6 +260,11 @@ export class DialogueEngine {
     if (mind.player.next > mind.minute) return undefined;
     if (worker.needsFoodHelp || (mind.player.promise && worker.food < 40 && !worker.hasSnack)) return Intent.FoodRequest;
     if (mind.player.seeds > mind.minute) return Intent.SeedWarning;
+    if (this.scene) {
+      const personal = mind.player.trust < -45 ? undefined : this.personalOpening(worker, true)?.intent;
+      if (personal === Intent.WhimRequest || (personal && !(this.freshNews(worker) && !this.lastVisitNews))) return personal;
+      if (moodOf(worker).grumpy) return undefined;
+    }
     if (mind.player.trust < -15) return undefined;
     if (this.freshNews(worker)) return Intent.Report;
     if (this.restCommitments?.cast && profile.openness > 0.38 && worker.energy >= 40 && this.playerActions?.canFish?.(worker)) return Intent.InviteFishing;
@@ -233,6 +325,9 @@ export class DialogueEngine {
     const news = intent === Intent.Report ? this.freshNews(worker) : undefined;
     const act = this.act(++this.sequence, worker, 0, intent, 0, news);
     act.proactive = true;
+    const personal = intent === Intent.SmallTalk || intent === Intent.WhimRequest ? this.personalOpening(worker, true) : undefined;
+    if (personal) this.applyOpening(act, worker, personal);
+    this.lastVisitNews = intent === Intent.Report;
     if (intent === Intent.FoodRequest && worker.cognition.player.promise) act.promised = true;
     visit.opening = act;
     visit.until = this.time + 14;
@@ -273,16 +368,18 @@ export class DialogueEngine {
     const crew = this.groups.find((group) => group.invited.includes(worker));
     if (crew) this.endGroup(crew, 'player interrupted');
     const previous = this.lastPlayerTopic.get(worker);
-    const evidence = invitation ? invitation.evidence : topicFor(worker, (topic) => !previous || this.time - previous.at >= PAIR_COOLDOWN ||
+    const personal = invitation ? undefined : this.personalOpening(worker, false);
+    const evidence = invitation ? invitation.evidence : personal ? undefined : topicFor(worker, (topic) => !previous || this.time - previous.at >= PAIR_COOLDOWN ||
       topic.actor !== previous.actor || topic.detail !== previous.detail);
     if (evidence) this.lastPlayerTopic.set(worker, { actor: evidence.actor, detail: evidence.detail, at: this.time });
     const first = invitation ?? this.act(++this.sequence, worker, 0, evidence ? Intent.Report : Intent.Status, 0, evidence);
+    if (personal) this.applyOpening(first, worker, personal);
     const seen = new Set<string>();
     if (evidence) {
       seen.add(`${evidence.actor}/${evidence.detail}/${evidence.minute}`);
       worker.cognition.player.news = Math.max(worker.cognition.player.news, evidence.minute + 1);
     }
-    this.session = { worker, last: first, choices: playerChoices(worker, first, 0), turns: 0, seen,
+    this.session = { worker, last: first, choices: this.choicesFor(worker, first, 0), turns: 0, seen,
       until: this.time + SESSION_TIMEOUT };
     if (!invitation) this.remember(first, evidence ? 'personal memory' : 'current situation');
     return this.playerView!;
@@ -299,7 +396,13 @@ export class DialogueEngine {
     const player = this.act(root.conversation, null, worker.slot + 1, choice, root.id, root.evidence);
     this.remember(player, 'player choice');
     let reply: DialogueAct;
-    if (choice === Intent.AskSource) {
+    const personal = this.scene && humanReply(worker, root, choice, this.scene(worker), this.recentSubjects(worker), this.playerActions);
+    if (personal) {
+      reply = this.act(root.conversation, worker, 0, personal.intent, player.id);
+      Object.assign(reply, personal);
+      if (personal.subject) this.noteSubject(worker, personal.subject);
+      this.remember(reply, 'personal answer');
+    } else if (choice === Intent.AskSource) {
       reply = this.act(root.conversation, worker, 0, Intent.ExplainSource, player.id, root.evidence);
       this.remember(reply, 'source disclosed');
     } else if (choice === Intent.AcceptFishing) {
@@ -332,7 +435,7 @@ export class DialogueEngine {
       this.remember(reply, 'player response');
     }
     reply.replyToIntent = choice;
-    state.choices = playerChoices(worker, reply, ++state.turns);
+    state.choices = this.choicesFor(worker, reply, ++state.turns);
     state.last = reply;
     state.until = this.time + SESSION_TIMEOUT;
     return this.playerView;
@@ -354,6 +457,7 @@ export class DialogueEngine {
     this.releaseVisit();
     this.close('world changed');
     this.nextVisit = 5;
+    this.nextScene = 0;
     this.visitCursor = 0;
     for (const group of [...this.groups]) this.endGroup(group, 'world changed');
     this.trace.length = 0;
@@ -385,7 +489,7 @@ export class DialogueEngine {
       const topic = topicFor(source, () => true);
       const position = source.getFeet();
       const candidates = workers.filter((worker) => worker !== source && this.eligible(worker) &&
-        position.distanceToSquared(worker.getFeet()) <= TALK_RADIUS ** 2);
+        position.distanceToSquared(worker.getFeet()) <= TALK_RADIUS ** 2 && !this.avoids(source, worker));
       const informed = new Set(topic ? candidates.filter((candidate) => alreadyKnows(evidenceOf(candidate), topic)) : []);
       candidates.sort((a, b) => Number(informed.has(a)) - Number(informed.has(b)));
       const invited = [source];
@@ -400,6 +504,16 @@ export class DialogueEngine {
     }
   }
 
+  /** Two who are not talking mostly pass each other by; now and then one tries anyway and gets the cold shoulder. */
+  private avoids(a: WorkerNPC, b: WorkerNPC): boolean {
+    return !!this.scene && !!(a.cognition.quarrelWith(b.slot) ?? b.cognition.quarrelWith(a.slot)) && !this.readyToMakeUp(a, b) &&
+      roll(this.sequence, a.slot * 30 + b.slot) > 0.12;
+  }
+
+  private readyToMakeUp(a: WorkerNPC, b: WorkerNPC): boolean {
+    return a.cognition.canReconcile(b.slot) || b.cognition.canReconcile(a.slot);
+  }
+
   private eligible(worker: WorkerNPC): boolean {
     return worker !== this.waitingToFish && worker !== this.visit?.worker && worker !== this.session?.worker && worker.canTalkToWorker &&
       !this.groups.some((group) => group.invited.includes(worker)) &&
@@ -410,10 +524,11 @@ export class DialogueEngine {
     const targets = invited.slice(1);
     const opening = this.act(++this.sequence, source, targets[0].slot + 1, Intent.Invite, 0);
     opening.audience = targets.map((target) => target.slot + 1);
+    if (this.scene && targets.length === 1 && bond(source, targets[0]) > FRIENDLY) opening.affinity = 'friend';
     this.groups.push({
       id: opening.conversation, leader: source, members: [source], invited, pending: targets,
       phase: 'inviting', until: this.time + CREW_TIMEOUT, next: this.time + CREW_TURN_INTERVAL,
-      last: opening, prompt: opening.id, topic, used: new Set([Intent.Invite]), socialized: false, turns: 1, votes: [],
+      last: opening, prompt: opening.id, topic, used: new Set([Intent.Invite]), socialized: false, turns: 1, votes: [], subjects: [],
     });
     for (const member of invited) {
       this.lastExchange.set(member, this.time);
@@ -438,17 +553,22 @@ export class DialogueEngine {
       this.endGroup(group, declined ? 'invitation declined' : 'group interrupted', declined);
       return;
     }
-    if (this.time >= group.until || group.turns >= CREW_TURN_LIMIT) {
+    if (this.time >= group.until || group.turns >= this.turnLimit && !this.unfinished(group)) {
       this.endGroup(group, 'group finished', true);
       return;
     }
     if (group.phase === 'inviting') {
       const next = group.pending.shift();
       if (next) {
-        const utility = inviteUtility(next.cognition.dialogueProfile, next.energy, next.food) + (next.trustFor?.(group.leader.slot) ?? 0) * 0.42;
+        const angry = this.scene && !!next.cognition.quarrelWith(group.leader.slot) && !this.readyToMakeUp(next, group.leader);
+        const grumpy = !!this.scene && moodOf(next, this.scene(next).raining).grumpy;
+        const utility = inviteUtility(next.cognition.dialogueProfile, next.energy, next.food) + (next.trustFor?.(group.leader.slot) ?? 0) * 0.42 -
+          (angry ? 2 : 0) - (grumpy ? 0.3 : 0);
         const admitted = utility >= 0 && group.members.every((member) => canTalk(member, next));
         this.groupAct(group, next, group.members.filter((member) => canTalk(member, next)),
-          admitted ? Intent.Agree : Intent.Decline, audible, undefined, utility);
+          admitted ? Intent.Agree : Intent.Decline, audible, undefined, utility, undefined, undefined, undefined,
+          admitted ? (this.scene && bond(next, group.leader) > FRIENDLY ? { affinity: 'friend' } : undefined) :
+            angry ? { tone: 'other' } : grumpy ? { tone: 'doubt' } : undefined);
         if (admitted) group.members.push(next);
         else {
           this.releaseMember(next);
@@ -476,11 +596,15 @@ export class DialogueEngine {
       const [a, b] = group.members;
       const apologizing = a.cognition.canReconcile(b.slot) ? a : b.cognition.canReconcile(a.slot) ? b : undefined;
       if (apologizing) {
-        this.groupAct(group, apologizing, [apologizing === a ? b : a], Intent.Apologize, audible);
+        const other = apologizing === a ? b : a;
+        const quarrel = apologizing.cognition.quarrelWith(other.slot);
+        this.groupAct(group, apologizing, [other], Intent.Apologize, audible, undefined, undefined, undefined, undefined, undefined,
+          quarrel && { cause: quarrel.cause });
         group.phase = 'responses';
         return;
       }
     }
+    if (group.phase !== 'followup' && this.humanTurn(group, workers, audible)) return;
     const previous = group.last;
     const actorById = (id: number) => group.members.find((member) => member.slot + 1 === id);
     const directedReply = previous.intent === Intent.AskSource || previous.intent === Intent.Clarify ||
@@ -513,7 +637,7 @@ export class DialogueEngine {
     const evidence = group.phase === 'opening' && speaker === group.leader ? group.topic :
       topicFor(speaker, (entry) => audience.some((target) => !alreadyKnows(evidenceOf(target), entry)));
     const rest = restUtility(speaker.cognition.dialogueProfile, speaker.energy);
-    const remaining = CREW_TURN_LIMIT - group.turns;
+    const remaining = this.turnLimit - group.turns;
     const canOffer = remaining >= audience.length + 2 && group.phase === 'responses';
     const canRest = canOffer && speaker.canTakeDialogueBreak();
     const appleRecipient = canOffer && !group.used.has(Intent.OfferApple) && speaker.canOfferApple
@@ -532,11 +656,12 @@ export class DialogueEngine {
         return heard !== undefined ? 0.18 * Math.max(0, 1 - (this.time - heard) / 55) : 0;
       },
       canApologize: group.teaser === speaker.slot + 1 && speaker.cognition.canReconcile(previous.speaker - 1),
-      phase: group.phase === 'opening' ? 'opening' : 'response', previous, evidence, used: group.used,
+      phase: group.phase === 'opening' ? 'opening' : 'response', previous, evidence, used: group.used, personal: !!this.scene,
     });
     const { intent, utility } = plan.choice;
     if (intent === Intent.Farewell) {
-      this.groupAct(group, speaker, audience, intent, audible, undefined, utility, plan.candidates);
+      this.groupAct(group, speaker, audience, intent, audible, undefined, utility, plan.candidates, undefined, undefined,
+        this.scene && bond(speaker, audience[0]) > 0 ? { affinity: 'friend' } : undefined);
       this.endGroup(group, 'farewell', true);
       return;
     }
@@ -651,8 +776,129 @@ export class DialogueEngine {
     group.phase = 'followup';
   }
 
+  /** Opinions, stories and quarrels. False when the turn belongs to the ordinary exchange of news and plans. */
+  private humanTurn(group: CrewConversation, workers: readonly WorkerNPC[], audible?: PresentAct): boolean {
+    if (!this.scene) return false;
+    const last = group.last;
+    const by = (id: number) => group.members.find((member) => member.slot + 1 === id);
+    const luck = (salt: number) => roll(group.id * 31 + group.turns, salt);
+    const say = (speaker: WorkerNPC, to: WorkerNPC, intent: Intent, extra: Partial<DialogueAct>, result?: string): boolean => {
+      const audience = [to, ...group.members.filter((member) => member !== speaker && member !== to && canTalk(speaker, member))];
+      this.groupAct(group, speaker, audience, intent, audible, undefined, undefined, undefined, result, undefined, extra);
+      if (extra.subject && intent === Intent.SmallTalk) this.noteSubject(speaker, extra.subject);
+      group.phase = 'responses';
+      group.next = this.time + (intent === Intent.SmallTalk ? TALK_TURN_INTERVAL : REPLY_TURN_INTERVAL);
+      group.until = Math.max(group.until, this.time + TALK_TIME_LEFT);
+      return true;
+    };
+    const tell = (speaker: WorkerNPC, to: WorkerNPC): boolean => {
+      const listeners = group.members.filter((member) => member !== speaker).map((member) => member.slot + 1);
+      const subject = pickSubject(speaker, this.scene!(speaker), workers, listeners, [...this.recentSubjects(speaker), ...group.subjects], group.id * 31 + group.turns);
+      if (!subject) return false;
+      group.subjects.push(subjectKey(subject));
+      return say(speaker, to, Intent.SmallTalk, { subject });
+    };
+    const flareUp = (from: WorkerNPC, to: WorkerNPC, boost: number): boolean => {
+      if (this.time < this.nextScene) return false;
+      const calm = (worker: WorkerNPC) => {
+        const { minute, temper } = worker.cognition;
+        return minute - Math.max(temper.lastQuarrel(minute)?.at ?? -Infinity, this.settled.get(worker) ?? -Infinity) >= QUARREL_REST;
+      };
+      if (!calm(from) || !calm(to) || from.cognition.canReconcile(to.slot) || to.cognition.canReconcile(from.slot)) return false;
+      const { raining } = this.scene!(from);
+      const reason = quarrelCause(from, to, raining);
+      if (!reason || reproachHeat(from, to, reason.strength, luck(from.slot), raining) + boost < REPROACH) return false;
+      group.clash = { from, to, cause: reason.cause };
+      return say(from, to, Intent.Reproach, { cause: reason.cause }, `reproach · ${reason.cause}`);
+    };
+
+    if (last.intent === Intent.Invite || last.intent === Intent.Agree || last.intent === Intent.ChangeTopic || last.intent === Intent.Decline && last.replyToIntent === Intent.Invite) {
+      const [leader, ...others] = group.members;
+      const reminder = this.restCommitments?.reminder?.(leader, others);
+      if (reminder && !group.members.some((member) => this.lastReminder.get(member) === reminder.id)) return false;
+      for (const other of others) if (flareUp(leader, other, 0) || flareUp(other, leader, 0)) return true;
+      return (!group.topic || luck(1) > 0.3) && tell(leader, others[0]);
+    }
+    const speaker = by(last.speaker);
+    const listener = by(last.listener) ?? group.members.find((member) => member !== speaker);
+    if (!speaker || !listener || speaker === listener) return false;
+    switch (last.intent) {
+      case Intent.Reproach: {
+        const { raining } = this.scene(listener);
+        if (snapHeat(listener, speaker, luck(2), raining) > 0) return say(listener, speaker, Intent.SnapBack, { cause: last.cause });
+        speaker.adjustTrust(listener.slot, 2);
+        speaker.cognition.temper.stir(-0.1);
+        return say(listener, speaker, Intent.Apologize, { tone: 'same' }, 'gave in');
+      }
+      case Intent.SnapBack: {
+        const peacemaker = group.members.find((member) => member !== speaker && member !== listener &&
+          member.cognition.traits[14] + member.cognition.traits[10] > 0.8 && !moodOf(member).grumpy);
+        if (peacemaker) return say(peacemaker, listener, Intent.CalmDown, {});
+        return this.fallOut(group, false, say);
+      }
+      case Intent.CalmDown: {
+        const clash = group.clash;
+        if (!clash || !group.members.includes(clash.from) || !group.members.includes(clash.to)) return false;
+        for (const one of [clash.from, clash.to]) one.adjustTrust(speaker.slot, 3);
+        if (snapHeat(clash.from, clash.to, luck(3)) > 0.12) return this.fallOut(group, true, say);
+        return say(clash.from, clash.to, Intent.Apologize, { tone: 'same' }, 'calmed down');
+      }
+      case Intent.SmallTalk: {
+        const subject = last.subject!;
+        const tone = replyTone(listener, subject, this.scene(listener));
+        this.takeToHeart(speaker, listener, subject, tone);
+        return say(listener, speaker, Intent.SmallTalkReply, { subject, tone });
+      }
+      case Intent.SmallTalkReply: {
+        if (last.tone === 'curious') {
+          listener.cognition.temper.tales++;
+          return say(listener, speaker, Intent.SmallTalk, { subject: { ...last.subject!, part: 1 } });
+        }
+        if (last.tone === 'other' && (flareUp(speaker, listener, 0.08) || flareUp(listener, speaker, 0.08))) return true;
+        if (this.turnLimit - group.turns <= 1) {
+          say(listener, speaker, Intent.Farewell, bond(listener, speaker) > 0 ? { affinity: 'friend' } : {});
+          this.endGroup(group, 'farewell', true);
+          return true;
+        }
+        return this.turnLimit - group.turns >= 3 && luck(4) > 0.25 && tell(speaker, listener);
+      }
+      default: return false;
+    }
+  }
+
+  /** Shared tastes bring people together; what they hear about others and about the player stays with them. */
+  private takeToHeart(teller: WorkerNPC, listener: WorkerNPC, subject: TalkSubject, tone: DialogueAct['tone']): void {
+    if (tone === 'same' || tone === 'laugh') {
+      const warmth = subject.theme === 'moody' ? 5 : 3;
+      teller.adjustTrust(listener.slot, warmth);
+      listener.adjustTrust(teller.slot, warmth);
+    }
+    if (tone === 'same' && subject.theme === 'moody') teller.cognition.temper.stir(-0.15);
+    // A friend of both talks the person round
+    if (tone === 'same' && subject.theme === 'quarrel') teller.cognition.softened(subject.person! - 1);
+    if (subject.theme === 'promise') listener.cognition.changePlayerTrust(-1);
+    if (subject.theme === 'gift') listener.cognition.changePlayerTrust(1);
+  }
+
+  /** The last word of a quarrel: both leave offended and keep away from each other until one of them says sorry. */
+  private fallOut(group: CrewConversation, mild: boolean,
+    say: (speaker: WorkerNPC, to: WorkerNPC, intent: Intent, extra: Partial<DialogueAct>, result?: string) => boolean): boolean {
+    const { from, to, cause } = group.clash!;
+    say(from, to, Intent.StormOff, { cause }, `quarrel · ${cause}`);
+    this.nextScene = this.time + SCENE_PAUSE;
+    for (const [one, other] of [[from, to], [to, from]]) {
+      one.adjustTrust(other.slot, mild ? -7 : -14);
+      // The resilient get over it in a few hours, the sensitive need the night
+      one.cognition.fellOut(other.slot, cause, mild ? 90 : 180 + 480 * (1 - one.cognition.traits[11]));
+    }
+    this.endGroup(group, 'quarrel', true);
+    from.leaveCompany?.();
+    return true;
+  }
+
   private groupAct(group: CrewConversation, speaker: WorkerNPC, audience: readonly WorkerNPC[], intent: Intent,
-    audible?: PresentAct, evidence?: Evidence, utility?: number, candidates?: readonly PlannedIntent[], result = 'spoken', due = group.due): void {
+    audible?: PresentAct, evidence?: Evidence, utility?: number, candidates?: readonly PlannedIntent[], result = 'spoken', due = group.due,
+    extra?: Partial<DialogueAct>): void {
     const inviteReply = group.phase === 'inviting' && (intent === Intent.Agree || intent === Intent.Decline);
     const vote = group.phase === 'voting' && (intent === Intent.AcceptRest || intent === Intent.DeclineRest ||
       intent === Intent.AcceptFishing || intent === Intent.DeclineFishing);
@@ -667,6 +913,10 @@ export class DialogueEngine {
     const act = this.act(group.id, speaker, primary ? primary.slot + 1 : 0, intent,
       inviteReply || vote ? group.prompt : group.last.id, evidence);
     if (reconciliation) act.reconciliation = true;
+    if (extra) Object.assign(act, extra);
+    const quarrel = primary && group.last.intent === Intent.Apologize && (intent === Intent.Forgive || intent === Intent.Decline)
+      ? speaker.cognition.quarrelWith(primary.slot) ?? primary.cognition.quarrelWith(speaker.slot) : undefined;
+    if (quarrel && intent === Intent.Forgive) act.cause = quarrel.cause;
     act.audience = audience.map((member) => member.slot + 1);
     act.replyToIntent = inviteReply ? Intent.Invite : vote ? group.fishing ? Intent.InviteFishing : Intent.OfferRest : group.last.intent;
     if (due !== undefined && act.topic === Topic.Rest) act.due = due;
@@ -703,10 +953,18 @@ export class DialogueEngine {
     if (primary && intent === Intent.Decline && previous.intent === Intent.Apologize &&
         previous.listener === act.speaker && previous.speaker === act.listener) {
       primary.cognition.postponeApology(speaker.slot);
+      // Not yet, but the gesture counts
+      if (quarrel) speaker.adjustTrust(primary.slot, 4);
     }
     if (primary && intent === Intent.Forgive && previous.intent === Intent.Apologize &&
         previous.listener === act.speaker && previous.speaker === act.listener) {
-      if (primary.cognition.owesApology(speaker.slot)) {
+      if (quarrel) {
+        for (const [one, other] of [[speaker, primary], [primary, speaker]]) {
+          one.cognition.madeUp(other.slot);
+          one.adjustTrust(other.slot, 12);
+          this.settled.set(one, one.cognition.minute);
+        }
+      } else if (primary.cognition.owesApology(speaker.slot)) {
         speaker.adjustTrust(primary.slot, 8);
         primary.cognition.clearConflict(speaker.slot);
       }

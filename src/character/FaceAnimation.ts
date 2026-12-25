@@ -5,7 +5,9 @@ import type { SingingPose } from '../audio/voices/SingingExpression';
 const AWAKE_MOODS = ['calm', 'happy', 'proud', 'focused', 'surprised', 'hurt'] as const;
 const MOODS = [...AWAKE_MOODS, 'asleep'] as const;
 type FaceMood = typeof MOODS[number];
-export type SpeakingMood = Extract<FaceMood, 'calm' | 'happy' | 'proud'>;
+export type SpeakingMood = Extract<FaceMood, 'calm' | 'happy' | 'proud' | 'focused'>;
+/** 'focused' is also the scowl of somebody cross. */
+export type TemperMood = Extract<FaceMood, 'calm' | 'happy' | 'focused'>;
 export type ActionMood = Extract<FaceMood, 'calm' | 'happy' | 'focused' | 'surprised'>;
 
 // The face island in character.glb's UV layout (2048 px atlas), in glTF's top-left UV convention.
@@ -475,6 +477,8 @@ export interface FaceRenderData {
 /** One instance per character. The atlas and the rig are shared across characters. */
 export class FaceAnimation {
   public action: ActionMood = 'calm';
+  /** Shown while nothing else moves the face. */
+  public temper: TemperMood = 'calm';
   public asleep = false;
   public idleGlances = false;
   /** Set once with the character's look; picked up on the next face tick. */
@@ -526,7 +530,8 @@ export class FaceAnimation {
     this.detailed = detailed;
     const speech = this.asleep || now < this.hurtUntil ? undefined : this.speech;
     const mood = this.asleep ? 'asleep' : now < this.hurtUntil ? 'hurt' :
-      speech?.expression ? 'happy' : this.action !== 'calm' ? this.action : speech?.mood ?? 'calm';
+      speech?.expression ? 'happy' : this.action !== 'calm' ? this.action :
+        speech && speech.mood !== 'calm' ? speech.mood : this.temper;
     const moodIndex = MOODS.indexOf(mood);
     const lashFlag = this.lashes ? LASH_FLAG : 0;
     if (!detailed || this.asleep) return this.frame.set(0, 0, 0, moodIndex + lashFlag);
@@ -546,7 +551,7 @@ export class FaceAnimation {
     let gaze = CENTER_GAZE;
     if (eyelids !== 2) {
       if (head && target) gaze = gazeFromTarget(head, target);
-      else if (this.idleGlances && mood === 'calm') {
+      else if (this.idleGlances && (mood === 'calm' || mood === this.temper)) {
         const time = now + this.phase * 17;
         const withinCycle = time % 5400;
         if (withinCycle < 680) {
@@ -557,7 +562,7 @@ export class FaceAnimation {
       }
     }
     const shape = speech?.mouth() ?? 'rest';
-    const speakingTile = MOODS.length + (speech?.mood === 'calm' ? 0 : 2);
+    const speakingTile = MOODS.length + (speech?.mood === 'happy' || speech?.mood === 'proud' ? 2 : 0);
     const mouth = shape === 'rest' ? moodIndex : shape === 'round' ? ROUNDED_MOUTH :
       shape === 'closed' ? CLOSED_MOUTH : speakingTile + (shape === 'open' ? 1 : 0);
     return this.frame.set(eyes + gaze * EYE_TILE_COUNT, brows, mouth, SKIN_TILE + lashFlag);

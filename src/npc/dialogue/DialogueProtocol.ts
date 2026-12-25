@@ -1,4 +1,6 @@
 import type { CognitiveCore } from '../cognition/CognitiveCore';
+import type { QuarrelCause } from '../cognition/Temper';
+import type { TalkSubject, TalkTone } from './SmallTalk';
 
 export enum Intent {
   Status = 1, Report, AskSource, ExplainSource, OfferRest, AcceptRest, DeclineRest, End,
@@ -10,6 +12,11 @@ export enum Intent {
   PlayerTopics, PlayerLater, GiveApple, PromiseApple, AppleThanks, AppleMissing, PromiseNoted,
   SetHarvest, HarvestAccepted, StayOnJob, JobContinues, PersonalBoundary, RestQuestion, PlayerEncourage,
   PlayerThanks, PlayerWish, PlayerMemory, PlayerCheckIn, FishingReady,
+  // People talk: opinions, stories, quarrels, moods and whims (TalkLines)
+  SmallTalk, SmallTalkReply, Reproach, SnapBack, StormOff, CalmDown, Grumble, PlayerWhatsWrong, PlayerCheer, Cheered,
+  PlayerMakePeace, PeaceAccepted, PeaceRefused, PlayerSorry, SorryAccepted, SorryDoubted, WhimRequest, PlayerAllow,
+  PlayerRefuse, WhimThanks, WhimSulk, PlayerOuting, OutingAccepted, OutingDeclined, PlayerTaste, PlayerStory, PlayerMore,
+  PlayerLaugh,
 }
 
 export enum Topic {
@@ -46,6 +53,13 @@ export interface DialogueAct {
   reconciliation?: boolean;
   proactive?: boolean;
   promised?: boolean;
+  subject?: TalkSubject;
+  tone?: TalkTone;
+  cause?: QuarrelCause;
+  whim?: 'job' | 'company';
+  /** Job detail code the speaker would rather do. */
+  wanted?: number;
+  place?: 'fire' | 'water';
   status?: 'hunger' | 'working' | 'rest' | 'idle';
   style: 'plain' | 'warm' | 'playful';
 }

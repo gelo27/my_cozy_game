@@ -53,6 +53,7 @@ interface SingingVoice extends Voice {
   position: SoundPos;
   onStop: () => void;
   lyrics?: readonly LyricCue[];
+  backing?: readonly (Speaker | null)[];
   startedAt?: number;
   subtitle?: Subtitle;
 }
@@ -306,6 +307,7 @@ export class NpcVoice {
       if (other.speaker && singers.includes(other.speaker)) this.stop(other);
     }
     voice.lyrics = rendered?.lyrics;
+    voice.backing = singers;
     voice.startedAt = ctx.currentTime;
     if (rendered && audioEngine.canPlayVoice && this.startVoice(voice, ctx, rendered.buffer, {
       offset: 0, duration: rendered.buffer.duration, rate: 1, mood: 'happy',
@@ -349,9 +351,10 @@ export class NpcVoice {
     const song = this.song;
     if (song?.lyrics && song.source && song.startedAt !== undefined && song.speaker) {
       const time = song.source.context.currentTime - song.startedAt;
-      const text = song.lyrics.find(cue => cue.start <= time && time < cue.end)?.text;
+      const cue = song.lyrics.find(cue => cue.start <= time && time < cue.end), text = cue?.text;
       if (text !== song.subtitle?.text) {
-        song.subtitle = text ? { name: song.speaker.name, text } : undefined;
+        const singer = cue?.singer && song.backing?.[cue.singer - 1] || song.speaker;
+        song.subtitle = text ? { name: singer.name, text } : undefined;
         this.publish();
       }
     }

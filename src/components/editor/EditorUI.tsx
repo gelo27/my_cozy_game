@@ -21,6 +21,7 @@ import { NpcCognitionPanel } from './NpcCognitionPanel';
 import { CHARACTER_CLOTHING, type CharacterClothingId } from '../../character/CharacterClothing';
 import { hairstyles, type Hairstyle } from '../../character/CharacterHair';
 import { hats, type HatId } from '../../character/CharacterHat';
+import { accessories, type AccessoryId } from '../../character/CharacterAccessories';
 import { Intent, Topic } from '../../npc/dialogue/DialogueEngine';
 import { dialogueText } from '../../npc/dialogue/DialogueText';
 import { getLang } from '../../i18n/i18n';
@@ -2192,6 +2193,25 @@ const DebugTab: React.FC<EditorUIProps> = ({ engine, stats, isWireframe, onToggl
             {Object.entries(hats).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
           </select>
         </label>
+        {(Object.entries(accessories) as [AccessoryId, string][]).map(([id, label]) => (
+          <label key={id} className="flex items-center justify-between gap-2 text-zinc-300">
+            {label}
+            <input
+              type="checkbox"
+              checked={playerModel.accessories.has(id)}
+              onChange={async (event) => {
+                const change = playerModel.accessories.set(id, event.currentTarget.checked);
+                force((value) => value + 1);
+                try {
+                  await change;
+                } catch {
+                  notify('Не вдалося завантажити аксесуар', 'warn');
+                  force((value) => value + 1);
+                }
+              }}
+            />
+          </label>
+        ))}
         <label className="flex items-center justify-between gap-2 text-zinc-300">
           Одяг
           <select

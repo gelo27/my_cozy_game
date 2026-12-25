@@ -11,19 +11,21 @@ import { shapeLionCall } from './LionTrio';
 import { shapeOiia } from './Oiia';
 import type { ParsedSong } from './phonetics/ukrainian';
 import type { BackingPerformance, LyricCue, RenderedStudioVoice } from './renderStudioVoice';
-import { ROOM, roomImpulse } from './SongMix';
+import { forgetNotes, ROOM, roomImpulse } from './SongMix';
 import { planSongInWorker } from './SongPlannerClient';
 import { scheduleWhistle } from './Whistle';
 import { OUT_RATE } from './airway/dsp.mjs';
 
-const RATE = OUT_RATE, OPENING = 10, NEUTRAL_TIMBRE = 1.24;
+const RATE = OUT_RATE, STRETCH = 8, NEUTRAL_TIMBRE = 1.24;
 /** Seconds between the parts, so that their consonants do not land on the same sample. */
 const DELAYS = [0, 0.009, 0.017], LEVELS = [0.9, 0.5, 0.45];
 
 export interface SongBand {
+  /** Never leave the simulated voice: a slow device collects a longer start instead. */
+  simulated?: boolean;
   play(ctx: OfflineAudioContext, vocal: AudioNode, output: AudioNode, start: number): void;
-  /** How strong the singer is beside the instruments. */
-  voice: number;
+  /** How strong the singer is beside the instruments. A group has one value for each singer. */
+  voice: number | readonly number[];
 }
 
 /** Each sung line is separated by a rest. The actual phoneme clock serves the captions. */
@@ -39,6 +41,24 @@ export function lyricCues(segs: UtterancePlan['segs'], lines: readonly string[])
   }
   if (start !== undefined) cues.push({ start, end: segs.at(-1)!.t1, text: lines[cues.length] });
   return cues;
+}
+
+/** Singers with words of their own. A line they share is shown once, under the first of them. */
+export function groupLyricCues(songs: readonly ParsedSong[], lines: readonly (readonly string[])[], start: number): LyricCue[] {
+  const cues: LyricCue[] = [];
+  songs.forEach((song, singer) => {
+    const own: { start: number; end: number; text: string; singer?: number }[] = [];
+    let time = start, current = 0;
+    for (const { midi, line = 0, duration } of song.notes) {
+      if (midi !== undefined && line !== current) own.push({ start: time, end: time, text: lines[singer][line - 1], singer: singer || undefined });
+      time += duration;
+      if (midi !== undefined) { own.at(-1)!.end = time; current = line; }
+    }
+    // Lines that only touch belong to two turns. Rounding must not make them look shared.
+    cues.push(...own.filter(cue => !cues.some(c => Math.min(c.end, cue.end) - Math.max(c.start, cue.start) > 0.05)));
+  });
+  cues.sort((a, b) => a.start - b.start);
+  return cues.map((cue, i) => ({ ...cue, end: Math.min(cue.end + 0.6, cues[i + 1]?.start ?? Infinity) }));
 }
 
 /** A part far below a girl's voice moves up an octave. The harmony stays the same. */
@@ -62,17 +82,19 @@ function draw(plan: UtterancePlan, style: string | undefined, lead: boolean, tim
   plan.drawn = plan.curves.f0;
 }
 
-async function renderBand(plan: UtterancePlan, length: number, band: SongBand): Promise<Float32Array> {
-  const ctx = new OfflineAudioContext(1, length, RATE);
-  band.play(ctx, ctx.createGain(), ctx.destination, plan.segs[0].t0);
-  return (await ctx.startRendering()).getChannelData(0);
-}
-
-/** The opening is ready long before the whole, so the song does not wait for its last bars. */
-function bandFor(plan: UtterancePlan, length: number, band: SongBand) {
-  const soon = Math.min(length, OPENING * RATE), opening = renderBand(plan, soon, band);
-  const whole = soon < length ? opening.then(() => renderBand(plan, length, band)) : opening;
-  return (until: number) => until <= soon ? opening : whole;
+/** Renders the band stretch by stretch, so the song does not wait for its last bars. */
+function bandFor(plan: UtterancePlan, length: number, band: SongBand, signal: AbortSignal) {
+  const bed = new Float32Array(length), stretches: Promise<void>[] = [];
+  for (let from = 0; from < length; from += STRETCH * RATE) {
+    stretches.push((stretches.at(-1) ?? Promise.resolve()).then(async () => {
+      if (signal.aborted) return;
+      const ctx = new OfflineAudioContext(1, Math.min(STRETCH * RATE, length - from), RATE);
+      band.play(ctx, ctx.createGain(), ctx.destination, plan.segs[0].t0 - from / RATE);
+      bed.set((await ctx.startRendering()).getChannelData(0), from);
+    }));
+  }
+  void stretches.at(-1)!.then(forgetNotes, forgetNotes);
+  return (until: number) => stretches[Math.ceil(until / (STRETCH * RATE)) - 1].then(() => bed);
 }
 
 /** A whistle replaces part of the lead. Those notes are taken out of the sung part. */
@@ -91,8 +113,11 @@ class Choir {
   private taken = 0;
   private queue: Promise<void> = Promise.resolve();
   private room?: AudioBuffer;
+  /** Everybody together before the room answers. Kept only beside a band. */
+  private readonly sung?: Float32Array;
 
-  public constructor(private readonly stream: VoiceStream, private readonly singers: number, private readonly bed?: (until: number) => Promise<Float32Array>, private readonly voice?: number) {
+  public constructor(private readonly stream: VoiceStream, private readonly singers: number, private readonly bed?: (until: number) => Promise<Float32Array>, private readonly voice?: SongBand['voice']) {
+    if (voice) this.sung = new Float32Array(stream.buffer.length);
     this.parts = Array.from({ length: singers }, () => ({ samples: new Float32Array(stream.buffer.length), ready: 0 }));
   }
 
@@ -116,10 +141,10 @@ class Choir {
     this.queue = this.queue.then(async () => {
       const out = new Float32Array(ready - from);
       this.parts.forEach(({ samples }, i) => {
-        const late = Math.round(DELAYS[i] * RATE), level = this.voice ?? (this.singers > 1 ? LEVELS[i] : 1);
+        const late = Math.round(DELAYS[i] * RATE), level = (typeof this.voice === 'object' ? this.voice[i] : this.voice) ?? (this.singers > 1 ? LEVELS[i] : 1);
         for (let n = Math.max(0, late - from); n < out.length; n++) out[n] += level * samples[from + n - late];
       });
-      if (this.voice) await this.reflect(out, from);
+      if (this.sung) { this.sung.set(out, from); await this.reflect(out, from, this.sung); }
       const bed = await this.bed?.(ready);
       // The same soft ceiling as in the filter engine.
       for (let n = 0; n < out.length; n++) out[n] = Math.tanh((out[n] + (bed?.[from + n] ?? 0)) * 1.5) / 1.5;
@@ -127,22 +152,25 @@ class Choir {
     });
   }
 
-  private async reflect(out: Float32Array, from: number): Promise<void> {
+  private async reflect(out: Float32Array, from: number, sung: Float32Array): Promise<void> {
     const before = Math.min(from, RATE), ctx = new OfflineAudioContext(1, before + out.length, RATE);
     const dry = ctx.createBuffer(1, before + out.length, RATE);
-    dry.copyToChannel(this.parts[0].samples.subarray(from - before, from + out.length) as Float32Array<ArrayBuffer>, 0);
+    dry.copyToChannel(sung.subarray(from - before, from + out.length) as Float32Array<ArrayBuffer>, 0);
     const source = ctx.createBufferSource(), room = ctx.createConvolver();
     source.buffer = dry;
     room.buffer = this.room ??= roomImpulse(ctx);
     source.connect(room).connect(ctx.destination);
     source.start();
     const wet = (await ctx.startRendering()).getChannelData(0);
-    for (let n = 0; n < out.length; n++) out[n] += this.voice! * ROOM * wet[before + n];
+    for (let n = 0; n < out.length; n++) out[n] += ROOM * wet[before + n];
   }
 }
 
+/** Seconds of sound that show the real pace. A phrase is worked out before its first sound, so less looks slower than it is. */
+const PROOF = 6;
+
 /** When the rest of a song surely arrives in time. A slow device collects a longer start. */
-function headStart(stream: VoiceStream): Promise<boolean> {
+function headStart(stream: VoiceStream, patient = false): Promise<boolean> {
   return new Promise(resolve => {
     let first = 0, began = 0;
     const off = stream.subscribe(() => {
@@ -153,7 +181,7 @@ function headStart(stream: VoiceStream): Promise<boolean> {
       const pace = 1.3 * (now - began) / (made - first), left = stream.buffer.duration - made;
       if (made >= 0.6 + Math.max(0, left * (pace - 1))) { off(); resolve(true); }
       // Waiting for such a device would take longer than a listener has patience for.
-      else if (made - first > 1.5 && pace > 2.5) { off(); resolve(false); }
+      else if (!patient && made - first > PROOF && pace > 2.5) { off(); resolve(false); }
     });
   });
 }
@@ -163,8 +191,10 @@ const castOf = (cast: readonly (CharacterVoice | undefined)[], parts: number) =>
   cast[i] ?? [characterVoice(2), characterVoice(4), characterVoice(1)][i]);
 
 /** Sings with the simulated airway. Resolves as soon as playback can begin, or with nothing if this device cannot keep up. */
-export async function renderAirwaySong({ song, lang, lines, backing = [], band, cast = [], signal }: {
+export async function renderAirwaySong({ song, lang, lines, backing = [], backingLines, band, cast = [], signal }: {
   song: ParsedSong; lang: NpcSpeechLanguage; lines: readonly string[]; backing?: ParsedSong[]; band?: SongBand;
+  /** What the backing singers sing, if they have words of their own. */
+  backingLines?: readonly (readonly string[])[];
   cast?: readonly (CharacterVoice | undefined)[]; signal?: AbortSignal;
 }): Promise<RenderedStudioVoice | null> {
   const people = castOf(cast, backing.length + 1).map(own => airwaySinger(own, airwayTuning()));
@@ -181,10 +211,11 @@ export async function renderAirwaySong({ song, lang, lines, backing = [], band, 
 
   const length = Math.ceil((lead.total + 0.05) * RATE), stream = new VoiceStream(length, RATE);
   const whistle = song.style === 'whistled' ? renderWhistle(lead, length) : undefined;
-  const bed = band ? bandFor(lead, length, band) : whistle && (() => whistle);
-  const choir = new Choir(stream, plans.length, bed, band?.voice), stop = new AbortController();
+  const stop = new AbortController();
   signal?.addEventListener('abort', () => stop.abort(), { once: true });
-  const begun = headStart(stream);
+  const bed = band ? bandFor(lead, length, band, stop.signal) : whistle && (() => whistle);
+  const choir = new Choir(stream, plans.length, bed, band?.voice);
+  const begun = headStart(stream, band?.simulated);
   void Promise.all(plans.map((plan, i) => singInWorker(i, {
     plan, timbre: singers[i].timbre, basePitch: singers[i].basePitch, oqBase: singers[i].oqBase,
     bass: registerInfo(singers[i].basePitch, singers[i].timbre).bass,
@@ -202,6 +233,6 @@ export async function renderAirwaySong({ song, lang, lines, backing = [], band, 
       delay: DELAYS[i + 1], visemes: speechVisemes(plan.segs),
       expression: { face: singingExpressions(plan.segs), gestures: singingGestures(backing[i], plan.segs[0].t0) },
     })) : undefined,
-    lyrics: lyricCues(lead.segs, lines),
+    lyrics: backingLines ? groupLyricCues([song, ...backing], [lines, ...backingLines], lead.segs[0].t0) : lyricCues(lead.segs, lines),
   };
 }

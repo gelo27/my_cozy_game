@@ -51,7 +51,7 @@ import { DEFAULT_ROOF_STYLE, ROOF_STYLES, RoofStyle } from '../building/Procedur
 import { DEFAULT_ROOF_ATTIC_FINISH, ROOF_ATTIC_FINISHES } from '../building/WallpaperCatalog';
 import { InputManager } from '../input/InputManager';
 import { AimStatus, Chip, Crosshair, ModeBar, PrimaryAction, Shelf, ShelfCard, ShelfSection, ToolButton, ToolColumn, panel } from './buildui/BuildUI';
-import { RadialBuildMenu, placeButtonStyle, useRadialSize, type RadialGroup } from './buildui/RadialBuildMenu';
+import { RadialBuildMenu, placeButtonStyle, ringPreviewSize, useRadialSize, type RadialGroup } from './buildui/RadialBuildMenu';
 
 const WindowGlyph: React.FC<{ shape: 'single' | 'arch' | 'palladian' | 'round' | 'bay' }> = ({ shape }) => (
   <svg viewBox="0 0 32 32" className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -504,17 +504,17 @@ const RING_GROUPS: Array<{ title: TKey; types: BuildingPieceType[] }> = [
 const RING_GROUP_OF = new Map(RING_GROUPS.flatMap(({ title, types }) => types.map((type) => [type, title] as const)));
 
 const CARD_LABEL = 'text-[9px] font-bold leading-[1.15] text-center px-1 w-full line-clamp-2 break-words';
-/** Preview size on the phones' ring, px */
-const RING_PREVIEW = 58;
+/** Preview size on the shelf, px: the atlas is drawn at twice that, for the ring and dense screens */
+const SHELF_PREVIEW = 64;
 const BUILDING_PREVIEW_TILES = new Map(buildingAtlas.pieces.map((id, index) => [id, index]));
 
 function BuildingPreview({ tile, fallback, size }: { tile: number | undefined; fallback: React.ReactNode; size?: number }) {
   if (tile === undefined) {
-    if (size) return <span className="flex items-center justify-center [&_svg]:w-9 [&_svg]:h-9" style={{ height: size }}>{fallback}</span>;
+    if (size) return <span className="flex items-center justify-center [&_svg]:w-1/2 [&_svg]:h-1/2" style={{ width: size, height: size }}>{fallback}</span>;
     return <span className="text-[#7a5a35] [&_svg]:w-6 [&_svg]:h-6 touch:[&_svg]:w-5 touch:[&_svg]:h-5 mt-2">{fallback}</span>;
   }
   const { columns } = buildingAtlas;
-  const tileSize = size ?? buildingAtlas.tileSize;
+  const tileSize = size ?? SHELF_PREVIEW;
   return (
     <span
       aria-hidden="true"
@@ -523,7 +523,7 @@ function BuildingPreview({ tile, fallback, size }: { tile: number | undefined; f
         width: tileSize,
         height: tileSize,
         backgroundImage: `url(${buildingAtlasUrl})`,
-        backgroundSize: size ? `${columns * size}px auto` : undefined,
+        backgroundSize: `${columns * tileSize}px auto`,
         backgroundPosition: `${-(tile % columns) * tileSize}px ${-Math.floor(tile / columns) * tileSize}px`,
       }}
     />
@@ -531,14 +531,14 @@ function BuildingPreview({ tile, fallback, size }: { tile: number | undefined; f
 }
 
 /** The active category's pieces for the phones' ring, in coloured groups. */
-function ringGroups(category: PieceCategory | 'ALL' | 'BLUEPRINTS', savedBlueprints: BuildingTelemetry['savedBlueprints']): RadialGroup[] {
+function ringGroups(category: PieceCategory | 'ALL' | 'BLUEPRINTS', savedBlueprints: BuildingTelemetry['savedBlueprints'], size: number): RadialGroup[] {
   if (category === 'BLUEPRINTS') {
-    const home = <BuildingPreview tile={undefined} fallback={<Home />} size={RING_PREVIEW} />;
+    const home = <BuildingPreview tile={undefined} fallback={<Home />} size={size} />;
     return [
       {
         id: 'capture',
         title: t('build.blueprint.tab'),
-        items: [{ id: 'capture', label: t('build.blueprint.capture'), preview: <BuildingPreview tile={undefined} fallback={<FilePlus2 />} size={RING_PREVIEW} /> }],
+        items: [{ id: 'capture', label: t('build.blueprint.capture'), preview: <BuildingPreview tile={undefined} fallback={<FilePlus2 />} size={size} /> }],
       },
       {
         id: 'saved',
@@ -565,8 +565,7 @@ function ringGroups(category: PieceCategory | 'ALL' | 'BLUEPRINTS', savedBluepri
     add(t(all ? categoryName : RING_GROUP_OF.get(item.type) ?? categoryName), {
       id: `piece:${item.type}`,
       label: localName(def),
-      badge: def ? `🌲${def.woodCost}` : undefined,
-      preview: <BuildingPreview tile={BUILDING_PREVIEW_TILES.get(item.type)} fallback={item.icon} size={RING_PREVIEW} />,
+      preview: <BuildingPreview tile={BUILDING_PREVIEW_TILES.get(item.type)} fallback={item.icon} size={size} />,
     });
   }
   if (all || category === PieceCategory.ROOFS) {
@@ -574,7 +573,7 @@ function ringGroups(category: PieceCategory | 'ALL' | 'BLUEPRINTS', savedBluepri
       add(t('build.group.house'), {
         id: `roof:${item.kind}`,
         label: t(item.name),
-        preview: <BuildingPreview tile={BUILDING_PREVIEW_TILES.get(`house-roof-${item.kind}`)} fallback={item.icon} size={RING_PREVIEW} />,
+        preview: <BuildingPreview tile={BUILDING_PREVIEW_TILES.get(`house-roof-${item.kind}`)} fallback={item.icon} size={size} />,
       });
     }
   }
@@ -822,10 +821,10 @@ export const BuildingHUD: React.FC<BuildingHUDProps> = ({
     [lang]
   );
   const savedKey = savedBlueprints?.map(({ id, name }) => `${id}:${name}`).join('|');
-  const isPhone = !!ring;
+  const previewSize = ring ? ringPreviewSize(ring) : 0;
   const groups = useMemo(
-    () => (isPhone ? ringGroups(activeCategory, savedBlueprints) : []),
-    [isPhone, activeCategory, savedKey, lang] // eslint-disable-line react-hooks/exhaustive-deps
+    () => (previewSize ? ringGroups(activeCategory, savedBlueprints, previewSize) : []),
+    [previewSize, activeCategory, savedKey, lang] // eslint-disable-line react-hooks/exhaustive-deps
   );
   const ringSelected = blueprintSelectionStage ? 'capture'
     : activeBlueprintId ? `blueprint:${activeBlueprintId}`
@@ -846,7 +845,11 @@ export const BuildingHUD: React.FC<BuildingHUDProps> = ({
   const ringActions = useRef({ selectCategory, pickFromRing });
   ringActions.current = { selectCategory, pickFromRing };
   const onRingCategory = useCallback((id: string) => ringActions.current.selectCategory(id), []);
-  const onRingPick = useCallback((id: string) => ringActions.current.pickFromRing(id), []);
+  // A pick folds the rings, like the cross: the view is free for placing
+  const onRingPick = useCallback((id: string) => {
+    ringActions.current.pickFromRing(id);
+    setOpen(false);
+  }, []);
   const onRingToggle = useCallback(() => setOpen((v) => !v), []);
   // The keyboard needs the room while a blueprint is being named
   const ringOpen = open && !namingBlueprint;

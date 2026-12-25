@@ -18,7 +18,6 @@ export interface RadialItem {
   /** Not drawn, the picture says it: for screen readers */
   label: string;
   preview: React.ReactNode;
-  badge?: string;
 }
 export interface RadialGroup {
   id: string;
@@ -98,6 +97,9 @@ export function useRadialSize(): RadialSize | null {
   }, []);
   return size;
 }
+
+/** Side of an item's picture: the outer ring's band without the group titles. */
+export const ringPreviewSize = (size: RadialSize) => Math.min(112, size.outer - size.inner - 16);
 
 /** Where the Place button goes: against the outside of the ring (or of the corner button when folded). */
 export function placeButtonStyle(size: RadialSize, open: boolean): React.CSSProperties {
@@ -413,7 +415,9 @@ const ItemRing = memo<{
   const box = size.outer;
   const labelRadius = box - 13;
   const radius = (size.inner + box - 15) / 2;
-  const step = Math.max(90 / 5.4, deg(62 / radius));
+  const preview = ringPreviewSize(size);
+  // Neighbours touch at up to 1.0 of the picture size (a double bed by a single one): a gap on top
+  const step = deg((preview * 1.08) / radius);
   const total = items.length * step;
   const loops = total >= MIN_LOOP_SPAN;
 
@@ -500,12 +504,12 @@ const ItemRing = memo<{
           onClick={() => onPick(item.id)}
           aria-label={item.label}
           aria-pressed={item.id === selectedId}
-          className={`${NODE} w-[60px] h-[60px] rounded-full transition-colors ${
+          style={{ width: preview, height: preview }}
+          className={`${NODE} rounded-full transition-colors ${
             item.id === selectedId ? 'bg-amber-500 text-white shadow-[0_3px_10px_rgba(60,40,10,0.35)]' : 'text-[#4a3b2a]'
           }`}
         >
           {item.preview}
-          {item.badge && <span className="absolute bottom-0 -right-1 text-[8.5px] tracking-tighter font-bold text-[#4a3b2a]">{item.badge}</span>}
         </button>
       ))}
     </div>

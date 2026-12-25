@@ -28,8 +28,12 @@ const MASCULINE_HAIRSTYLES = (Object.keys(hairstyles) as Hairstyle[]).filter((id
 export function residentAppearance(seed: number, feminine = false): CharacterAppearance {
   const i = Math.abs(Math.trunc(seed));
   const styles = feminine ? FEMININE_HAIRSTYLES : MASCULINE_HAIRSTYLES;
+  // Men and women alternate in the roster: with an even number of outfits each would only ever
+  // get every other one, so every further round of the list starts one outfit later.
+  const outfits = CHARACTER_CLOTHING.length;
+  const outfitShift = outfits % 2 === 0 ? Math.floor(i / outfits) : 0;
   return {
-    clothing: CHARACTER_CLOTHING[i % CHARACTER_CLOTHING.length].id,
+    clothing: CHARACTER_CLOTHING[(i + outfitShift) % outfits].id,
     skin: SKIN_TONES[(i * 3 + 1) % SKIN_TONES.length],
     // Men and women alternate in the roster, so step once per pair; the stride must share no
     // factor with either list length. Otherwise some styles never appear.

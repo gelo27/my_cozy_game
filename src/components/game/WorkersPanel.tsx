@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Users, Coins, Droplet, Wheat, Sprout, Sparkles, Coffee, BedDouble, UserPlus, Axe, Pickaxe, Zap, Utensils } from 'lucide-react';
+import { Users, Coins, Droplet, Wheat, Sprout, Sparkles, Coffee, BedDouble, UserPlus, Axe, Pickaxe, Zap, Utensils, Heart, Frown, Smile } from 'lucide-react';
 import { GameplayManager } from '../../gameplay/GameplayManager';
 import { InventoryManager } from '../../inventory/InventoryManager';
 import { MAX_WORKERS, WORKER_HIRE_COST, WorkerView } from '../../npc/WorkerManager';
@@ -125,6 +125,12 @@ export const WorkersPanel: React.FC<{ gameplay: GameplayManager; inventory: Inve
               <div className="flex items-baseline gap-2">
                 <span className="text-sm font-bold truncate">{w.name}</span>
                 <span className="text-[11px] text-[#8a7556] truncate">{w.doing}</span>
+                {w.mood && (
+                  <span className={`flex items-center gap-1 text-[11px] font-semibold min-w-0 ${w.mood.cross ? 'text-rose-600' : 'text-emerald-700'}`}>
+                    {w.mood.cross ? <Frown className="w-3 h-3 shrink-0" /> : <Smile className="w-3 h-3 shrink-0" />}
+                    <span className="truncate">{w.mood.text}</span>
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-2 mt-1">
                 <Meter icon={Zap} value={w.energy} title={t('workers.energy')} />
@@ -164,12 +170,16 @@ export const WorkersPanel: React.FC<{ gameplay: GameplayManager; inventory: Inve
                 <button
                   key={r}
                   onClick={() => setRole(w.id, r)}
+                  title={w.favorite === r ? t('workers.favorite') : undefined}
                   className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold transition active:scale-95 ${
                     on ? 'bg-[#4a3b2a] text-white' : 'bg-[#f3e8d2] hover:bg-[#ecdfc4]'
                   }`}
                 >
                   <Icon className="w-3.5 h-3.5" />
                   {t(ROLE_SHORT[r])}
+                  {w.favorite === r && (
+                    <Heart className="w-3 h-3 fill-rose-400 text-rose-400" role="img" aria-label={t('workers.favorite')} />
+                  )}
                 </button>
               );
             })}

@@ -1,4 +1,7 @@
-import { CognitiveMemory, EventKind, isMemorySave, type MemorySave, type Point, type SemanticEvent } from './CognitiveMemory';
+import { CognitiveMemory, EventKind, isMemorySave, WORK_EVENTS, type MemorySave, type Point, type SemanticEvent } from './CognitiveMemory';
+import { dayShift, jobTastes, rapport, skillFrom, type JobKind } from './Individuality';
+import { isTemperSave, Temper, type Mood, type QuarrelCause, type TemperSave } from './Temper';
+import type { LeisureKind } from '../LeisurePlaces';
 
 export const TRAITS = [
   'diligence', 'ambition', 'persistence', 'orderliness', 'patience', 'responsibility',
@@ -9,7 +12,7 @@ export const TRAITS = [
 
 export const NEEDS = ['comfort', 'social', 'fun', 'rest', 'curiosity', 'purpose'] as const;
 type Need = typeof NEEDS[number];
-type Trait = typeof TRAITS[number];
+export type Trait = typeof TRAITS[number];
 export const ACTIONS = ['work', 'rest', 'leisure', 'eat'] as const;
 export type NpcAction = typeof ACTIONS[number];
 export type CognitiveLod = 'near' | 'mid' | 'far';
@@ -20,6 +23,8 @@ interface DecisionContext {
   energy: number;
   canWork: boolean;
   canEat: boolean;
+  /** 0..1: how much this hour belongs to the person rather than to the farm. */
+  offHours?: number;
 }
 
 export interface CognitionSave {
@@ -31,6 +36,9 @@ export interface CognitionSave {
   lastAction: NpcAction | null;
   memory: MemorySave;
   player?: { version: 1; trust: number; next: number; promise: number; seeds: number; news: number };
+  /** Jobs done well, by kind (WORK_EVENTS order). */
+  jobs?: number[];
+  temper?: TemperSave;
   speech?: { version: 1; tact: number; variants: [number, number][]; apologies: [number, number][] };
 }
 
@@ -55,7 +63,8 @@ const ACTION_REGISTRY: Record<NpcAction, { available: (c: DecisionContext) => bo
   },
   leisure: {
     available: () => true,
-    score: (c) => 0.1 + 0.27 * c.leisureDrive + 0.19 * c.needs.fun + 0.13 * c.needs.curiosity + 0.14 * c.needs.social,
+    score: (c) => 0.1 + 0.27 * c.leisureDrive + 0.19 * c.needs.fun + 0.13 * c.needs.curiosity + 0.14 * c.needs.social +
+      0.34 * restlessness(c.needs) + 0.42 * (c.offHours ?? 0),
   },
   eat: {
     available: (c) => c.canEat && c.food < 40,
@@ -64,8 +73,25 @@ const ACTION_REGISTRY: Record<NpcAction, { available: (c: DecisionContext) => bo
   },
 };
 
+/** Watching the same work every day only satisfies curiosity so far. */
+const FAMILIAR = 0.35;
+
 const clamp = (value: number, min = 0, max = 1) => Math.max(min, Math.min(max, value));
 const severeFatigue = (energy: number) => clamp((45 - energy) / 30);
+/** Free time put off for long enough starts to outweigh even a job the person likes. */
+const restlessness = (n: Record<Need, number>) => clamp((0.4 * n.fun + 0.3 * n.social + 0.3 * n.curiosity - 0.55) / 0.45);
+
+/** What a finished outing does for the needs behind it. */
+const LEISURE_RELIEF: Record<LeisureKind, Partial<Record<Need, number>>> = {
+  friend: { social: 0.4, fun: 0.3 },
+  fire: { comfort: 0.45, fun: 0.3, social: 0.1 },
+  water: { curiosity: 0.5, fun: 0.25, comfort: 0.1 },
+  shelter: { comfort: 0.15, fun: 0.1 },
+  stroll: { fun: 0.15, curiosity: 0.12 },
+};
+/** Trust lost when the player's promise runs out. */
+const BROKEN_PROMISE = -10;
+const JOBS_LIMIT = 1_000_000;
 const valuesIn = (value: unknown, size: number, min: number, max: number): value is number[] =>
   Array.isArray(value) && value.length === size && value.every((v) => typeof v === 'number' && v >= min && v <= max);
 
@@ -95,6 +121,8 @@ export function isCognitionSave(value: unknown): value is CognitionSave {
   return save.version === 1 && validPlayer(save.player) && validSpeech(save.speech) && typeof save.minutes === 'number' && save.minutes >= 0 && save.minutes <= 0xffffffff &&
     valuesIn(save.needs, NEEDS.length, 0, 1) && valuesIn(save.preferences, ACTIONS.length, -0.35, 0.35) &&
     (save.traits === undefined || valuesIn(save.traits, TRAITS.length, 0, 1)) &&
+    (save.jobs === undefined || valuesIn(save.jobs, WORK_EVENTS.length, 0, JOBS_LIMIT) && save.jobs.every(Number.isInteger)) &&
+    (save.temper === undefined || isTemperSave(save.temper)) &&
     (save.lastAction === null || ACTIONS.includes(save.lastAction!)) && isMemorySave(save.memory);
 }
 
@@ -120,6 +148,8 @@ function summarizeTraits(t: Float32Array) {
     appetite: (t[18] + 1 - t[19]) / 2,
     learningRate: 0.12 + 0.18 * (t[20] + t[21] + t[22]) / 3,
     inertia: 0.04 + 0.07 * (t[2] + t[23]) / 2,
+    tastes: jobTastes((name) => t[TRAITS.indexOf(name)]),
+    dayShift: dayShift((name) => t[TRAITS.indexOf(name)]),
   };
 }
 
@@ -132,7 +162,9 @@ export class CognitiveCore {
   private readonly preferences = new Float64Array(ACTIONS.length);
   private readonly scores = new Float64Array(ACTIONS.length).fill(-Infinity);
   private personality: ReturnType<typeof summarizeTraits>;
+  public readonly temper: Temper;
   private customTraits = false;
+  private readonly jobs = new Array<number>(WORK_EVENTS.length).fill(0);
   private minutes = 0;
   public readonly player: NonNullable<CognitionSave['player']> = {
     version: 1, trust: 0, next: 0, promise: 0, seeds: 0, news: 0,
@@ -149,6 +181,7 @@ export class CognitiveCore {
   constructor(private readonly slot: number) {
     const t = this.traits = personalityFor(slot);
     this.personality = summarizeTraits(t);
+    this.temper = new Temper(t);
     this.initialFood = 80 + 20 * (1 - this.personality.appetite);
     this.initialEnergy = 70 + 25 * t[16];
     this.needs = {
@@ -182,10 +215,21 @@ export class CognitiveCore {
     if (Number.isFinite(value)) this.preferences[ACTIONS.indexOf(action)] = clamp(value, -0.35, 0.35);
   }
 
-  public advance(hours: number, activity: 'work' | 'rest' | 'leisure' | 'toBed' | 'sleep'): void {
-    if (hours <= 0) return;
+  /** Time passes; true when the player let a promise to this person run out. */
+  public advance(hours: number, activity: 'work' | 'rest' | 'leisure' | 'toBed' | 'sleep'): boolean {
+    if (hours <= 0) return false;
     this.minutes = Math.min(0xffffffff, this.minutes + hours * 60);
-    if (this.player.promise && this.minutes >= this.player.promise) this.player.promise = 0;
+    this.temper.advance(hours, activity === 'sleep');
+    let broken = false;
+    if (this.player.promise && this.minutes >= this.player.promise) {
+      this.player.promise = 0;
+      // Nobody can hand a sleeper anything: that one is forgotten rather than held against the player.
+      broken = activity !== 'sleep';
+      if (broken) {
+        this.changePlayerTrust(BROKEN_PROMISE);
+        this.temper.broken = this.minutes;
+      }
+    }
     const n = this.needs;
     const t = this.traits;
     n.comfort = clamp(n.comfort + hours * (activity === 'rest' || activity === 'sleep' ? -0.16 : 0.03 + 0.05 * t[6]));
@@ -194,6 +238,91 @@ export class CognitiveCore {
     n.rest = clamp(n.rest + hours * (activity === 'rest' || activity === 'sleep' ? -0.20 : 0.04 + 0.05 * t[8]));
     n.curiosity = clamp(n.curiosity + hours * (activity === 'leisure' ? -0.12 : 0.02 + 0.045 * t[13]));
     n.purpose = clamp(n.purpose + hours * (activity === 'work' ? -0.05 : 0.025 + 0.05 * t[1]));
+    return broken;
+  }
+
+  /** -1 (least liked) .. 1 (favourite). */
+  public jobTaste(kind: JobKind): number {
+    return this.personality.tastes[WORK_EVENTS.indexOf(kind)];
+  }
+
+  /** 0..1, grows with every job done well. */
+  public jobSkill(kind: JobKind): number {
+    return skillFrom(this.jobs[WORK_EVENTS.indexOf(kind)]);
+  }
+
+  public get favoriteJob(): JobKind {
+    const { tastes } = this.personality;
+    return WORK_EVENTS[tastes.indexOf(Math.max(...tastes))];
+  }
+
+  /** Job detail code (1..5) of the job it likes least. */
+  public get leastLiked(): number {
+    const { tastes } = this.personality;
+    return tastes.indexOf(Math.min(...tastes)) + 1;
+  }
+
+  public moodFor(food: number, energy: number, raining = false): Mood {
+    return this.temper.mood({ food, energy, raining, social: this.needs.social, minute: this.minutes });
+  }
+
+  /** Something the person would like from the player right now. `role` is its trade ('all' takes whatever comes). */
+  public whim(role: JobKind | 'all' | 'off'): 'job' | 'company' | undefined {
+    if (this.minutes < this.temper.whim) return undefined;
+    if (role === 'all' ? this.temper.weariness > 0.55 : role !== 'off' && this.jobTaste(role) < -0.2 && this.temper.weariness > 0.35) return 'job';
+    return this.needs.social > 0.6 && this.traits[14] + this.traits[17] > 1.05 ? 'company' : undefined;
+  }
+
+  /** Not on speaking terms with this person. */
+  public quarrelWith(slot: number) {
+    return this.temper.quarrelWith(slot, this.minutes);
+  }
+
+  /** `cooling` is how long it takes before an apology comes to mind (min). */
+  public fellOut(slot: number, cause: QuarrelCause, cooling: number): void {
+    this.temper.fellOut(slot, cause, this.minutes);
+    this.temper.stir(0.3);
+    this.apologies.set(slot, this.minutes + cooling);
+  }
+
+  /** Lets the anger go right away: the next chance to make up is as good as any. */
+  public softened(slot: number): void {
+    if (this.temper.quarrelWith(slot, this.minutes)) this.apologies.set(slot, this.minutes);
+  }
+
+  public madeUp(slot: number): void {
+    this.temper.madeUp(slot);
+    this.temper.stir(-0.25);
+    this.apologies.delete(slot);
+  }
+
+  /** Hours this person's day is shifted by against the farm's. */
+  public get dayShift(): number {
+    return this.personality.dayShift;
+  }
+
+  /** -1..1 before the two have any history. */
+  public rapportWith(other: CognitiveCore): number {
+    return rapport(this.traits, other.traits);
+  }
+
+  /** How much this person feels like spending free time that way right now. */
+  public leisureAppeal(kind: LeisureKind, cosy = false): number {
+    const n = this.needs;
+    const t = this.traits;
+    switch (kind) {
+      case 'friend': return 0.6 * n.social + 0.35 * t[14];
+      case 'fire': return 0.45 * n.comfort + 0.3 * t[6] + (cosy ? 0.3 : 0);
+      case 'water': return 0.5 * n.curiosity + 0.25 * t[13] + 0.15 * t[10];
+      case 'shelter': return 2;
+      default: return 0.18 + 0.2 * t[12] + 0.1 * n.fun;
+    }
+  }
+
+  /** An outing went as planned. */
+  public enjoyed(kind: LeisureKind): void {
+    for (const need of NEEDS) this.needs[need] = clamp(this.needs[need] - (LEISURE_RELIEF[kind][need] ?? 0));
+    this.temper.relaxed();
   }
 
   public get restDuration(): number {
@@ -222,9 +351,20 @@ export class CognitiveCore {
   public outcome(action: NpcAction, reward: number, location: Point, target?: number, detail?: number): SemanticEvent {
     const index = ACTIONS.indexOf(action);
     reward = clamp(reward, -1, 1);
-    this.preferences[index] += this.personality.learningRate * (0.35 * reward - this.preferences[index]);
+    const job = action === 'work' && detail !== undefined ? WORK_EVENTS[detail - 1] : undefined;
+    let felt = reward;
+    if (job && reward > 0) {
+      // The same finished job pleases one person more than another.
+      felt = reward * (0.6 + 0.35 * this.jobTaste(job));
+      this.jobs[detail! - 1] = Math.min(JOBS_LIMIT, this.jobs[detail! - 1] + 1);
+      this.temper.worked(this.jobTaste(job));
+    }
+    // An empty chest says nothing about whether eating is a good idea.
+    if (action !== 'eat' || reward > 0) {
+      this.preferences[index] += this.personality.learningRate * (0.35 * felt - this.preferences[index]);
+    }
     this.lastOutcome = { action, reward };
-    if (action === 'work' && reward > 0) this.needs.purpose = clamp(this.needs.purpose - 0.2 * reward);
+    if (action === 'work' && reward > 0) this.needs.purpose = clamp(this.needs.purpose - 0.2 * felt);
     const event = { kind: EventKind.Outcome, action: index + 1, actor: this.slot + 1, location, reward, target, detail };
     this.memory.record(event, this.minutes, false);
     return event;
@@ -232,8 +372,9 @@ export class CognitiveCore {
 
   public observe(event: SemanticEvent): void {
     this.memory.record(event, this.minutes, true);
-    const need = event.kind === EventKind.Conversation ? 'social' : 'curiosity';
-    this.needs[need] = clamp(this.needs[need] - (need === 'social' ? 0.25 : 0.04));
+    const n = this.needs;
+    if (event.kind === EventKind.Conversation) n.social = clamp(n.social - 0.25);
+    else n.curiosity = Math.max(Math.min(n.curiosity, FAMILIAR), n.curiosity - 0.04);
   }
 
   private tact = 0;
@@ -302,12 +443,17 @@ export class CognitiveCore {
       memory: this.memory.counts,
       recent: this.memory.recent(),
       facts: this.memory.knownFacts(),
+      jobs: WORK_EVENTS.map((kind, i) => ({ kind, taste: this.jobTaste(kind), done: this.jobs[i], skill: this.jobSkill(kind) })),
+      dayShift: this.dayShift,
     };
   }
 
   public serialize(): CognitionSave {
+    const temper = this.temper.serialize();
     return { version: 1, minutes: this.minutes, player: { ...this.player }, needs: NEEDS.map((n) => this.needs[n]),
       ...(this.customTraits ? { traits: Array.from(this.traits) } : {}),
+      ...(this.jobs.some((n) => n > 0) ? { jobs: [...this.jobs] } : {}),
+      ...(temper ? { temper } : {}),
       ...(this.tact || this.variants.size || this.apologies.size ? {
         speech: { version: 1 as const, tact: this.tact, variants: [...this.variants], apologies: [...this.apologies] },
       } : {}),
@@ -327,6 +473,7 @@ export class CognitiveCore {
     for (const [id, variant] of value.speech?.variants ?? []) this.variants.set(id, variant);
     for (const [slot, after] of value.speech?.apologies ?? []) if (slot !== this.slot) this.apologies.set(slot, after);
     this.minutes = value.minutes;
+    this.temper.restore(value.temper, this.slot);
     Object.assign(this.player, value.player ?? { version: 1, trust: 0, next: 0, promise: 0, seeds: 0, news: 0 });
     NEEDS.forEach((n, i) => { this.needs[n] = value.needs[i]; });
     this.preferences.set(value.preferences);
@@ -334,6 +481,9 @@ export class CognitiveCore {
     this.lastOutcome = null;
     this.scores.fill(-Infinity);
     this.memory.restore(value.memory);
+    // Saves from before skills existed: what the person remembers having done counts as practice.
+    const practice = value.jobs ?? this.memory.jobsDoneBy(this.slot + 1, ACTIONS.indexOf('work') + 1);
+    this.jobs.forEach((_, i) => { this.jobs[i] = practice[i]; });
     return true;
   }
 }

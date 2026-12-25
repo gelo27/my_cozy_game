@@ -19,6 +19,7 @@ export const NPC_SONGS = {
   uk_hampster: { title: 'The Hampsterdance Song', lang: 'uk' },
   uk_ieva: { title: "Holly Dolly — Dolly Song (Ieva’s Polka)", lang: 'uk' },
   uk_lonely: { title: 'Bobby Vinton — Mr. Lonely', lang: 'uk' },
+  uk_pidmanula: { title: 'Ти ж мене підманула', lang: 'uk' },
 } as const;
 
 export type NpcSongId = keyof typeof NPC_SONGS;
@@ -31,12 +32,12 @@ const titles: Record<'uk' | 'en' | 'ru', Partial<Record<NpcSongId, string>>> = {
     uk_pam: 'Pam Pam', uk_birthday: 'Pam Pam — Happy Birthday',
     uk_entertainer: 'The Entertainer — Joplin', uk_turkish: 'Turkish March — Mozart',
     uk_cancan: 'Can-Can — Offenbach', uk_shchedryk: 'Shchedryk — Leontovych',
-    uk_korobeiniki: 'Korobeiniki',
+    uk_korobeiniki: 'Korobeiniki', uk_pidmanula: 'You Tricked Me',
   },
   ru: {
     uk_tin: 'Чья это тень?', uk_kyshenia: 'Дырявый карман',
     uk_entertainer: 'The Entertainer — Джоплин', uk_turkish: 'Турецкий марш — Моцарт',
-    uk_shchedryk: 'Щедрик — Леонтович',
+    uk_shchedryk: 'Щедрик — Леонтович', uk_pidmanula: 'Ты ж меня обманула',
   },
 };
 

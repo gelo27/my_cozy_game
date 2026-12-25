@@ -4,8 +4,10 @@ import { versions, singWords, vocalCaption } from './SongTranslations';
 import { NPC_SONGS, type NpcSongId } from '../npcSongs';
 import { chyiaTinScore, mixChyiaTin, TIN_VOICE, lyrics as tinLyrics } from './ChyiaTin';
 import { kysheniaScore, mixKyshenia, KYSHENIA_VOICE, lyrics as kysheniaLyrics } from './Kyshenia';
+import { pidmanula, mixPidmanula, PIDMANULA_VOICES } from './Pidmanula';
 import { shapeLionCall } from './LionTrio';
 import { shapeOiia } from './Oiia';
+import { forgetNotes } from './SongMix';
 import { danceTrio } from './DanceTrios';
 import { classicTrio } from './ClassicTrios';
 import { birthdayLyrics, birthdayScore, pamPamScore, lyrics as pamLyrics } from './PamPam';
@@ -15,7 +17,7 @@ import type { CharacterVoice } from '../CharacterVoice';
 import { airwayTuning, npcVoiceEngine, type NpcVoiceEngine } from '../AirwayTuning';
 import { airwayPerson } from '../AirwayVoices';
 import { speakInWorker } from './AirwayVoiceClient';
-import { lyricCues, renderAirwaySong } from './airwaySong';
+import { groupLyricCues, lyricCues, renderAirwaySong, type SongBand } from './airwaySong';
 import { scheduleWhistle } from './Whistle';
 import type { VoiceStream } from '../VoiceStream';
 import type { SpeechProsody } from './articulatory/SpeechProsody';
@@ -197,6 +199,8 @@ export interface LyricCue {
   readonly start: number;
   readonly end: number;
   readonly text: string;
+  /** The backing singer who has this line, counted from one. Without it the lead sings. */
+  readonly singer?: number;
 }
 
 export interface BackingPerformance {
@@ -216,7 +220,7 @@ export interface RenderedStudioVoice {
   readonly lyrics?: readonly LyricCue[];
 }
 
-function studioArrangement(id: NpcSongId) {
+function studioArrangement(id: Exclude<NpcSongId, 'uk_pidmanula'>) {
   switch (id) {
     case 'uk_lion':
     case 'uk_lonely':
@@ -246,6 +250,7 @@ function studioArrangement(id: NpcSongId) {
 }
 
 export function localizedArrangement(id: NpcSongId, language: NpcSpeechLanguage) {
+  if (id === 'uk_pidmanula') return { ...pidmanula(language), lang: language };
   const base = studioArrangement(id);
   const translation = versions[id]?.[language];
   if (translation) return { ...base, ...singWords(base.song, translation, language), lang: language };
@@ -254,7 +259,13 @@ export function localizedArrangement(id: NpcSongId, language: NpcSpeechLanguage)
   return { ...base, lang, lines: lang === language ? base.lines : base.lines.map(line => vocalCaption(line, language)) };
 }
 
-type ScoreIndex = { song: number; lines: number; lang: NpcSpeechLanguage; backing?: number };
+const BANDS: Partial<Record<NpcSongId, SongBand>> = {
+  uk_tin: { play: mixChyiaTin, voice: TIN_VOICE },
+  uk_kyshenia: { play: mixKyshenia, voice: KYSHENIA_VOICE },
+  uk_pidmanula: { play: mixPidmanula, voice: PIDMANULA_VOICES, simulated: true },
+};
+
+type ScoreIndex = { song: number; lines: number; lang: NpcSpeechLanguage; backing?: number; backingLines?: number };
 type ScoreLibrary = { scores: Record<NpcSongId, Record<NpcSpeechLanguage, ScoreIndex>>; pool: unknown[] };
 
 export async function renderStudioSong(id: NpcSongId, language: NpcSpeechLanguage = NPC_SONGS[id].lang,
@@ -269,26 +280,27 @@ export async function renderStudioSong(id: NpcSongId, language: NpcSpeechLanguag
   const song = pool[entry.song] as ParsedSong;
   const lines = pool[entry.lines] as string[];
   const backing = entry.backing === undefined ? undefined : pool[entry.backing] as ParsedSong[];
-  const mix = id === 'uk_tin' ? mixChyiaTin : id === 'uk_kyshenia' ? mixKyshenia : undefined;
+  const backingLines = entry.backingLines === undefined ? undefined : pool[entry.backingLines] as string[][];
+  const band = BANDS[id];
   if (npcVoiceEngine() === 'airway') {
-    const band = mix && { play: mix, voice: id === 'uk_tin' ? TIN_VOICE : KYSHENIA_VOICE };
-    const sung = await renderAirwaySong({ song, lang: entry.lang, lines, backing, band, cast, signal }).catch(() => null);
-    if (sung || signal?.aborted) return sung;
+    const sung = await renderAirwaySong({ song, lang: entry.lang, lines, backing, backingLines, band, cast, signal }).catch(() => null);
+    if (sung || signal?.aborted || band?.simulated) return sung;
   }
   const prepared = await planSongInWorker({ song, lang: entry.lang, backing }, signal);
   if (signal?.aborted) return null;
-  return renderStudioVoice(song.text, entry.lang, true, { song, lines, backing, mix, prepared, signal });
+  return renderStudioVoice(song.text, entry.lang, true, { song, lines, backing, backingLines, mix: band?.play, prepared, signal });
 }
 
 export async function renderStudioVoice(
   text: string, lang: NpcSpeechLanguage, chipmunk: boolean,
-  { song, intent, intonation, prosody, dialogue, character = dialogue?.character, mix, lines, backing, prepared, signal,
+  { song, intent, intonation, prosody, dialogue, character = dialogue?.character, mix, lines, backing, backingLines, prepared, signal,
     engine = npcVoiceEngine(), stream = false }: {
     /** Return as soon as playback can begin instead of when the whole line is ready. */
     stream?: boolean;
     engine?: NpcVoiceEngine;
     character?: CharacterVoice;
     backing?: ParsedSong[];
+    backingLines?: readonly (readonly string[])[];
     prepared?: PreparedSongPlan; signal?: AbortSignal;
     song?: ParsedSong; intent?: IntentKey; intonation?: number; prosody?: SpeechProsody; dialogue?: DialogueDelivery;
     mix?: (ctx: OfflineAudioContext, vocal: AudioNode, output: AudioNode, start: number) => void;
@@ -388,6 +400,7 @@ export async function renderStudioVoice(
   }
   if (signal?.aborted) return null;
   const buffer = await ctx.startRendering();
+  if (mix) forgetNotes();
   if (signal?.aborted) return null;
   const last = plan.segs.at(-1);
   return { buffer, speechEnd: last?.type === 'pause' ? last.t0 : last?.t1,
@@ -397,5 +410,6 @@ export async function renderStudioVoice(
       face: singingExpressions(plan.segs),
       gestures: singingGestures(song, plan.segs[0].t0),
     } : undefined,
-    lyrics: lines && lyricCues(plan.segs, lines) };
+    lyrics: lines && (song && backing && backingLines
+      ? groupLyricCues([song, ...backing], [lines, ...backingLines], plan.segs[0].t0) : lyricCues(plan.segs, lines)) };
 }

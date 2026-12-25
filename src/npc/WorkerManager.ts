@@ -10,6 +10,7 @@ import { DoorControl } from './NPCAgent';
 import type { NpcAnimationView } from './NpcAnimationView';
 import { BedSpot, CHEST_STANDS, HUNGRY, WorkerActivity, WorkerErrand, WorkerNPC } from './WorkerNPC';
 import { Items, TaskBoard, TaskKind, WORKER_ROLES, WorkerRole } from './TaskBoard';
+import type { LeisureKind, LeisurePlaces } from './LeisurePlaces';
 import type { CognitionSave } from './cognition/CognitiveCore';
 import { SemanticEventBus } from './cognition/SemanticEventBus';
 
@@ -53,6 +54,10 @@ export interface WorkerView {
   doing: string;
   jobsDone: number;
   hasBed: boolean;
+  /** The job it likes most. */
+  favorite: TaskKind;
+  /** What its mood is, when it is worth mentioning. */
+  mood?: { cross: boolean; text: string };
 }
 
 const LOD_NEAR = 30;
@@ -119,7 +124,9 @@ export class WorkerManager {
   private noFoodAt = -Infinity;
   /** Nearest storage chest to a point (set by the engine); null without chests. */
   public findChest: ((from: THREE.Vector3) => THREE.Vector3 | null) | null = null;
-  /** Messages for the player (hungry workers with nothing to eat). */
+  /** Fires, shores and roofs to spend free time at (set by the settlement). */
+  public places: LeisurePlaces | null = null;
+  /** Messages for the player (hungry workers with nothing to eat, broken promises). */
   public onNotify: ((text: string) => void) | null = null;
   public onJobDone: ((worker: WorkerNPC, listener: THREE.Vector3) => void) | null = null;
   private readonly gate = (): boolean => {
@@ -165,6 +172,9 @@ export class WorkerManager {
     w.onSemanticEvent = (event) => this.events.emit(w, event, this.workers);
     w.onRestAgreementDone = (id) => this.agreements.complete(id, w, this.workers);
     w.findChest = (from) => this.findChest?.(from) ?? null;
+    w.peers = () => this.workers;
+    w.places = this.places;
+    w.onPromiseBroken = () => this.onNotify?.(t('worker.promiseBroken', { name: w.name }));
     w.onNoFood = () => {
       const now = performance.now();
       if (now - this.noFoodAt < NO_FOOD_NOTICE) return;
@@ -377,6 +387,8 @@ export class WorkerManager {
       doing: this.doingText(w),
       jobsDone: w.jobsDone,
       hasBed: !!w.bed,
+      favorite: w.cognition.favoriteJob,
+      mood: this.moodText(w),
     }));
   }
 
@@ -388,12 +400,25 @@ export class WorkerManager {
     return this.events.stats;
   }
 
+  private moodText(w: WorkerNPC): WorkerView['mood'] {
+    if (w.asleep) return undefined;
+    const { grumpy, cheerful, reason } = w.mood;
+    if (!grumpy) return cheerful ? { cross: false, text: t('worker.mood.cheerful') } : undefined;
+    const quarrel = reason === 'quarrel' ? w.cognition.temper.lastQuarrel(w.cognition.minute) : undefined;
+    const other = quarrel && this.workers.find((one) => one.slot === quarrel.slot);
+    return { cross: true, text: reason !== 'quarrel' ? t(`worker.mood.${reason}`) :
+      other ? t('worker.mood.quarrel', { name: other.name }) : t('worker.mood.none') };
+  }
+
   /** What it is doing, ready to show ("watering a field", "having a meal"). */
   public doingText(w: WorkerNPC): string {
     if (w.isFishing) return t('worker.act.fishing');
     if (w.eatingApple) return t('worker.errand.apple');
     if (w.errand) return t(ERRAND_KEY[w.errand]);
     if (w.task && w.activity === 'work') return t(TASK_KEY[w.task.kind]);
+    if (w.leisureKind && w.leisureKind !== 'stroll' && w.food >= HUNGRY) {
+      return t(LEISURE_KEY[w.leisureKind], { name: w.leisureFriend ?? '' });
+    }
     if (w.activity !== 'sleep' && w.food < HUNGRY) return t('worker.act.hungry', { activity: t(ACTIVITY_KEY[w.activity]) });
     return t(ACTIVITY_KEY[w.activity]);
   }
@@ -509,6 +534,13 @@ const ACTIVITY_KEY: Record<WorkerActivity, TKey> = {
   leisure: 'worker.act.leisure',
   toBed: 'worker.act.toBed',
   sleep: 'worker.act.sleep',
+};
+
+const LEISURE_KEY: Record<Exclude<LeisureKind, 'stroll'>, TKey> = {
+  friend: 'worker.leisure.friend',
+  fire: 'worker.leisure.fire',
+  water: 'worker.leisure.water',
+  shelter: 'worker.leisure.shelter',
 };
 
 const ROLE_KEY: Record<WorkerRole, TKey> = {

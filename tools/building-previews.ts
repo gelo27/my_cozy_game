@@ -9,7 +9,7 @@ import { LAP_SIDING_MATERIAL } from '../src/building/config/DefaultWallMaterials
 import { stairRailing } from '../src/building/config/StairDimensions';
 import { glassWithoutDither } from '../src/scene/GlassMatcap';
 
-const tileSize = 64;
+const tileSize = 128;
 const columns = 8;
 const houseRoofKinds: HouseRoofKind[] = ['gable', 'hip', 'gambrel', 'mansard'];
 const entries = [

@@ -23,6 +23,8 @@ export interface TalkContext {
   trust?: number;
   repeated?: (intent: Intent) => number;
   phase: 'opening' | 'response';
+  /** People who also talk about themselves need no filler and do not question what the other has seen. */
+  personal?: boolean;
   previous?: DialogueAct;
   evidence?: Evidence;
   used: ReadonlySet<Intent>;
@@ -63,8 +65,8 @@ export function planIntent(c: TalkContext): { choice: PlannedIntent; candidates:
       rank(Intent.RequestHelp, 0.3 + p.openness * 0.5);
     }
   } else {
-    rank(Intent.Farewell, 0.25 + Math.max(0, 30 - c.energy) * 0.01);
-    rank(Intent.ChangeTopic, 0.29 + p.openness * 0.18);
+    rank(Intent.Farewell, (c.personal ? 0.42 : 0.25) + Math.max(0, 30 - c.energy) * 0.01);
+    if (!c.personal) rank(Intent.ChangeTopic, 0.29 + p.openness * 0.18);
     if (c.canRest && c.rest >= 0) rank(Intent.OfferRest, 0.76 + c.rest * 0.6);
     else if (c.canPromiseRest) rank(Intent.OfferRest, 0.65 + p.sociability * 0.28);
     if (c.canFish) rank(Intent.InviteFishing, 0.71 + p.openness * 0.25);
@@ -90,8 +92,11 @@ export function planIntent(c: TalkContext): { choice: PlannedIntent; candidates:
     if (last === Intent.Disagree && c.canApologize) rank(Intent.Apologize, 0.87 + p.openness * 0.2);
     if (last === Intent.Agreement) rank(Intent.Remind, 0.65 + p.confidence * 0.25);
     if (heard) {
-      rank(Intent.AskSource, 0.51 + p.openness * 0.32);
-      rank(Intent.Clarify, 0.48 + p.openness * 0.33);
+      const doubtful = heard.confidence < 255 && last !== Intent.ExplainSource;
+      if (!c.personal || doubtful) {
+        rank(Intent.AskSource, 0.51 + p.openness * 0.32);
+        rank(Intent.Clarify, 0.48 + p.openness * 0.33);
+      }
       rank(Intent.Surprise, 0.49 + (1 - p.confidence) * 0.29);
       rank(Intent.Praise, 0.49 + p.sociability * 0.32);
       if (last !== Intent.Tease) rank(Intent.Joke, 0.43 + p.playfulness * 0.43);

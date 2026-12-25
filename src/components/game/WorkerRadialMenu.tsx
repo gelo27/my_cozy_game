@@ -29,9 +29,9 @@ const ROLE_LABEL: Record<WorkerRole, TKey> = {
 /** The menu closes when the player walks this far from where it was opened (m). */
 const CLOSE_DIST = 3;
 const OPTIONS = [...WORKER_ROLES, 'sing'] as const;
-const SONG_KEYS = "1234567890-=[];,./\\'";
+const SONG_KEYS = "1234567890-=[];,./\\'`";
 const PUNCTUATION: Record<string, string> = {
-  Quote: "'",
+  Quote: "'", Backquote: '`',
   Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']',
   Semicolon: ';', Comma: ',', Period: '.', Slash: '/', Backslash: '\\',
 };

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { characterVoice } from '../audio/voices/CharacterVoice';
 import type { NpcSongId } from '../audio/voices/npcSongs';
 import type { WorkerNPC } from './WorkerNPC';
 
@@ -23,11 +24,14 @@ export class SongGroup {
     const side = new THREE.Vector3(-back.z, 0, back.x);
     const row = origin.clone().addScaledVector(back, 1.15);
     const spots = [-1, 1].map(sign => row.clone().addScaledVector(side, sign * 1.15));
-    const nearby = crew.filter(w => w !== this.lead && w.canJoinSong)
+    const around = crew.filter(w => w !== this.lead && w.canJoinSong)
       .map(w => ({ w, feet: w.getFeet() }))
       .filter(({ feet }) => feet.distanceToSquared(origin) <= 22 ** 2 && Math.abs(feet.y - origin.y) < 3)
-      .sort((a, b) => a.feet.distanceToSquared(origin) - b.feet.distanceToSquared(origin))
-      .slice(0, 2);
+      .sort((a, b) => a.feet.distanceToSquared(origin) - b.feet.distanceToSquared(origin));
+    // This song is a duet, and the second voice is the girl who answers.
+    const duet = this.song === 'uk_pidmanula', girl = duet
+      ? around.find(({ w }) => characterVoice(w.slot + 1).gender === 'feminine') : undefined;
+    const nearby = (girl ? [girl, ...around.filter(other => other !== girl)] : around).slice(0, duet ? 1 : 2);
     if (!nearby.length) return Promise.resolve([]);
     // Assign left/right in approach order to avoid crossing paths.
     nearby.sort((a, b) => a.feet.dot(side) - b.feet.dot(side));

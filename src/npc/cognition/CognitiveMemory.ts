@@ -142,6 +142,18 @@ export class CognitiveMemory {
     });
   }
 
+  /** How often `actor` is remembered finishing each kind of job (WORK_EVENTS order). */
+  public jobsDoneBy(actor: number, workAction: number): number[] {
+    const done = WORK_EVENTS.map(() => 0);
+    for (const fact of this.knownFacts()) {
+      if (fact.kind === EventKind.Outcome && fact.action === workAction && fact.actor === actor &&
+          fact.detail >= 1 && fact.detail <= done.length) {
+        done[fact.detail - 1] = Math.min(fact.times, 1_000_000);
+      }
+    }
+    return done;
+  }
+
   public serialize(): MemorySave {
     const oldest = (this.episodeHead - this.episodeCount + EPISODE_LIMIT) % EPISODE_LIMIT;
     const episodes = new Uint8Array(this.episodeCount * EPISODE_BYTES);

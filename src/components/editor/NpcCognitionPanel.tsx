@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
 import type { WorkerManager } from '../../npc/WorkerManager';
 import { WORKER_ROLES } from '../../npc/TaskBoard';
+import { WORKER_SCHEDULE } from '../../npc/WorkerNPC';
 import { ACTIONS, NEEDS, TRAITS } from '../../npc/cognition/CognitiveCore';
 import { EPISODE_LIMIT, EventKind, FACT_LIMIT, WORK_EVENTS } from '../../npc/cognition/CognitiveMemory';
+import type { MoodReason, QuarrelCause } from '../../npc/cognition/Temper';
 import { Slider, chip } from './EditorWidgets';
 
 const eventName = (kind: number, action: number, detail: number) => {
@@ -30,6 +32,17 @@ const traitLabels: Record<typeof TRAITS[number], string> = {
   appetite: 'Апетит', selfControl: 'Самоконтроль', adaptability: 'Адаптивність',
   confidence: 'Упевненість', optimism: 'Оптимізм', independence: 'Самостійність',
 };
+
+const jobLabels: Record<typeof WORK_EVENTS[number], string> = {
+  water: 'Полив', harvest: 'Збір', plant: 'Посадка', chop: 'Рубання', mine: 'Видобуток',
+};
+const moodLabels: Record<Exclude<MoodReason, 'none'>, string> = {
+  quarrel: 'сварка', promise: 'обіцянка гравця', hunger: 'голод', tired: 'втома', job: 'набридла робота', rain: 'дощ', lonely: 'самотність',
+};
+const causeLabels: Record<QuarrelCause, string> = {
+  jealous: 'забрали улюблену роботу', mess: 'безлад', idle: 'лінощі', noise: 'галас', boss: 'командування', gloom: 'похмурість', mood: 'поганий настрій',
+};
+const clock = (hour: number) => `${Math.floor(hour)}:${String(Math.floor(hour % 1 * 60)).padStart(2, '0')}`;
 
 export function NpcCognitionPanel({ manager }: { manager: WorkerManager }) {
   const [open, setOpen] = useState(false);
@@ -68,6 +81,8 @@ export function NpcCognitionPanel({ manager }: { manager: WorkerManager }) {
               {WORKER_ROLES.map((role) => <option key={role} value={role}>{manager.roleLabel(role)}</option>)}
             </select>
           </label>
+          <div>Настрій: {-Math.round(worker.mood.level * 100)} · {worker.mood.grumpy ? 'не в гуморі' : worker.mood.cheerful ? 'чудовий' : 'спокійний'}
+            {worker.mood.reason !== 'none' && ` · ${moodLabels[worker.mood.reason]}`}</div>
           <div>Останній вибір: {snapshot.action ?? '—'} · результат: {snapshot.outcome
             ? `${snapshot.outcome.action} ${snapshot.outcome.reward.toFixed(2)}` : '—'}</div>
           <table className="w-full text-left tabular-nums">
@@ -76,6 +91,17 @@ export function NpcCognitionPanel({ manager }: { manager: WorkerManager }) {
               <td>{action}</td><td>{Number.isFinite(score) ? score.toFixed(2) : '—'}</td><td>{preference.toFixed(2)}</td>
             </tr>)}</tbody>
           </table>
+          <details>
+            <summary className="cursor-pointer">Робота й розпорядок</summary>
+            <p>Прокидається о {clock(WORKER_SCHEDULE.wake + snapshot.dayShift)} · лягає о {clock(WORKER_SCHEDULE.sleep + snapshot.dayShift)}</p>
+            <table className="w-full text-left tabular-nums">
+              <thead><tr><th>Робота</th><th>Смак</th><th>Навичка</th><th>Зроблено</th></tr></thead>
+              <tbody>{snapshot.jobs.map(({ kind, taste, skill, done }) => <tr key={kind}>
+                <td>{jobLabels[kind]}</td><td>{taste > 0 ? '+' : ''}{taste.toFixed(2)}</td>
+                <td>{percent(Math.round(skill * 100))}</td><td>{done}</td>
+              </tr>)}</tbody>
+            </table>
+          </details>
           <details open>
             <summary className="cursor-pointer">Потреби</summary>
             <div className="mt-2 space-y-2">
@@ -131,7 +157,9 @@ export function NpcCognitionPanel({ manager }: { manager: WorkerManager }) {
             <ul className="max-h-32 overflow-auto tabular-nums">
               {manager.workers.filter((entry) => entry !== worker).map((entry) => {
                 const trust = worker.trustFor(entry.slot);
+                const quarrel = worker.cognition.quarrelWith(entry.slot);
                 return <li key={entry.id}>{entry.name} · {trust > 0 ? '+' : ''}{Math.round(trust * 100)}
+                  {quarrel && ` · сварка: ${causeLabels[quarrel.cause]}`}
                   {worker.cognition.owesApology(entry.slot) && ' · варто вибачитися'}</li>;
               })}
             </ul>

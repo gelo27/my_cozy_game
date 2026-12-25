@@ -94,12 +94,17 @@ const speechStress: Readonly<Record<string, string>> = {
   поливала: 'полива́ла', врожай: 'врожа́й', урожай: 'урожа́й', перепочинемо: 'перепочи́немо',
   перепочинеш: 'перепочи́неш', прохання: 'проха́ння', надіє: 'Наді́є', надії: 'Наді́ї',
   оксано: 'Окса́но', оксани: 'Окса́ни', завтра: 'за́втра', ранку: 'ра́нку',
+  // Spelled alike but stressed by meaning: the one meant in these lines
+  дерева: 'дере́ва', голови: 'голови́', землі: 'землі́', ноги: 'но́ги', руки: 'ру́ки', качки: 'качки́',
+  думки: 'думки́', вагу: 'вагу́', весни: 'весни́', листа: 'листа́', золота: 'зо́лота', образи: 'обра́зи',
+  теплі: 'теплі́', другу: 'дру́гу', варта: 'ва́рта', мука: 'му́ка', шкода: 'шкода́', дружи: 'дружи́',
+  самого: 'са́мого',
 };
 
 export function ukSpeechText(text: string): string {
   return text.replace(/\p{L}+(?:[’'-]\p{L}+)*/gu, (word, offset) => {
     if (word === 'ніколи' && /нудьгувати\s+$/iu.test(text.slice(0, offset))) return 'ні́коли';
-    if (word === 'душі' && /до\s+$/iu.test(text.slice(0, offset))) return 'душі́';
+    if (word === 'душі' && /(до|на)\s+$/iu.test(text.slice(0, offset))) return 'душі́';
     const lower = word.toLocaleLowerCase('uk');
     if (!Object.hasOwn(speechStress, lower)) return word;
     const stress = speechStress[lower];

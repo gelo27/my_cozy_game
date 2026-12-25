@@ -14,8 +14,27 @@ const emotions: Partial<Record<Intent, IntentKey>> = {
   [Intent.Surprise]: 'surprised', [Intent.Doubt]: 'confused', [Intent.Clarify]: 'confused',
   [Intent.Complain]: 'sad', [Intent.Apologize]: 'sad', [Intent.Forgive]: 'tender',
   [Intent.OfferRest]: 'tender', [Intent.Invite]: 'tender', [Intent.InviteFishing]: 'joyful',
+  [Intent.SnapBack]: 'angry', [Intent.Reproach]: 'angry', [Intent.StormOff]: 'angry', [Intent.CalmDown]: 'tender',
+  [Intent.Grumble]: 'sad', [Intent.Cheered]: 'tender', [Intent.PeaceAccepted]: 'tender', [Intent.PeaceRefused]: 'angry',
+  [Intent.SorryAccepted]: 'tender', [Intent.SorryDoubted]: 'sad', [Intent.WhimThanks]: 'excited', [Intent.WhimSulk]: 'sad',
+  [Intent.OutingAccepted]: 'joyful', [Intent.OutingDeclined]: 'tender',
   [Intent.OfferHelp]: 'tender', [Intent.RequestHelp]: 'tender',
 };
+/** Opinions and moods sound the way the speaker feels about them. */
+function subjectEmotion(act: DialogueAct): IntentKey | undefined {
+  if (act.intent === Intent.SmallTalkReply) {
+    return act.tone === 'laugh' ? 'laughing' : act.tone === 'doubt' ? 'confused' : act.tone === 'curious' ? 'surprised' :
+      act.subject?.theme === 'moody' && act.tone === 'same' ? 'tender' : act.tone === 'same' ? 'joyful' : undefined;
+  }
+  if (act.intent !== Intent.SmallTalk || !act.subject) return undefined;
+  switch (act.subject.theme) {
+    case 'quarrel': case 'moody': case 'promise': return 'sad';
+    case 'dislike': return 'confused';
+    case 'story': case 'gift': return 'excited';
+    case 'favorite': case 'mastery': return 'joyful';
+    default: return 'tender';
+  }
+}
 const refusals = new Set([Intent.Decline, Intent.DeclineRest, Intent.DeclineApple, Intent.DeclineFishing, Intent.Disagree]);
 const news = new Set([Intent.Answer, Intent.Report, Intent.Recall, Intent.Help, Intent.Boast]);
 const invitations = new Set([Intent.Invite, Intent.InviteFishing, Intent.OfferApple, Intent.OfferRest]);
@@ -176,7 +195,7 @@ export class DialogueProsody {
     const hesitant = refusals.has(act.intent) || uncertain || act.intent === Intent.Doubt;
     const tired = act.status === 'hunger' || act.intent === Intent.Complain;
     const intent = feltIn(text) ?? (tired ? 'sad' : hesitant && act.intent !== Intent.Doubt ? 'tender' :
-      emotions[act.intent] ?? (act.style === 'playful' ? 'joyful' : 'auto'));
+      emotions[act.intent] ?? subjectEmotion(act) ?? (act.style === 'playful' ? 'joyful' : 'auto'));
     const energy = variation(act.speaker);
     const expressiveness = (act.voice?.expressive ?? 0.5) - 0.5;
     const character = characterVoice(act.speaker, act.voice);

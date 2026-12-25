@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { OutfitPieceId } from './CharacterAccessories';
 
 export const CHARACTER_CLOTHING = [
   { id: 'sport', label: 'Спортивний' },
@@ -12,9 +13,15 @@ export const CHARACTER_CLOTHING = [
   { id: 'pajamas', label: 'Піжама' },
   { id: 'chef', label: 'Кухар' },
   { id: 'builder', label: 'Будівельник' },
+  { id: 'winter', label: 'Зимовий пуховик' },
 ] as const;
 
 export type CharacterClothingId = typeof CHARACTER_CLOTHING[number]['id'];
+/** Modelled pieces worn together with an outfit's atlas. */
+export const CLOTHING_PIECES: Partial<Record<CharacterClothingId, OutfitPieceId>> = {
+  winter: 'AccHood',
+};
+
 export const CLOTHING_OVERLAY = 'CHARACTER_CLOTHING_OVERLAY';
 
 const textures = new Map<CharacterClothingId, Promise<THREE.Texture>>();

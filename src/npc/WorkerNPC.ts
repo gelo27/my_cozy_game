@@ -10,6 +10,7 @@ import { CognitiveCore, DECISION_INTERVAL, type CognitiveLod, type NpcAction } f
 import { EventKind, WORK_EVENTS, type Point, type SemanticEvent } from './cognition/CognitiveMemory';
 import { withinPerception } from './cognition/SemanticEventBus';
 import { rosterGender } from '../audio/voices/CharacterVoice';
+import { LEISURE_RANGE, type LeisureKind, type LeisurePlaces } from './LeisurePlaces';
 
 /** A sleeping place: where the body lies and the walkable spot beside it to walk up to. */
 export interface BedSpot {
@@ -29,13 +30,10 @@ export type WorkerActivity = 'work' | 'rest' | 'leisure' | 'toBed' | 'sleep';
 /** A trip to a chest: seeds for a sowing job, unloading the yield, or a meal. */
 export type WorkerErrand = 'fetch' | 'deliver' | 'eat';
 
-/** Daily schedule (in-game hours). */
+/** The farm's usual day (in-game hours); everybody shifts it to their own rhythm (CognitiveCore.dayShift). */
 export const WORKER_SCHEDULE = {
   /** Wakes from here, if rested enough. */
   wake: 6,
-  /** Farm jobs are available between these hours. */
-  workFrom: 6,
-  workUntil: 21,
   /** Goes to bed from here. */
   sleep: 21,
 };
@@ -128,14 +126,47 @@ const CHEST_TIME = 1.6;
 const MEAL_TIME = 4;
 /** Close enough to a chest to use it (m, to its centre). */
 const CHEST_REACH = 1.8;
+/** In a crowd things are passed over heads: after waiting this long (s), this much farther from the chest (m) will do. */
+const CROWD_PATIENCE = 3;
+const CROWD_REACH = 3;
+/** Nobody sits down to rest this close to a chest: the others could not get at it (m). */
+const CHEST_CLEARANCE = 4.5;
 /** Gives up after standing this long without a route (s). */
 const NO_ROUTE_GIVE_UP = 3;
+/** How much a favourite job, practice and good company are worth when choosing work (m of walking). */
+const TASTE_PULL = 14;
+const SKILL_PULL = 8;
+const COMPANY_PULL = 7;
+/** Working within this distance of someone counts as working together (m). */
+const COMPANY_RANGE = 12;
+/** A practised hand is up to this much faster. */
+const SKILL_SPEED = 0.25;
+/** Stays up this long past bedtime to finish what it has in hand (h). */
+const FINISH_UP = 0.5;
+/** With no job for it on the board, looks again after this long (s). */
+const JOB_CHECK = 3;
+/** The next try at an empty chest waits twice as long, up to this (s). */
+const MEAL_RETRY = 15;
+const MEAL_RETRY_MAX = 60;
+/** An outing may take a longer walk than a turn in the yard (s). */
+const OUTING_GIVE_UP = 32;
+/** Seats around one fire, and how far from it (m). */
+const FIRE_SEATS = 6;
+const FIRE_DISTANCE = 1.9;
+/** Comes this close to a friend (m; conversations carry 3 m). */
+const FRIEND_REACH = 1.7;
+const EVENING = 18;
+const NOON_BREAK = 12;
+/** Between two jobs there is this long for a friend who has come over, and then not again for a while (s). */
+const HOST_TIME = 6;
+const HOST_REST = 90;
 /** Name tags show within this distance of the player (m). */
 const TAG_DIST = 28;
 
 /** Tag icon per task / errand / activity (free time: just the name). */
 const TASK_ICON: Record<TaskKind, string> = { water: '💧', harvest: '🌾', plant: '🌱', chop: '🪓', mine: '⛏️' };
 const ERRAND_ICON: Record<WorkerErrand, string> = { fetch: '🌱', deliver: '📦', eat: '🍲' };
+const LEISURE_ICON: Record<LeisureKind, string> = { friend: '👋', fire: '🔥', water: '🌊', shelter: '☔', stroll: '' };
 const ACTIVITY_ICON: Record<WorkerActivity, string> = { work: '🧺', rest: '☕', leisure: '', toBed: '🌙', sleep: '💤' };
 
 let zzzTexture: THREE.CanvasTexture | null = null;
@@ -255,6 +286,11 @@ export class WorkerNPC extends NPCAgent {
   public board: TaskBoard | null = null;
   /** Nearest storage chest (set by WorkerManager). */
   public findChest: ((from: THREE.Vector3) => THREE.Vector3 | null) | null = null;
+  /** The rest of the crew, and the places to spend free time at (set by WorkerManager). */
+  public peers: () => readonly WorkerNPC[] = () => [];
+  public places: LeisurePlaces | null = null;
+  /** The player promised something and never came (WorkerManager tells the player). */
+  public onPromiseBroken: (() => void) | null = null;
   /** Hungry with nothing to eat in the chests (WorkerManager tells the player). */
   public onNoFood: (() => void) | null = null;
   /** The job it is walking to or doing. */
@@ -288,7 +324,17 @@ export class WorkerNPC extends NPCAgent {
   private thinkTimer: number;
   private decisionTimer = 0;
   private mealRetry = 0;
+  private mealMisses = 0;
   private outing: 'rest' | 'leisure' | null = null;
+  /** What the current leisure outing is about. */
+  private leisurePlan: { kind: LeisureKind; look: THREE.Vector3 | null; friend: WorkerNPC | null; sit: boolean; guest?: boolean } | null = null;
+  private lastLeisure: LeisureKind | null = null;
+  /** Counts down from HOST_TIME while waiting for a visitor to speak, then to -HOST_REST. */
+  private hosting = -HOST_REST;
+  /** Seconds until it looks for a job on the board again. */
+  private jobCheck = 0;
+  /** Free only because the farm has no job for it. */
+  private idle = false;
   private restBreak = 0;
   private dialogueRestPartner: number | null = null;
   private restMeeting: { id: number; position: THREE.Vector3 } | null = null;
@@ -397,6 +443,11 @@ export class WorkerNPC extends NPCAgent {
     return this.food < STARVING ? 0.5 : this.food < HUNGRY ? 0.75 : 1;
   }
 
+  private paceAt(kind: TaskKind): number {
+    const { grumpy, cheerful } = this.mood;
+    return this.pace * (1 + SKILL_SPEED * this.cognition.jobSkill(kind)) * (grumpy ? 0.9 : cheerful ? 1.05 : 1);
+  }
+
   /**
    * `dt` may be several frames at once (far workers update less often); `hours` is the in-game
    * time that passed in it.
@@ -490,9 +541,11 @@ export class WorkerNPC extends NPCAgent {
       ENERGY_RATE[this.activity] * (this.activity === 'sleep' && !this.sleepingInBed ? GROUND_SLEEP : 1);
     this.energy = THREE.MathUtils.clamp(this.energy + rate * hours, 0, 100);
     this.food = THREE.MathUtils.clamp(this.food + HUNGER_RATE[this.activity] * hours, 0, 100);
-    this.cognition.advance(hours, this.activity);
+    if (this.cognition.advance(hours, this.activity)) this.onPromiseBroken?.();
     this.decisionTimer -= dt;
     this.mealRetry -= dt;
+    this.jobCheck -= dt;
+    this.hosting = Math.max(-HOST_REST, this.hosting - dt);
 
     // While talking or singing, face the player and wait to make new plans.
     if ((this.talking || this.singing) && this.activity !== 'sleep') {
@@ -569,6 +622,7 @@ export class WorkerNPC extends NPCAgent {
       this.drive(dt, null, 0, player);
       return;
     }
+    if (this.target && this.leisure?.friend) this.followFriend(this.leisure.friend);
     if (this.target) {
       const aim = this.aim ?? this.target;
       // Height matters too: standing right under a bed upstairs is not being at it. Checked against
@@ -580,7 +634,8 @@ export class WorkerNPC extends NPCAgent {
       const inReach = d < this.reach;
       const stuckClose = this.pathDone && d < this.reach + 1.2 && this.stuckTime > 0.3;
       // A bed of crops can be within arm's reach on the other side of a wall.
-      const arrived = (inReach || stuckClose) &&
+      const crowded = !!this.errand && this.trafficWait > CROWD_PATIENCE && d < this.reach + CROWD_REACH;
+      const arrived = (inReach || stuckClose || crowded) &&
         (fieldTrip ? this.lineClear(feet, aim) : inReach || this.lineClear(feet, this.target));
       // Give a short queue time to clear. A permanently blocked trip still expires.
       if (this.trafficWait === 0 || this.trafficWait > 4) this.routeTime += dt;
@@ -588,7 +643,7 @@ export class WorkerNPC extends NPCAgent {
       this.noRouteTime = this.pathDone && !arrived && this.speed < 0.1 ? this.noRouteTime + dt : 0;
       const hopeless = this.noRouteTime > NO_ROUTE_GIVE_UP;
       const longTrip = this.task || this.errand;
-      if (this.activity !== 'toBed' && (hopeless || this.routeTime > (longTrip ? TASK_GIVE_UP : SPOT_GIVE_UP))) {
+      if (this.activity !== 'toBed' && (hopeless || this.routeTime > (longTrip ? TASK_GIVE_UP : this.leisure ? OUTING_GIVE_UP : SPOT_GIVE_UP))) {
         // No way there: the next think picks another spot or job.
         this.giveUpTrip();
       } else if (this.activity === 'toBed') {
@@ -606,6 +661,7 @@ export class WorkerNPC extends NPCAgent {
         else if (this.gatherT >= 0) this.gatherTick = 0.2; // at a rolled-away apple: pick it up
         else if (this.task) this.startTask(this.task);
         else if (this.outing === 'rest') this.startRestBreak();
+        else this.leisure?.friend?.welcome();
       } else {
         goal = this.target;
       }
@@ -617,9 +673,22 @@ export class WorkerNPC extends NPCAgent {
       return;
     } else if (this.dwell > 0) {
       this.dwell -= dt;
+      const plan = this.leisure;
       if (this.dwell <= 0 && this.outing) {
-        this.feedback(this.outing, 0.25);
+        if (plan) this.cognition.enjoyed(plan.kind);
+        if (plan?.guest && this.getFeet(WorkerNPC._p).distanceToSquared(player) < 36) {
+          // Time spent together
+          this.cognition.changePlayerTrust(4);
+          this.cognition.temper.stir(-0.2);
+        }
+        this.feedback(this.outing, plan && plan.kind !== 'stroll' && plan.kind !== 'shelter' ? 0.5 : 0.25);
         this.outing = null;
+      } else if (plan && plan.kind !== 'stroll') {
+        const look = plan.friend ? plan.friend.getPosition(WorkerNPC._d) : plan.look;
+        if (look) this.model.faceAnimation.setLookTarget(look);
+        this.model.restingOnGround = plan.sit;
+        this.drive(dt, null, 0, player, look);
+        return;
       }
       if (this.activity === 'work' && !this.task) {
         this.stoopTimer -= dt;
@@ -638,11 +707,13 @@ export class WorkerNPC extends NPCAgent {
     this.tag.sprite.visible = near;
     if (!near) return;
     this.updateTagPosition();
-    const icon = this.playerVisit ? '💬' : this.isFishing ? '🎣' : this.errand
+    const mood = this.mood;
+    this.model.faceAnimation.temper = mood.grumpy ? 'focused' : mood.cheerful ? 'happy' : 'calm';
+    const icon = this.playerVisit ? '💬' : mood.level > 0.45 && !this.errand && !this.isFishing ? mood.reason === 'quarrel' ? '💢' : '😠' : this.isFishing ? '🎣' : this.errand
       ? this.eatingApple ? '🍎' : ERRAND_ICON[this.errand]
       : this.task && this.activity === 'work'
         ? this.task.apple ? '🍎' : TASK_ICON[this.task.kind]
-        : ACTIVITY_ICON[this.activity];
+        : this.leisure ? LEISURE_ICON[this.leisure.kind] : ACTIVITY_ICON[this.activity];
     this.tag.set(icon, this.food < HUNGRY);
   }
 
@@ -655,8 +726,8 @@ export class WorkerNPC extends NPCAgent {
 
   /** Picks the activity for the hour and the current energy and hunger. */
   private think(hour: number): void {
-    const s = WORKER_SCHEDULE;
-    const night = hour >= s.sleep || hour < s.wake;
+    const bedtime = WORKER_SCHEDULE.sleep + this.cognition.dayShift;
+    const night = hour >= bedtime || hour < WORKER_SCHEDULE.wake + this.cognition.dayShift;
     if (this.activity === 'sleep') {
       if (!this.sleepingInBed && this.nav.doorwayAt(this.getFeet(WorkerNPC._p), SLEEP_DOOR_CLEARANCE)) {
         // Also recover sleepers that were saved at a threshold or now have a door beside them.
@@ -670,6 +741,8 @@ export class WorkerNPC extends NPCAgent {
       this.wakeUp();
       this.clearPath();
     }
+    // Pours out the can, brings the crate to the chest: nobody drops everything on the stroke of nine
+    if (night && this.busy && this.energy >= EXHAUSTED && hour >= bedtime && hour < bedtime + FINISH_UP) return;
     if (night || this.energy < EXHAUSTED) {
       this.dropTask();
       this.endErrand();
@@ -681,6 +754,7 @@ export class WorkerNPC extends NPCAgent {
     if (this.food < HUNGRY && !this.task && this.takeApple()) {
       this.model.triggerPickup();
       this.consumeMeal(EMERGENCY_SNACK);
+      this.releasePromise();
       return;
     }
     if (this.task) {
@@ -697,15 +771,31 @@ export class WorkerNPC extends NPCAgent {
       return;
     }
     if (this.playerVisit && this.canVisitPlayer && (this.food >= HUNGRY || this.mealRetry > 0)) return;
+    const canWork = this.role !== 'off' && this.energy >= TIRED;
+    if (this.leisure && !this.leisureInterrupted()) {
+      // On an outing: sees it through, unless it went for want of work and a job has come up
+      if (this.idle && canWork && this.jobCheck <= 0 && !this.dialogueFocus) this.takeJob();
+      return;
+    }
+    if (this.hosting > 0) return;
+    if (this.hosting <= -HOST_REST && this.food >= HUNGRY && !this.leisure && this.peers().some((peer) => peer.visits(this))) {
+      // A friend has come over: there is always a minute for that
+      this.endOuting();
+      this.activity = 'leisure';
+      this.idle = false;
+      this.hosting = HOST_TIME;
+      this.dwell = HOST_TIME;
+      return;
+    }
     if (this.decisionTimer > 0 || (this.decisionGate && !this.decisionGate())) return;
     this.decisionTimer = DECISION_INTERVAL[this.cognitiveLod];
     const action = this.cognition.decide({
-      food: this.food, energy: this.energy,
-      canWork: hour >= s.workFrom && hour < s.workUntil && this.role !== 'off' && this.energy >= TIRED,
-      canEat: this.mealRetry <= 0,
+      food: this.food, energy: this.energy, canWork: canWork && (!this.board || this.jobCheck <= 0),
+      canEat: this.mealRetry <= 0, offHours: this.offHours(hour),
     });
     // Keep chatting through discretionary downtime, while food, deliveries and jobs still take priority.
-    if (this.dialogueFocus && !this.carry.length && (action === 'rest' || action === 'leisure')) return;
+    // A conversation is seen through to the end; the next job starts after it.
+    if (this.dialogueFocus && !this.carry.length && (action !== 'eat' && (action !== 'work' || !!this.places))) return;
     if (action === 'eat') {
       this.outing = null;
       if (!this.board || !this.goToChest('eat')) this.failedMeal();
@@ -723,21 +813,256 @@ export class WorkerNPC extends NPCAgent {
       this.outing = null;
     }
     // The job board dispatches work orders through the existing role and claim rules.
+    this.idle = false;
     if (action === 'work') {
-      const task = this.board?.claim(this.id, this.role, this.getFeet(WorkerNPC._p));
-      if (task) {
-        this.task = task;
-        this.dwell = 0;
-        // Seeds first, from the chest
-        if (task.kind === 'plant' && !this.seeds) {
-          if (!this.goToChest('fetch')) this.dropTask(true);
-        } else {
-          this.walkToTask(task);
-        }
-        return;
+      if (this.takeJob()) return;
+      // Nothing to do on the farm: the time is its own until a job turns up
+      if (this.board) {
+        this.activity = 'leisure';
+        this.idle = true;
       }
     }
-    if (!this.target && this.dwell <= 0) this.pickSpot();
+    if (!this.target && this.dwell <= 0) this.pickSpot(hour);
+  }
+
+  /** The evening is for friends and the fire, and there is a break around noon; keen workers may still prefer a job. */
+  private offHours(hour: number): number {
+    if (!this.places) return 0;
+    const own = hour - this.cognition.dayShift;
+    return own >= EVENING ? 1 : own >= NOON_BREAK && own < NOON_BREAK + 1 ? 0.6 : 0;
+  }
+
+  /** Claims a job and sets off for it; false when the board has none for it. */
+  private takeJob(): boolean {
+    this.jobCheck = JOB_CHECK;
+    const task = this.board?.claim(this.id, this.role, this.getFeet(WorkerNPC._p), this.jobLeaning());
+    if (!task) return false;
+    this.jobCheck = 0;
+    this.idle = false;
+    this.activity = 'work';
+    this.outing = null;
+    this.target = null;
+    this.aim = null;
+    this.task = task;
+    this.dwell = 0;
+    // Seeds first, from the chest
+    if (task.kind === 'plant' && !this.seeds) {
+      if (!this.goToChest('fetch')) this.dropTask(true);
+    } else {
+      this.walkToTask(task);
+    }
+    return true;
+  }
+
+  /** The person's own order of jobs: what it likes and does well, next to those it gets along with. */
+  private jobLeaning(): (task: FarmTask) => number {
+    const company: { at: THREE.Vector3; pull: number }[] = [];
+    for (const peer of this.peers()) {
+      if (peer === this || !peer.task) continue;
+      const bond = this.affinityFor(peer);
+      if (Math.abs(bond) >= 0.06) company.push({ at: peer.task.pos, pull: THREE.MathUtils.clamp(bond * 3, -1, 1) * COMPANY_PULL });
+    }
+    return (task) => {
+      let near = 0;
+      for (const { at, pull } of company) {
+        if (Math.hypot(at.x - task.pos.x, at.z - task.pos.z) > COMPANY_RANGE) continue;
+        if (Math.abs(pull) > Math.abs(near)) near = pull;
+      }
+      return -TASTE_PULL * this.cognition.jobTaste(task.kind) - SKILL_PULL * this.cognition.jobSkill(task.kind) - near;
+    };
+  }
+
+  /** -1..1: shared history first, natural sympathy while there is little of it. */
+  public affinityFor(other: WorkerNPC): number {
+    return THREE.MathUtils.clamp(this.trustFor(other.slot) + 0.25 * this.cognition.rapportWith(other.cognition), -1, 1);
+  }
+
+  // ---------------------------------------------------------------- free time
+
+  private get leisure() {
+    return this.outing === 'leisure' ? this.leisurePlan : null;
+  }
+
+  /** What it is spending its free time on (null when working, resting or just standing about). */
+  public get leisureKind(): LeisureKind | null {
+    return this.leisure?.kind ?? null;
+  }
+
+  public get leisureFriend(): string | null {
+    return this.leisure?.friend?.name ?? null;
+  }
+
+  /** Hunger, or rain on someone out in the open, cuts an outing short. */
+  private leisureInterrupted(): boolean {
+    if (this.food < HUNGRY && this.mealRetry <= 0) return true;
+    if (this.leisure?.kind === 'shelter' || !this.places?.raining()) return false;
+    const feet = this.getFeet(WorkerNPC._p);
+    if (this.places.sheltered(feet) || !this.places.shelters(this.home).length) return false;
+    this.endOuting();
+    return true;
+  }
+
+  private endOuting(): void {
+    this.outing = null;
+    this.target = null;
+    this.aim = null;
+    this.dwell = 0;
+  }
+
+  /** Walks off after a quarrel. */
+  public leaveCompany(): void {
+    if (this.outing) this.endOuting();
+    this.lastLeisure = 'friend';
+    this.decisionTimer = 0;
+  }
+
+  public get mood() {
+    return this.cognition.moodFor(this.food, this.energy, !!this.places?.raining());
+  }
+
+  /** Where it could go and sit with the player right now. */
+  public get outingPlace(): 'fire' | 'water' | undefined {
+    if (!this.places || this.places.raining() || !this.canTakeDialogueBreak() || this.energy < TIRED) return undefined;
+    const feet = this.getFeet(WorkerNPC._p);
+    if (this.places.fires().some((at) => at.distanceTo(feet) <= LEISURE_RANGE)) return 'fire';
+    return this.places.shores(this.home).length ? 'water' : undefined;
+  }
+
+  /** Goes to sit down with the player there. */
+  public goOutWithPlayer(hour: number): boolean {
+    const place = this.outingPlace;
+    if (!place) return false;
+    this.dropTask();
+    this.endErrand();
+    this.endOuting();
+    if (!this.planLeisure(this.getFeet(new THREE.Vector3()), hour, place)) return false;
+    this.activity = 'leisure';
+    this.idle = false;
+    this.leisurePlan!.guest = true;
+    this.dwell += 20;
+    return true;
+  }
+
+  /** A friend who came over is met standing still. */
+  public welcome(): void {
+    if (!this.canTalkToWorker || this.restBreak > 0 || this.restMeeting || this.playerVisit || this.carry.length ||
+        this.activity !== 'leisure' || (this.leisure && this.leisure.kind !== 'stroll')) return;
+    this.target = null;
+    this.aim = null;
+    this.dwell = Math.max(this.dwell, 8);
+  }
+
+  /** Has come over to see this person and is standing beside it. */
+  private visits(host: WorkerNPC): boolean {
+    return this.leisure?.friend === host && !this.target && this.getFeet(WorkerNPC._d).distanceToSquared(host.getFeet()) < 9;
+  }
+
+  private get visitable(): boolean {
+    return !this.asleep && this.activity !== 'toBed' && !this.isSwimming && !this.fishingTrip && !this.singing;
+  }
+
+  /** The friend moves on: so does the visitor, as long as there is someone to visit. */
+  private followFriend(friend: WorkerNPC): void {
+    if (!friend.visitable || !this.peers().includes(friend)) {
+      this.endOuting();
+      return;
+    }
+    const feet = friend.getFeet(WorkerNPC._d);
+    if (this.target!.distanceToSquared(feet) > 1) this.target!.copy(feet);
+  }
+
+  private findFriend(feet: THREE.Vector3, raining: boolean): { friend: WorkerNPC; bond: number; distance: number } | null {
+    let best: { friend: WorkerNPC; bond: number; distance: number } | null = null;
+    let high = -Infinity;
+    for (const friend of this.peers()) {
+      if (friend === this || !friend.visitable) continue;
+      const at = friend.getFeet(WorkerNPC._d);
+      const distance = at.distanceTo(feet);
+      if (distance > LEISURE_RANGE || Math.abs(at.y - feet.y) > 5 || (raining && !this.places?.sheltered(at))) continue;
+      const making = this.cognition.canReconcile(friend.slot);
+      const bond = this.affinityFor(friend);
+      if ((bond < -0.12 || this.cognition.quarrelWith(friend.slot)) && !making) continue;
+      const score = bond + (making ? 0.4 : 0) + (friend.canTalkToWorker ? 0.3 : 0) - distance / 60;
+      if (score > high) {
+        high = score;
+        best = { friend, bond, distance };
+      }
+    }
+    return best;
+  }
+
+  private shelterSpot(): THREE.Vector3 | null {
+    const spots = this.places?.shelters(this.home) ?? [];
+    // Spread out under the roof; a few tries are enough, the walk itself is checked on the way
+    for (let i = 0; i < Math.min(4, spots.length); i++) {
+      const spot = spots[(this.slot + i * 3) % spots.length];
+      const floor = this.nav.snap(spot.x, spot.z, spot.y) ?? this.nav.nearestWalkable(spot, 1, (p) => !!this.places?.sheltered(new THREE.Vector3(p.x, p.y, p.z)));
+      if (floor) return new THREE.Vector3(floor.x, floor.y, floor.z);
+    }
+    return null;
+  }
+
+  /** Sets off for whatever it feels like most; false leaves it to a turn around the yard. */
+  private planLeisure(feet: THREE.Vector3, hour: number, only?: LeisureKind): boolean {
+    const places = this.places;
+    const raining = !!places?.raining();
+    const inTheDry = !raining || !!places?.sheltered(feet);
+    const options: { kind: LeisureKind; appeal: number; go: () => boolean }[] = [];
+    const add = (kind: LeisureKind, distance: number, extra: number, go: () => boolean, cosy = false) => options.push({
+      kind, go, appeal: this.cognition.leisureAppeal(kind, cosy) + extra - distance * 0.008 - (kind === this.lastLeisure ? 0.3 : 0),
+    });
+    const set = (kind: LeisureKind, target: THREE.Vector3, reach: number, stay: number,
+      look: THREE.Vector3 | null = null, friend: WorkerNPC | null = null, sit = false) => {
+      this.setTrip(target, null, reach, LEISURE_SPEED);
+      this.outing = 'leisure';
+      this.leisurePlan = { kind, look, friend, sit };
+      this.lastLeisure = kind;
+      this.dwell = stay + Math.random() * 6;
+      return true;
+    };
+
+    if (places && !inTheDry) add('shelter', 0, 0, () => {
+      const spot = this.shelterSpot();
+      return !!spot && set('shelter', spot, 0.9, 12);
+    });
+    const friend = this.findFriend(feet, raining);
+    // Out of sorts, it would rather be left alone
+    if (friend) add('friend', friend.distance, friend.bond * 0.5 - (this.mood.grumpy ? 0.4 : 0), () =>
+      set('friend', friend.friend.getFeet(), FRIEND_REACH, 9, null, friend.friend));
+    if (places && !raining) {
+      const fire = places.fires().find((at) => at.distanceTo(feet) <= LEISURE_RANGE &&
+        this.peers().filter((peer) => peer !== this && peer.leisure?.kind === 'fire').length < FIRE_SEATS &&
+        // Not next to someone it is not talking to
+        !this.peers().some((peer) => peer.leisure?.kind === 'fire' && !!this.cognition.quarrelWith(peer.slot)));
+      if (fire) add('fire', fire.distanceTo(feet), 0, () => {
+        const angle = this.slot * 2.4;
+        const seat = this.nav.snap(fire.x + Math.cos(angle) * FIRE_DISTANCE, fire.z + Math.sin(angle) * FIRE_DISTANCE, fire.y) ??
+          this.nav.nearestWalkable(fire, 5, (p) => Math.hypot(p.x - fire.x, p.z - fire.z) > 1.5);
+        return !!seat && set('fire', new THREE.Vector3(seat.x, seat.y, seat.z), 0.6, 13, fire.clone(), null, true);
+      }, hour >= EVENING || places.cold());
+      const shores = places.shores(this.home);
+      const shore = shores[(this.slot + Math.floor(this.cognition.minute / 360)) % shores.length];
+      if (shore) add('water', shore.stand.distanceTo(feet), 0, () => {
+        const bank = this.nav.snap(shore.stand.x, shore.stand.z, shore.stand.y) ??
+          this.nav.nearestWalkable(shore.stand, 4, (p) => p.y > shore.water.y);
+        return !!bank && set('water', new THREE.Vector3(bank.x, bank.y, bank.z), 1, 10, shore.water.clone(), null,
+          this.cognition.jobTaste('water') > 0.4);
+      });
+    }
+    add('stroll', 0, 0, () => false);
+    options.sort((a, b) => b.appeal - a.appeal);
+    for (const option of options) {
+      if (only && option.kind !== only) continue;
+      if (option.kind === 'stroll') break;
+      if (option.go()) return true;
+    }
+    if (!only) this.lastLeisure = 'stroll';
+    return false;
+  }
+
+  /** It has eaten something else meanwhile: the promised apple is no longer owed. */
+  private releasePromise(): void {
+    if (this.food >= HUNGRY) this.cognition.player.promise = 0;
   }
 
   public canWitness(location: Point): boolean {
@@ -946,7 +1271,7 @@ export class WorkerNPC extends NPCAgent {
   }
 
   private failedMeal(notify = true): void {
-    this.mealRetry = 15;
+    this.mealRetry = Math.min(MEAL_RETRY_MAX, MEAL_RETRY * 2 ** this.mealMisses++);
     this.feedback('eat', -0.7);
     if (notify) this.onNoFood?.();
   }
@@ -966,12 +1291,25 @@ export class WorkerNPC extends NPCAgent {
   }
 
   /** Next place to walk to within the activity's area. */
-  private pickSpot(): void {
+  private pickSpot(hour: number): void {
     const work = this.activity === 'work';
-    const feet = this.getFeet(WorkerNPC._p);
+    const feet = this.getFeet(new THREE.Vector3());
     const resting = this.activity === 'rest';
+    if (this.activity === 'leisure' && !this.isSwimming && this.planLeisure(feet, hour)) return;
     if (resting && !this.isSwimming) {
       if (!this.grounded) return;
+      const shelter = this.places?.raining() && !this.places.sheltered(feet) ? this.shelterSpot() : null;
+      if (shelter) {
+        this.setTrip(shelter, null, 0.9, LEISURE_SPEED);
+        this.outing = 'rest';
+        return;
+      }
+      const aside = this.asideFromChest(feet);
+      if (aside) {
+        this.setTrip(aside, null, 0.9, LEISURE_SPEED);
+        this.outing = 'rest';
+        return;
+      }
       if (!this.nav.doorwayAt(feet, SLEEP_DOOR_CLEARANCE)) {
         this.startRestBreak();
         return;
@@ -986,8 +1324,23 @@ export class WorkerNPC extends NPCAgent {
     if (!spot || Math.abs(spot.y - centre.y) > 0.6) return;
     this.setTrip(new THREE.Vector3(spot.x, spot.y, spot.z), null, 0.5, work ? WORK_SPEED : LEISURE_SPEED);
     this.outing = this.activity === 'rest' || this.activity === 'leisure' ? this.activity : null;
+    this.leisurePlan = { kind: 'stroll', look: null, friend: null, sit: false };
     this.dwell = work ? 5 + Math.random() * 5 : this.activity === 'rest' ? 8 + Math.random() * 8 : 3 + Math.random() * 7;
     this.stoopTimer = 0.6;
+  }
+
+  /** A place to sit down out of the way when standing at a chest. */
+  private asideFromChest(feet: THREE.Vector3): THREE.Vector3 | null {
+    const chest = this.findChest?.(feet);
+    if (!chest || Math.abs(chest.y - feet.y) > SAME_FLOOR || Math.hypot(feet.x - chest.x, feet.z - chest.z) >= CHEST_CLEARANCE) return null;
+    const outward = Math.atan2(feet.z - chest.z, feet.x - chest.x);
+    for (let i = 0; i < 6; i++) {
+      const angle = outward + (Math.random() - 0.5) * (1 + i);
+      const distance = CHEST_CLEARANCE + 1.5 + Math.random() * 4;
+      const spot = this.nav.snap(chest.x + Math.cos(angle) * distance, chest.z + Math.sin(angle) * distance, feet.y);
+      if (spot && Math.abs(spot.y - feet.y) < 0.6 && !this.nav.doorwayAt(spot, SLEEP_DOOR_CLEARANCE)) return new THREE.Vector3(spot.x, spot.y, spot.z);
+    }
+    return null;
   }
 
   private setTrip(target: THREE.Vector3, aim: THREE.Vector3 | null, reach: number, speed = WORK_SPEED): void {
@@ -1049,7 +1402,7 @@ export class WorkerNPC extends NPCAgent {
       const store = this.board?.store;
       const dish = store && DISH_ORDER.find((d) => store.count(d) > 0);
       if (dish && store?.take(dish, 1)) this.pendingMeal = dish;
-      else if (this.food < STARVING && store?.take(EMERGENCY_SNACK, 1)) this.pendingMeal = EMERGENCY_SNACK;
+      else if (store?.take(EMERGENCY_SNACK, 1)) this.pendingMeal = EMERGENCY_SNACK;
       if (!this.pendingMeal) {
         this.endErrand();
         this.failedMeal();
@@ -1068,6 +1421,7 @@ export class WorkerNPC extends NPCAgent {
   private consumeMeal(meal: string): void {
     const food = meal === EMERGENCY_SNACK ? APPLE_FOOD : DISH_FOOD[meal] ?? 30;
     this.food = Math.min(100, this.food + food);
+    this.mealMisses = 0;
     this.feedback('eat', food / 80, meal);
     this.pendingMeal = null;
   }
@@ -1077,6 +1431,7 @@ export class WorkerNPC extends NPCAgent {
     const errand = this.errand;
     if (errand === 'eat' && this.pendingMeal) {
       this.consumeMeal(this.pendingMeal);
+      this.releasePromise();
       this.meals++;
       // Still hungry after a small dish: one more, if there is one (the others need theirs too)
       const more = this.food < HUNGRY && this.meals < 3 && this.board ? DISH_ORDER.find((d) => this.board!.store.count(d) > 0) : undefined;
@@ -1160,7 +1515,7 @@ export class WorkerNPC extends NPCAgent {
       this.doing = 1;
       return;
     }
-    this.doing = TASK_TIME[task.kind] / this.pace;
+    this.doing = TASK_TIME[task.kind] / this.paceAt(task.kind);
     if (task.kind === 'water') {
       this.model.equipToolOrProp('watering_can');
       this.model.triggerWatering(Math.min(this.doing, 6));
@@ -1275,7 +1630,7 @@ export class WorkerNPC extends NPCAgent {
       this.swingTimer = 0.3;
       return;
     }
-    this.swingTimer = SWING_INTERVAL / this.pace;
+    this.swingTimer = SWING_INTERVAL / this.paceAt(task.kind);
     const feet = this.getFeet(WorkerNPC._p);
     this.model.setFacingAngleInstant(Math.atan2(task.pos.x - feet.x, task.pos.z - feet.z));
     if (task.kind === 'chop') this.model.triggerAxeSwing();

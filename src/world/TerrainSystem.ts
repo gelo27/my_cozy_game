@@ -1026,6 +1026,8 @@ export class TerrainSystem {
 
   /** Cells (row-major indices into the N x N grid) currently marked as under a roof. */
   private shelteredCells: number[] = [];
+  /** Bumped when roofs cover other ground than before. */
+  public shelterRevision = 0;
 
   /**
    * Ground under roofs (greenhouses, houses): world-space rectangles whose cells stay dry in the
@@ -1056,6 +1058,7 @@ export class TerrainSystem {
     }
     this.shelteredCells = next;
     if (!rows.size) return;
+    this.shelterRevision++;
     // Whole rows: few roofs touch few rows
     if (!this.splatFullPending) for (const z of rows) this.splatB.addUpdateRange(z * N * 4, N * 4);
     this.splatB.needsUpdate = true;

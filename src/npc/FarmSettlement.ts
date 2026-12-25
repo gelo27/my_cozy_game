@@ -15,6 +15,7 @@ import { WORLD_SIZE, worldSettings } from '../world/WorldSettings';
 import { riverWorld } from '../world/rivers/RiverWorld';
 import { CompanionNPC } from './CompanionNPC';
 import { FarmStorage, STORAGE_CHEST } from './FarmStorage';
+import { createLeisurePlaces } from './LeisurePlaces';
 import { npcWaterPathHeight } from './NPCWater';
 import { TaskBoard, type Items } from './TaskBoard';
 import { WorkerManager } from './WorkerManager';
@@ -75,20 +76,24 @@ export function createFarmSettlement({
     toggle: (id: string, from: THREE.Vector3) => buildingManager.toggleDoor(id, from),
   };
   const companion = new CompanionNPC(physics, scene, nav, npcSpawn, t('npc.name'), doorControl);
-  // Farm storage: every storage chest opens onto one shared stock (chest spots cached per prop revision)
-  let chestRev = -1;
-  let chestAt = -Infinity;
-  let chestSpots: THREE.Vector3[] = [];
-  const storage = new FarmStorage(() => {
-    // Props change often (felled trees, webs): look again at most every 2 s
-    const now = performance.now();
-    if (props.revision !== chestRev && now - chestAt > 2000) {
-      chestRev = props.revision;
-      chestAt = now;
-      chestSpots = props.list().filter((p) => p.type === STORAGE_CHEST).map((p) => p.position.clone());
-    }
-    return chestSpots;
-  });
+  // Where the props of a type stand, cached per prop revision
+  const propSpots = (type: string) => {
+    let seen = -1;
+    let at = -Infinity;
+    let spots: THREE.Vector3[] = [];
+    return () => {
+      // Props change often (felled trees, webs): look again at most every 2 s
+      const now = performance.now();
+      if (props.revision !== seen && now - at > 2000) {
+        seen = props.revision;
+        at = now;
+        spots = props.list().filter((p) => p.type === type).map((p) => p.position.clone());
+      }
+      return spots;
+    };
+  };
+  // Farm storage: every storage chest opens onto one shared stock
+  const storage = new FarmStorage(propSpots(STORAGE_CHEST));
   // Farmhands with energy, hunger and a daily routine; in work hours they take jobs from the
   // fields, the forest and the quarry, with seeds and meals from the storage chests
   const taskBoard = new TaskBoard(
@@ -118,6 +123,16 @@ export function createFarmSettlement({
   const workers = new WorkerManager(physics, scene, nav, doorControl, () => buildingManager.getAllPieces(), (x, z) => terrain.getHeight(x, z), taskBoard, new THREE.Vector3(npcSpawn.x + 6, npcSpawn.y, npcSpawn.z + 5));
   workers.findChest = (from) => storage.nearestChest(from);
   workers.onNotify = onWarning;
+  workers.places = createLeisurePlaces({
+    fires: propSpots('campfire'),
+    ground: (x, z) => terrain.getHeight(x, z),
+    water: (x, z) => riverWorld.waterLevelAt(x, z),
+    roofed: (x, z) => terrain.isSheltered(x, z),
+    raining: () => farmingManager.rainIntensity > 0.35,
+    cold: () => worldSettings.season === 'winter',
+    shoreRevision: () => `${terrain.revision}|${riverWorld.revision}|${worldSettings.waterLevel}`,
+    shelterRevision: () => `${terrain.revision}|${terrain.shelterRevision}`,
+  });
   for (let i = 0; i < 3; i++) workers.spawn(new THREE.Vector3(npcSpawn.x + 2 + i * 1.6, 0, npcSpawn.z + 2.5));
   return { companion, storage, workers, roads, nav, doorControl };
 }

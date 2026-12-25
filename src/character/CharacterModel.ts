@@ -11,7 +11,8 @@ import { BakedLocomotion } from './BakedLocomotion';
 import { applyFaceShader, FaceAnimation } from './FaceAnimation';
 import { applyHairShader, CharacterHair } from './CharacterHair';
 import { CharacterHat } from './CharacterHat';
-import { applyClothingShader, CLOTHING_OVERLAY, loadCharacterClothing, type CharacterClothingId } from './CharacterClothing';
+import { CharacterAccessories } from './CharacterAccessories';
+import { applyClothingShader, CLOTHING_OVERLAY, CLOTHING_PIECES, loadCharacterClothing, type CharacterClothingId } from './CharacterClothing';
 import type { NpcAtlasRegion, NpcRenderPart } from './NpcAppearance';
 import { preloadCharacterAppearance, type CharacterAppearance } from './CharacterAppearance';
 
@@ -141,6 +142,7 @@ export class CharacterModel {
   public readonly faceAnimation = new FaceAnimation();
   public readonly hair = new CharacterHair();
   public readonly hat = new CharacterHat(this.hair);
+  public readonly accessories = new CharacterAccessories(this.hat.material);
   public group: THREE.Group;
   public leanVisualEntity: THREE.Group;
   public squashGroup: THREE.Group;
@@ -186,9 +188,14 @@ export class CharacterModel {
     const request = ++this.clothingRequest;
     const texture = id === null ? null : await loadCharacterClothing(id);
     if (request !== this.clothingRequest) return;
+    const oldPiece = this.clothingId && CLOTHING_PIECES[this.clothingId];
+    const piece = id && CLOTHING_PIECES[id];
     this.clothingId = id;
     this.clothingTexture = texture;
     this.applyClothingMaterials();
+    if (oldPiece && oldPiece !== piece) void this.accessories.set(oldPiece, false);
+    // The outfit is complete without its piece, so a failed download must not undo the change.
+    if (piece) await this.accessories.set(piece, true).catch((error) => console.warn(`[CharacterModel] ${piece} failed:`, error));
   }
 
   private applyClothingMaterials(): void {
@@ -290,8 +297,8 @@ export class CharacterModel {
       box.makeEmpty();
       const visit = (o: THREE.Object3D) => {
         for (const child of o.children) {
-          // Other parts, the hat and the tool in hand are not this part
-          if ((child as THREE.Bone).isBone || child === this.weaponPivot || this.hat.owns(child)) continue;
+          // Other parts, things worn and the tool in hand are not this part
+          if ((child as THREE.Bone).isBone || child === this.weaponPivot || this.hat.owns(child) || this.accessories.owns(child)) continue;
           const mesh = child as THREE.Mesh;
           if (mesh.isMesh) {
             if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
@@ -512,6 +519,8 @@ export class CharacterModel {
     // After the hair is bound, so a hat picked before the model loaded tucks it in
     const head = cloned.getObjectByName('head_mesh');
     if (head) this.hat.bind(head as THREE.Mesh);
+    const torso = cloned.getObjectByName('body')?.children.find((child) => (child as THREE.Mesh).isMesh);
+    if (torso) this.accessories.bind(torso);
     this.materials.push(this.hat.material);
     this.waterEffectsProjection?.applyProjectedCaustics(this.hat.material);
 

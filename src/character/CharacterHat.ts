@@ -12,6 +12,7 @@ export const hats = {
   HatPanama: 'Панама',
   HatChef: 'Ковпак кухаря',
   HatKnit: "В'язана шапка",
+  HatBeanieWomen: 'Жіноча шапка',
 };
 
 export type HatId = keyof typeof hats;

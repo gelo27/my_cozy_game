@@ -55,6 +55,15 @@ test('trio gathers behind the lead, releases blocked singers and cancels cleanly
   full.update(0.016);
   assert.deepEqual(await together, [left, right]);
   full.stop();
+  // The girl's part goes to the nearest girl, wherever she stands.
+  const { rosterGender } = await server.ssrLoadModule('/src/audio/voices/CharacterVoice.ts');
+  const slots = [0, 1, 2, 3, 4, 5, 6, 7], girl = slots.find(s => rosterGender(s + 1) === 'feminine'), boy = slots.find(s => rosterGender(s + 1) === 'masculine');
+  left.slot = right.slot = boy;
+  far.slot = girl;
+  const roles = new SongGroup(lead, 'uk_pidmanula');
+  roles.gather(crew, player);
+  assert.deepEqual(roles.backing, [far]);
+  roles.stop();
 });
 
 test('singers follow note timing, group fast syllables and settle during rests', async () => {
@@ -911,7 +920,7 @@ test('all registered dialogue intents produce finite bilingual speech curves', a
   const { planUtterance } = await server.ssrLoadModule('/src/audio/voices/physical/articulatory/planner.ts');
   const speech = new DialogueProsody();
   const intents = Object.values(Intent).filter((value) => typeof value === 'number');
-  assert.equal(intents.length, 68);
+  assert.equal(intents.length, 96);
   for (const intent of intents) {
     const act = { version: 1, conversation: 1, id: 1, replyTo: 0, speaker: 1, listener: 2,
       intent, topic: Topic.Work, style: 'warm', evidence: { actor: 3, detail: 1, minute: 0, source: 1, confidence: 255 } };
@@ -1602,6 +1611,37 @@ test('translated lyrics retain the score and sing one vowel per note', async () 
   assert.match(localizedArrangement('uk_lion', 'en').lines.join(' '), /A-wim-ma-we/);
 });
 
+test('the quarrel song gives each singer words, a turn and subtitles in every language', async () => {
+  const load = path => server.ssrLoadModule(path);
+  const { localizedArrangement } = await load('/src/audio/voices/physical/renderStudioVoice.ts');
+  const { groupLyricCues } = await load('/src/audio/voices/physical/airwaySong.ts');
+  const { prepareSongPlan } = await load('/src/audio/voices/physical/SongPlanner.ts');
+  const { scores, pool } = JSON.parse(readFileSync('src/audio/voices/npcSongScores.json', 'utf8'));
+  const seconds = song => song.notes.reduce((sum, n) => sum + n.duration, 0);
+  const turns = [];
+  for (const lang of ['uk', 'en', 'ru']) {
+    const { song, lines, backing, backingLines } = localizedArrangement('uk_pidmanula', lang);
+    const baked = scores.uk_pidmanula[lang];
+    assert.deepEqual([pool[baked.song], pool[baked.lines], pool[baked.backing], pool[baked.backingLines]],
+      JSON.parse(JSON.stringify([song, lines, backing, backingLines])), 'run tools/bake-song-scores.mjs');
+    const songs = [song, ...backing], { lead, parts } = prepareSongPlan({ song, lang, backing });
+    [lead, ...parts].forEach((plan, i) => {
+      assert.ok(Math.abs(seconds(songs[i]) - seconds(song)) < 0.001);
+      assert.deepEqual(plan.segs.filter(s => s.isVowel).map(s => s.songMidi), songs[i].notes.flatMap(n => n.midi ?? []), lang + i);
+      assert.ok(plan.segs.filter(s => s.isVowel).every(s => s.dur >= 0.17), lang + i);
+      assert.ok(plan.curves.f0.every(Number.isFinite));
+    });
+    const cues = groupLyricCues(songs, [lines, ...backingLines], 0);
+    cues.forEach((cue, i) => {
+      assert.ok(cue.text && cue.end - cue.start > 0.4, cue.text);
+      assert.ok(cue.end <= (cues[i + 1]?.start ?? seconds(song)) + 1e-6, cue.text);
+    });
+    turns.push(cues.map(cue => cue.singer ?? 0).join(''));
+  }
+  // He complains, she answers, he comes back, then the quarrel line by line.
+  assert.deepEqual(turns, Array(3).fill('00000000' + '1' + '0000' + '1111' + '0' + '0000' + '0100' + '00'));
+});
+
 test('the simulated voice sings every part in tune, clearly and without thumps', async () => {
   const load = path => server.ssrLoadModule(path);
   const { prepareSongPlan } = await load('/src/audio/voices/physical/SongPlanner.ts');
@@ -1614,7 +1654,7 @@ test('the simulated voice sings every part in tune, clearly and without thumps',
   assert.ok(girl.character.pitch > boy.character.pitch + 6);
   const take = (plan, { character: c }) => ({ plan, timbre: 1.24 * c.resonance, basePitch: 278 * 2 ** (c.pitch / 12), oqBase: c.oqBase, bass: 0 });
 
-  for (const id of ['uk_axel', 'uk_ieva', 'uk_tin']) {
+  for (const id of ['uk_axel', 'uk_ieva', 'uk_tin', 'uk_pidmanula']) {
     const { song, lang, backing } = scores[id].uk, { lead, parts } = prepareSongPlan({ song: pool[song], lang, backing: backing === undefined ? undefined : pool[backing] });
     for (const plan of [lead, ...(parts ?? [])]) {
       const { curves, cr } = lively(take(plan, girl), girl.tuning.speech).plan;

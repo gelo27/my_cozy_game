@@ -165,7 +165,14 @@ export class GameplayManager {
       if (!record || record.state !== 'pending') return undefined;
       return { due: record.due, fishing: !!record.participants[0].cast };
     },
-  });
+    outing: (worker) => worker.outingPlace,
+    goOuting: (worker) => worker.goOutWithPlayer(worldSettings.timeOfDay),
+  }, (worker) => ({
+    hour: worldSettings.timeOfDay,
+    raining: this.weather.rainIntensity > 0.35,
+    winter: worldSettings.season === 'winter',
+    place: worker.leisureKind,
+  }));
   private readonly dialogueProsody = new DialogueProsody();
   private readonly crewSpeech = new CrewSpeech<{ act: DialogueAct; worker: WorkerNPC }>();
   private npcGreetingTimer = 0;
@@ -1201,11 +1208,13 @@ export class GameplayManager {
     const uiLang = getLang();
     const configured = getNpcSpeechLanguage();
     const voiceLang = configured === 'ru' ? uiLang : configured;
-    const mood = act.style === 'plain' || act.intent === Intent.DeclineRest ? 'calm' : 'happy';
     const line = dialogueText(act, voiceLang, (id) => this.dialogueActorName(id, voiceLang), worldSettings.day);
     const spoken = voiceLang === 'uk' ? ukSpeechText(line) : line;
-    void this.npcVoice.speakDialogue(worker, spoken, voiceLang, worker.model.group.position, player, mood,
-      this.dialogueProsody.prepare(act, line, choice ? dialogueChoiceText(choice, voiceLang) : undefined), direct,
+    const delivery = this.dialogueProsody.prepare(act, line, choice ? dialogueChoiceText(choice, voiceLang) : undefined);
+    // The face says what the voice does
+    const mood = delivery.intent === 'angry' ? 'focused' : delivery.intent === 'sad' || delivery.intent === 'confused' ||
+      act.style === 'plain' || act.intent === Intent.DeclineRest ? 'calm' : 'happy';
+    void this.npcVoice.speakDialogue(worker, spoken, voiceLang, worker.model.group.position, player, mood, delivery, direct,
       voiceLang === uiLang ? line : dialogueText(act, uiLang, this.dialogueActorName, worldSettings.day), continuation);
   }
 

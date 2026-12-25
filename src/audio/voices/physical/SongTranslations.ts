@@ -81,7 +81,7 @@ export const versions: Partial<Record<NpcSongId, Partial<Record<NpcSpeechLanguag
 };
 
 export function singWords(song: ParsedSong, lines: string[], lang: NpcSpeechLanguage) {
-  const words = lines.join('\n').replace(/[,.?!…«»“”]/gu, '');
+  const words = lines.join('\n').replace(/[,.:?!…«»“”]/gu, '');
   const tokens = [...words.matchAll(/[^\s-]+/gu)];
   let cursor = 0, text = '';
   const notes = song.notes.map(note => {

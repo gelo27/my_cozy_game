@@ -121,8 +121,11 @@ export class TaskBoard {
     return c;
   }
 
-  /** Claims the best eligible job, favoring the worker's profession over other kinds of work. */
-  public claim(workerId: number, role: WorkerRole, from: THREE.Vector3): FarmTask | null {
+  /**
+   * Claims the best eligible job, favoring the worker's profession over other kinds of work.
+   * `leaning` is the worker's own view of a job, in metres it would walk to avoid it (negative: for it).
+   */
+  public claim(workerId: number, role: WorkerRole, from: THREE.Vector3, leaning?: (task: FarmTask) => number): FarmTask | null {
     if (role === 'off') return null;
     let best: FarmTask | null = null;
     let bestScore = Infinity;
@@ -134,7 +137,7 @@ export class TaskBoard {
       const d = Math.hypot(t.pos.x - from.x, t.pos.z - from.z);
       if (d > MAX_TASK_DIST) continue;
       // Metres-equivalent: a nearby sowing can beat a far harvest
-      const score = d + PRIORITY[t.kind];
+      const score = d + PRIORITY[t.kind] + (leaning?.(t) ?? 0);
       if (score < bestScore || (t.kind === role && best?.kind !== role)) {
         bestScore = score;
         best = t;
