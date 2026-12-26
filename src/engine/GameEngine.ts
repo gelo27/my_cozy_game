@@ -1226,39 +1226,42 @@ export class GameEngine {
   }
 
   /**
-   * Compiles the shader programs of everything in the scene, hidden objects included (boat prompt,
-   * wildlife pools, night-only lights' materials), through KHR_parallel_shader_compile where the
-   * browser has it, so the driver builds them in parallel without blocking the page. Without the
-   * extension it still moves the cost to load time. Capped at a few seconds so a slow driver can't
-   * hold the loading screen forever; anything left simply compiles on first use as before.
+   * Compiles the shader programs of everything currently in the scene, hidden objects included,
+   * before the loading screen is dismissed. Waiting for the model loaders first ensures their
+   * materials are present for this pass; compileAsync resolves when the renderer reports the
+   * programs ready (using KHR_parallel_shader_compile where supported).
+   *
+   * Do not race this work against a timeout: a timeout does not cancel compilation, and allowing
+   * startup to continue would move the remaining compilation hitches into the first gameplay frames.
+   * Compilation errors are allowed to reach init(), which reports the startup failure instead of
+   * silently starting with an incomplete prewarm.
    */
   public shaderPrewarmMs = 0;
   public shaderPrewarmPrograms = 0;
   private async prewarmShaders(): Promise<void> {
     const t0 = performance.now();
     try {
-      // The player / NPC model and the crops load asynchronously: wait for them (capped) so their
-      // shaders are compiled here too instead of hitching the first frames of play
-      const assets = Promise.allSettled([CharacterModel.preload(), loadCropModels(),
+      // Wait until all startup model assets have settled so late model/material creation does not
+      // race the shader compile pass. allSettled preserves the existing behavior for failed assets.
+      await Promise.allSettled([CharacterModel.preload(), loadCropModels(),
         loadCropBillboards(), loadFlowerModels(), loadFlowerBillboard(),
         loadFlowerSpecies(), loadFlowerSpeciesBillboards(), loadTreeModels(), loadAppleModels()]);
-      await Promise.race([assets, new Promise((r) => setTimeout(r, 6000))]);
       if (this.isDisposed) return;
       await this.showLoadingStage('shaders');
       if (this.isDisposed) return;
       this.world?.terrain.updateLod(this.camera.camera.position);
       this.prepareBuildingShaders();
-      const timeout = new Promise<void>((r) => setTimeout(r, 4000));
-      await Promise.race([this.renderer.compileAsync(this.scene, this.camera.camera).then(() => undefined), timeout]);
+      await this.renderer.compileAsync(this.scene, this.camera.camera);
       if (this.isDisposed) return;
       await this.showLoadingStage('scene');
       if (this.isDisposed) return;
       this.warmUpGpuUploads(this.camera.camera);
-    } catch (err) {
-      console.warn('Shader prewarm failed', err);
+    } finally {
+      if (!this.isDisposed) {
+        this.shaderPrewarmMs = performance.now() - t0;
+        this.shaderPrewarmPrograms = this.renderer.info.programs?.length ?? 0;
+      }
     }
-    this.shaderPrewarmMs = performance.now() - t0;
-    this.shaderPrewarmPrograms = this.renderer.info.programs?.length ?? 0;
   }
 
   private prepareBuildingShaders(): void {
